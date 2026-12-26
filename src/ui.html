@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>留白下载器</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+    min-height: 100vh; color: #e8eaf0; padding: 20px 16px 60px;
+    background:
+      radial-gradient(900px 500px at 15% -10%, rgba(88,101,242,.35), transparent 60%),
+      radial-gradient(800px 500px at 95% 0%, rgba(0,180,216,.28), transparent 60%),
+      radial-gradient(700px 600px at 50% 115%, rgba(150,60,200,.25), transparent 60%),
+      #10121c;
+    background-attachment: fixed;
+  }
+  .wrap { max-width: 860px; margin: 0 auto; }
+  h1 { font-size: 26px; font-weight: 700; letter-spacing: 1px; margin: 6px 0 4px; }
+  .sub { color: #9aa3b8; font-size: 13px; margin-bottom: 18px; }
+  .glass {
+    background: rgba(255,255,255,.06);
+    border: 1px solid rgba(255,255,255,.12);
+    border-radius: 16px;
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    box-shadow: 0 8px 32px rgba(0,0,0,.35);
+  }
+  .addbar { display: flex; gap: 10px; padding: 14px; }
+  .addbar input {
+    flex: 1; min-width: 0; padding: 14px 16px; font-size: 16px; color: #fff;
+    background: rgba(0,0,0,.30); border: 1px solid rgba(255,255,255,.16);
+    border-radius: 12px; outline: none;
+  }
+  .addbar input:focus { border-color: rgba(120,160,255,.7); }
+  button {
+    border: none; cursor: pointer; border-radius: 12px; color: #fff;
+    font-size: 15px; padding: 0 22px; background: linear-gradient(135deg,#5865f2,#00b4d8);
+    transition: filter .15s;
+  }
+  button:hover { filter: brightness(1.15); }
+  .clip {
+    display: none; margin-top: 12px; padding: 12px 14px; align-items: center; gap: 10px;
+    font-size: 14px;
+  }
+  .clip .link { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #bcd0ff; }
+  .clip button { padding: 8px 16px; font-size: 14px; }
+  .clip .ghost { background: rgba(255,255,255,.10); }
+  .tasks { margin-top: 16px; display: flex; flex-direction: column; gap: 12px; }
+  .task { padding: 14px 16px; }
+  .tname { font-size: 15px; font-weight: 600; word-break: break-all; }
+  .tmeta { color: #9aa3b8; font-size: 13px; margin-top: 4px; display: flex; flex-wrap: wrap; gap: 12px; }
+  .bar { height: 8px; border-radius: 99px; background: rgba(255,255,255,.10); margin-top: 10px; overflow: hidden; }
+  .bar > div { height: 100%; border-radius: 99px; background: linear-gradient(90deg,#5865f2,#00b4d8); transition: width .5s; }
+  .bar.done > div { background: linear-gradient(90deg,#2ecc71,#1abc9c); }
+  .bar.error > div { background: #e74c3c; }
+  .tbtns { margin-top: 10px; display: flex; gap: 8px; }
+  .tbtns button { padding: 7px 16px; font-size: 13px; background: rgba(255,255,255,.10); }
+  .tbtns button.del { background: rgba(231,76,60,.25); }
+  .err { color: #ff9d94; font-size: 13px; margin-top: 8px; line-height: 1.5; }
+  .notice { color: #ffd479; font-size: 13px; margin-top: 8px; line-height: 1.5; }
+  .empty { text-align: center; color: #7c8598; padding: 44px 0; font-size: 14px; line-height: 1.8; }
+  .settings { margin-top: 16px; padding: 16px; font-size: 14px; }
+  .settings h2 { font-size: 16px; margin-bottom: 12px; }
+  .srow { display: flex; align-items: center; gap: 12px; padding: 8px 0; flex-wrap: wrap; }
+  .srow label { width: 130px; color: #c6ccdb; }
+  .srow input[type=range] { flex: 1; min-width: 140px; accent-color: #5865f2; }
+  .srow input[type=text] {
+    flex: 1; min-width: 200px; padding: 9px 12px; color: #fff; font-size: 14px;
+    background: rgba(0,0,0,.30); border: 1px solid rgba(255,255,255,.16); border-radius: 10px; outline: none;
+  }
+  .srow .val { width: 90px; color: #bcd0ff; }
+  .hint { color: #7c8598; font-size: 12px; line-height: 1.6; margin-top: 6px; }
+  .switch { position: relative; width: 46px; height: 26px; flex: none; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider { position: absolute; inset: 0; border-radius: 99px; background: rgba(255,255,255,.18); transition: .2s; cursor: pointer; }
+  .slider:before { content: ""; position: absolute; width: 20px; height: 20px; border-radius: 50%; left: 3px; top: 3px; background: #fff; transition: .2s; }
+  .switch input:checked + .slider { background: #5865f2; }
+  .switch input:checked + .slider:before { transform: translateX(20px); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>留白下载器</h1>
+  <div class="sub">直链多线程 + 种子/磁力，两种合一。粘贴链接，点下载就行。</div>
+
+  <div class="glass addbar">
+    <input id="link" placeholder="粘贴下载链接 / 磁力链接 / 种子文件链接" autocomplete="off">
+    <button onclick="addTask()">下载</button>
+  </div>
+
+  <div class="glass clip" id="clip">
+    <span>检测到复制的链接：</span>
+    <span class="link" id="clipLink"></span>
+    <button onclick="acceptClip()">添加下载</button>
+    <button class="ghost" onclick="dismissClip()">忽略</button>
+  </div>
+
+  <div class="tasks" id="tasks"></div>
+
+  <div class="glass settings">
+    <h2>设置</h2>
+    <div class="srow">
+      <label>下载线程</label>
+      <input type="range" id="threads" min="1" max="32" step="1" oninput="threadsVal.textContent=this.value+' 线程'">
+      <span class="val" id="threadsVal"></span>
+    </div>
+    <div class="hint">默认 8，最高 32。再高对服务器不友好、收益也递减；大文件会自动动态切分，分段数能涨到几十上百段，不受线程数限制。</div>
+    <div class="srow">
+      <label>自动分类</label>
+      <span class="switch"><input type="checkbox" id="classify"><span class="slider" onclick="toggleCb('classify')"></span></span>
+      <span class="hint">按视频/音频/图片/文档/压缩包/程序自动分文件夹</span>
+    </div>
+    <div class="srow">
+      <label>剪贴板识别</label>
+      <span class="switch"><input type="checkbox" id="clipwatch"><span class="slider" onclick="toggleCb('clipwatch')"></span></span>
+      <span class="hint">复制了下载链接时自动提示添加（只识别链接样子，不看其他内容）</span>
+    </div>
+    <div class="srow">
+      <label>下载文件夹</label>
+      <input type="text" id="dldir">
+    </div>
+    <div class="srow">
+      <label></label>
+      <button style="padding:9px 22px" onclick="saveSettings()">保存设置</button>
+      <span class="hint" id="saveMsg"></span>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+function fmtSize(n){ if(!n) return '0 B'; const u=['B','KB','MB','GB','TB']; let i=0; while(n>=1024&&i<4){n/=1024;i++;} return n.toFixed(i?2:0)+' '+u[i]; }
+function fmtEta(s){ if(!s) return ''; if(s<60) return s+' 秒'; if(s<3600) return Math.floor(s/60)+' 分 '+(s%60)+' 秒'; return Math.floor(s/3600)+' 小时 '+Math.floor(s%3600/60)+' 分'; }
+const stateName = {probing:'探测中…', downloading:'下载中', paused:'已暂停', done:'已完成', error:'出错了'};
+
+async function addTask(){
+  const url = $('link').value.trim();
+  if(!url) return;
+  await fetch('/api/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+  $('link').value='';
+  refresh();
+}
+$('link').addEventListener('keydown', e=>{ if(e.key==='Enter') addTask(); });
+
+async function act(id, what){
+  await fetch('/api/task/'+id+'/'+what,{method:'POST'});
+  refresh();
+}
+async function acceptClip(){
+  const url = $('clipLink').textContent;
+  await fetch('/api/clipboard/dismiss',{method:'POST'});
+  await fetch('/api/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+  refresh();
+}
+async function dismissClip(){
+  await fetch('/api/clipboard/dismiss',{method:'POST'});
+  $('clip').style.display='none';
+}
+function toggleCb(id){ const c=$(id); c.checked=!c.checked; }
+
+async function loadSettings(){
+  const s = await (await fetch('/api/settings')).json();
+  $('threads').value = s.threads;
+  $('threadsVal').textContent = s.threads + ' 线程';
+  $('classify').checked = s.classify;
+  $('clipwatch').checked = s.clipboard_watch;
+  $('dldir').value = s.download_dir;
+}
+async function saveSettings(){
+  await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+    threads: parseInt($('threads').value),
+    classify: $('classify').checked,
+    clipboard_watch: $('clipwatch').checked,
+    download_dir: $('dldir').value
+  })});
+  $('saveMsg').textContent = '已保存（新任务生效）';
+  setTimeout(()=>$('saveMsg').textContent='', 2500);
+}
+
+async function refresh(){
+  try{
+    const {tasks} = await (await fetch('/api/tasks')).json();
+    const box = $('tasks');
+    if(!tasks.length){
+      box.innerHTML = '<div class="glass empty">还没有下载任务<br>在上面粘贴链接，或者复制一个下载链接试试</div>';
+    } else {
+      box.innerHTML = tasks.slice().reverse().map(t=>{
+        const pct = t.total ? Math.min(100, t.downloaded/t.total*100) : 0;
+        const barCls = t.state==='done' ? 'bar done' : t.state==='error' ? 'bar error' : 'bar';
+        let meta = '<span>'+stateName[t.state]+'</span>';
+        meta += '<span>'+fmtSize(t.downloaded)+(t.total?' / '+fmtSize(t.total):'')+'（'+pct.toFixed(1)+'%）</span>';
+        if(t.state==='downloading' && t.speed) meta += '<span>'+fmtSize(t.speed)+'/s</span>';
+        if(t.state==='downloading' && t.eta) meta += '<span>剩余 '+fmtEta(t.eta)+'</span>';
+        if(t.kind==='http' && t.segments) meta += '<span>'+t.segments+' 段</span>';
+        if(t.kind==='torrent' && t.up_speed) meta += '<span>上传 '+fmtSize(t.up_speed)+'/s</span>';
+        let btns = '';
+        if(t.state==='downloading'||t.state==='probing') btns += '<button onclick="act('+t.id+',\'pause\')">暂停</button>';
+        if(t.state==='paused'||t.state==='error') btns += '<button onclick="act('+t.id+',\'resume\')">继续</button>';
+        btns += '<button class="del" onclick="act('+t.id+',\'delete\')">删除任务</button>';
+        return '<div class="glass task"><div class="tname">'+escapeHtml(t.name)+'</div>'
+          + '<div class="tmeta">'+meta+'</div>'
+          + '<div class="'+barCls+'"><div style="width:'+pct+'%"></div></div>'
+          + (t.error?'<div class="err">'+escapeHtml(t.error)+'</div>':'')
+          + (t.notice?'<div class="notice">'+escapeHtml(t.notice)+'</div>':'')
+          + '<div class="tbtns">'+btns+'</div></div>';
+      }).join('');
+    }
+    const clip = await (await fetch('/api/clipboard')).json();
+    if(clip.pending){
+      $('clipLink').textContent = clip.pending;
+      $('clip').style.display = 'flex';
+    } else {
+      $('clip').style.display = 'none';
+    }
+  }catch(e){}
+}
+function escapeHtml(s){ return String(s||'').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+loadSettings();
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

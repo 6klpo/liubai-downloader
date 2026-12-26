@@ -1,0 +1,11 @@
+/target
+*.part
+*.liubai.json
+liubai-settings.json
+/android/build
+*.apk
+*.exe
+*.idsig
+*.keystore
+/test-dl
+/.cargo
