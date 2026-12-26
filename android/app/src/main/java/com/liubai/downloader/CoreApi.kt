@@ -54,6 +54,10 @@ object CoreApi {
         }
     }
 
+    /** JSONObject 的 null 用 optString 会变成字符串 "null"，必须先判 isNull。 */
+    private fun JSONObject.optNullableString(name: String): String? =
+        if (isNull(name)) null else optString(name).ifEmpty { null }?.takeIf { it != "null" }
+
     private fun request(method: String, path: String, body: JSONObject? = null): String? {
         return try {
             val conn = URL(BASE + path).openConnection() as HttpURLConnection
@@ -97,9 +101,9 @@ object CoreApi {
                         val s = segs.getJSONObject(j)
                         Segment(s.optLong("start"), s.optLong("end"), s.optLong("done"), s.optBoolean("active"))
                     },
-                    error = o.optString("error").ifEmpty { null },
-                    notice = o.optString("notice").ifEmpty { null },
-                    path = o.optString("path").ifEmpty { null },
+                    error = o.optNullableString("error"),
+                    notice = o.optNullableString("notice"),
+                    path = o.optNullableString("path"),
                 )
             }
         } catch (e: Exception) {
@@ -107,8 +111,43 @@ object CoreApi {
         }
     }
 
-    fun add(url: String): Boolean =
-        request("POST", "/api/add", JSONObject().put("url", url)) != null
+    /** 返回 null 表示成功，否则是给用户看的失败原因（无效链接不建任务）。 */
+    fun add(url: String): String? {
+        if (!isValidLink(url)) return "这不是有效的下载链接（要 http/https 直链或带哈希的磁力链接），没有创建任务。"
+        val text = request("POST", "/api/add", JSONObject().put("url", url.trim()))
+            ?: return "下载核心没响应，稍等一下再试。"
+        return try {
+            val o = JSONObject(text)
+            if (o.optBoolean("ok")) null else o.optNullableString("error") ?: "添加失败。"
+        } catch (e: Exception) {
+            "添加失败。"
+        }
+    }
+
+    fun isValidLink(raw: String): Boolean {
+        val t = raw.trim()
+        if (t.length < 10 || t.length > 4096 || t.any { it.isWhitespace() } || t.equals("null", true)) return false
+        if (t.startsWith("magnet:?")) {
+            return t.removePrefix("magnet:?").split('&').any {
+                val h = it.removePrefix("xt=urn:btih:")
+                h != it && h.length >= 32 && h.all { c -> c.isLetterOrDigit() }
+            }
+        }
+        val rest = when {
+            t.startsWith("https://") -> t.removePrefix("https://")
+            t.startsWith("http://") -> t.removePrefix("http://")
+            else -> return false
+        }
+        val host = rest.substringBefore('/').substringBefore('?').substringBefore('#')
+            .substringAfterLast('@').substringBefore(':')
+        if (host.isEmpty() || host.startsWith(".") || host.endsWith(".") || host.contains("..")) return false
+        if (host == "localhost") return true
+        if (!host.contains('.') || !host.all { it.isLetterOrDigit() || it == '.' || it == '-' }) return false
+        val parts = host.split('.')
+        if (parts.size == 4 && parts.all { it.isNotEmpty() && it.all { c -> c.isDigit() } }) return true
+        val tld = parts.last()
+        return tld.length >= 2 && tld.all { it.isLetter() }
+    }
 
     fun taskAction(id: Long, action: String) {
         request("POST", "/api/task/$id/$action", JSONObject())
@@ -139,12 +178,18 @@ object CoreApi {
         )
     }
 
-    fun clipboardPending(): String? {
-        val text = request("GET", "/api/clipboard") ?: return null
+    data class ClipboardState(val pending: String?, val notice: String?)
+
+    fun clipboardState(): ClipboardState {
+        val text = request("GET", "/api/clipboard") ?: return ClipboardState(null, null)
         return try {
-            JSONObject(text).optString("pending").ifEmpty { null }
+            val o = JSONObject(text)
+            ClipboardState(
+                pending = o.optNullableString("pending")?.takeIf { isValidLink(it) },
+                notice = o.optNullableString("notice"),
+            )
         } catch (e: Exception) {
-            null
+            ClipboardState(null, null)
         }
     }
 

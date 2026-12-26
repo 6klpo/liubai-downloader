@@ -145,6 +145,11 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
     }
 
+    override fun onResume() {
+        super.onResume()
+        reportClipboard() // 只看剪贴板最新一条
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleShareIntent(intent)
@@ -169,8 +174,10 @@ class MainActivity : ComponentActivity() {
             val clip: ClipData = cm.primaryClip ?: return
             if (clip.itemCount == 0) return
             val text = clip.getItemAt(0).coerceToText(this)?.toString()?.trim() ?: return
-            // 只上报像下载链接的内容，不看其他剪贴板内容
-            if (looksLikeLink(text) && text != lastClip) {
+            // 只上报像链接尝试的内容（核心会校验+探测并说明原因），普通文本不看
+            val attempt = text.startsWith("http://") || text.startsWith("https://") ||
+                text.startsWith("magnet:") || text.contains("://")
+            if (attempt && text != lastClip) {
                 lastClip = text
                 Thread { CoreApi.clipboardReport(text) }.start()
             }
@@ -179,11 +186,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun looksLikeLink(t: String): Boolean {
-        if (t.length < 10 || t.length > 4096 || t.contains(' ') || t.contains('\n')) return false
-        return t.startsWith("magnet:?") ||
-            ((t.startsWith("http://") || t.startsWith("https://")) && t.contains('.'))
-    }
+    private fun looksLikeLink(t: String): Boolean = CoreApi.isValidLink(t)
 }
 
 // ---------- 配色 ----------
@@ -275,6 +278,9 @@ fun BlankDownApp(
     var tasks by remember { mutableStateOf<List<CoreApi.Task>>(emptyList()) }
     var settings by remember { mutableStateOf(CoreApi.Settings()) }
     var pendingClip by remember { mutableStateOf<String?>(null) }
+    val dismissedClips = remember { mutableSetOf<String>() } // 忽略过的内容不再弹
+    var clipNotice by remember { mutableStateOf<String?>(null) }
+    val dismissedNotices = remember { mutableSetOf<String>() }
     var coreReady by remember { mutableStateOf(false) }
 
     var tab by remember { mutableStateOf(0) } // 0 下载 1 设置
@@ -300,8 +306,9 @@ fun BlankDownApp(
                     speedHistory[task.id] = hist.takeLast(60)
                 }
             }
-            val p = withContext(Dispatchers.IO) { CoreApi.clipboardPending() }
-            pendingClip = p
+            val cs = withContext(Dispatchers.IO) { CoreApi.clipboardState() }
+            pendingClip = cs.pending?.takeIf { CoreApi.isValidLink(it) && it !in dismissedClips }
+            clipNotice = cs.notice?.takeIf { it !in dismissedNotices }
         }
     }
 
@@ -430,6 +437,7 @@ fun BlankDownApp(
                                 horizontalArrangement = Arrangement.End,
                             ) {
                                 TextButton(onClick = {
+                                    pendingClip?.let { dismissedClips.add(it) }
                                     pendingClip = null
                                     act { CoreApi.clipboardDismiss() }
                                 }) { Text("忽略") }
@@ -437,14 +445,46 @@ fun BlankDownApp(
                                 Button(
                                     onClick = {
                                         val link = pendingClip ?: ""
+                                        dismissedClips.add(link)
                                         pendingClip = null
-                                        act {
-                                            CoreApi.add(link)
-                                            CoreApi.clipboardDismiss()
+                                        scope.launch {
+                                            val err = withContext(Dispatchers.IO) {
+                                                val e = CoreApi.add(link)
+                                                CoreApi.clipboardDismiss()
+                                                e
+                                            }
+                                            if (err != null) Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                                            refresh()
                                         }
                                     },
                                     shape = RoundedCornerShape(14.dp),
                                 ) { Text("添加下载") }
+                            }
+                        }
+                    }
+                }
+
+                // 剪贴板链接不能下：直接说清原因
+                if (clipNotice != null && pendingClip == null && detailTask == null) {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 104.dp)
+                            .fillMaxWidth()
+                            .shadow(8.dp, RoundedCornerShape(20.dp)),
+                        shape = RoundedCornerShape(20.dp),
+                        color = pal.card,
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Text("这个链接下不了", color = pal.text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Text(clipNotice ?: "", color = pal.sub, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
+                            Row(modifier = Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.End) {
+                                TextButton(onClick = {
+                                    clipNotice?.let { dismissedNotices.add(it) }
+                                    clipNotice = null
+                                    act { CoreApi.clipboardDismiss() }
+                                }) { Text("知道了") }
                             }
                         }
                     }
@@ -498,8 +538,11 @@ fun BlankDownApp(
                 onAdd = { link ->
                     showAdd = false
                     tab = 0
-                    act { CoreApi.add(link) }
-                    Toast.makeText(context, "已开始下载", Toast.LENGTH_SHORT).show()
+                    scope.launch {
+                        val err = withContext(Dispatchers.IO) { CoreApi.add(link) }
+                        Toast.makeText(context, err ?: "已开始下载", if (err == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
+                        refresh()
+                    }
                 },
             )
         }
@@ -550,7 +593,11 @@ fun AddDialog(pal: Pal, onDismiss: () -> Unit, onAdd: (String) -> Unit) {
         },
         confirmButton = {
             Button(
-                onClick = { if (text.isNotBlank()) onAdd(text.trim()) },
+                onClick = {
+                    val link = text.trim()
+                    if (CoreApi.isValidLink(link)) onAdd(link)
+                    else Toast.makeText(context, "这不是有效的下载链接，没有创建任务。", Toast.LENGTH_LONG).show()
+                },
                 shape = RoundedCornerShape(14.dp),
             ) { Text("开始下载") }
         },
@@ -789,10 +836,18 @@ fun TaskRow(pal: Pal, task: CoreApi.Task, onClick: () -> Unit, onAction: (String
                         IconButton(onClick = { onAction("pause") }) {
                             Icon(BdIcons.Pause, contentDescription = "暂停", tint = pal.primary)
                         }
+                        if (task.downloaded == 0L) {
+                            IconButton(onClick = { onAction("delete") }) {
+                                Icon(BdIcons.Delete, contentDescription = "删除任务", tint = Color(0xFFEF4444))
+                            }
+                        }
                     }
                     task.state == "paused" || task.state == "error" -> {
                         IconButton(onClick = { onAction("resume") }) {
                             Icon(BdIcons.Play, contentDescription = "继续", tint = pal.primary)
+                        }
+                        IconButton(onClick = { onAction("delete") }) {
+                            Icon(BdIcons.Delete, contentDescription = "删除任务", tint = Color(0xFFEF4444))
                         }
                     }
                     task.state == "done" -> {
@@ -829,8 +884,11 @@ fun TaskRow(pal: Pal, task: CoreApi.Task, onClick: () -> Unit, onAction: (String
                     }
                 }
             }
-            if (!task.error.isNullOrEmpty()) {
-                Text(task.error, color = Color(0xFFEF4444), fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+            val shownError = task.error?.takeUnless {
+                task.state == "downloading" && task.speed > 0 && it.contains("正在自动重试")
+            }
+            if (!shownError.isNullOrEmpty()) {
+                Text(shownError, color = Color(0xFFEF4444), fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
             } else if (!task.notice.isNullOrEmpty() && task.state != "done") {
                 Text(task.notice, color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
             }
@@ -840,27 +898,74 @@ fun TaskRow(pal: Pal, task: CoreApi.Task, onClick: () -> Unit, onAction: (String
 
 fun openTaskFile(context: Context, task: CoreApi.Task) {
     val path = task.path
-    if (path.isNullOrEmpty()) {
-        Toast.makeText(context, "文件在 Download/LiubaiDownloads 里", Toast.LENGTH_SHORT).show()
+    if (path.isNullOrEmpty() || path == "null") {
+        Toast.makeText(context, "还没拿到文件路径，文件在 Download/LiubaiDownloads 里找。", Toast.LENGTH_LONG).show()
         return
     }
     val file = File(path)
     if (!file.exists()) {
-        Toast.makeText(context, "文件不在了，可能被移动了", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "文件不在了，可能被移动或删了。原路径：$path", Toast.LENGTH_LONG).show()
         return
     }
     try {
         val uri = FileProvider.getUriForFile(context, "com.liubai.downloader.fileprovider", file)
         val ext = file.extension.lowercase()
-        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        val mime = when (ext) {
+            "apk" -> "application/vnd.android.package-archive"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        }
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mime)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(intent)
+        // 用选择器，卓易通里没有默认应用时也能挑；真没有应用会抛异常走提示
+        context.startActivity(Intent.createChooser(intent, "打开文件").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     } catch (e: Exception) {
-        Toast.makeText(context, "没有能打开这个文件的应用", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "打不开：没有能打开 .${
+            file.extension
+        } 的应用。文件在：$path", Toast.LENGTH_LONG).show()
     }
+}
+
+/** 打开文件所在文件夹：依次试系统文件管理器定位、目录 Uri，都不行就把路径说清。 */
+fun openTaskFolder(context: Context, task: CoreApi.Task) {
+    val path = task.path
+    val dir = if (!path.isNullOrEmpty() && path != "null") File(path).parentFile else null
+    if (dir == null || !dir.exists()) {
+        Toast.makeText(context, "文件夹还没建好或不在了，下载目录是 Download/LiubaiDownloads。", Toast.LENGTH_LONG).show()
+        return
+    }
+    // 1) 系统文档界面定位到该目录（Download 下的相对路径）
+    try {
+        val rel = dir.absolutePath.substringAfter("/Download/", "")
+        if (rel.isNotEmpty()) {
+            val docId = "primary:Download/$rel"
+            val uri = android.provider.DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents", docId,
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "vnd.android.document/directory")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            return
+        }
+    } catch (e: Exception) {
+        // 落到下一种方式
+    }
+    // 2) FileProvider 目录 Uri
+    try {
+        val uri = FileProvider.getUriForFile(context, "com.liubai.downloader.fileprovider", dir)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "resource/folder")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(intent, "打开文件夹").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        return
+    } catch (e: Exception) {
+        // 落到提示
+    }
+    Toast.makeText(context, "这个环境打不开文件夹（卓易通可能没文件管理器），路径是：${dir.absolutePath}", Toast.LENGTH_LONG).show()
 }
 
 fun shareTaskFile(context: Context, task: CoreApi.Task) {
@@ -956,8 +1061,11 @@ fun DetailScreen(
                             .clip(RoundedCornerShape(4.dp)).background(BlueGradient),
                     )
                 }
-                if (!task.error.isNullOrEmpty()) {
-                    Text(task.error, color = Color(0xFFEF4444), fontSize = 13.sp, modifier = Modifier.padding(top = 12.dp))
+                val shownDetailError = task.error?.takeUnless {
+                    task.state == "downloading" && task.speed > 0 && it.contains("正在自动重试")
+                }
+                if (!shownDetailError.isNullOrEmpty()) {
+                    Text(shownDetailError, color = Color(0xFFEF4444), fontSize = 13.sp, modifier = Modifier.padding(top = 12.dp))
                 } else if (!task.notice.isNullOrEmpty()) {
                     Text(task.notice, color = pal.sub, fontSize = 13.sp, modifier = Modifier.padding(top = 12.dp))
                 }
@@ -976,8 +1084,7 @@ fun DetailScreen(
                         }
                     }
                     DetailButton(pal, BdIcons.Folder, "文件夹", Modifier.weight(1f)) {
-                        val dir = task.path?.let { File(it).parent } ?: "Download/LiubaiDownloads"
-                        Toast.makeText(context, "保存在：$dir", Toast.LENGTH_LONG).show()
+                        openTaskFolder(context, task)
                     }
                     DetailButton(pal, BdIcons.Share, "分享", Modifier.weight(1f)) {
                         shareTaskFile(context, task)

@@ -81,13 +81,89 @@ fn sanitize_filename(name: &str) -> String {
     }
     s
 }
+/// 从链接里提取可区分信息：版本号（v0.2.1 / 0.2.1）优先，其次日期。
+fn distinguishing_tag(url: &str) -> Option<String> {
+    let decoded = percent_decode(url);
+    let bytes: Vec<char> = decoded.chars().collect();
+    // 版本号：数字.数字(.数字){0,2}，前面可带 v
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut parts = 0;
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == '.') {
+                if bytes[j] == '.' { parts += 1; }
+                j += 1;
+            }
+            let cand: String = bytes[start..j].iter().collect();
+            let cand = cand.trim_end_matches('.');
+            if parts >= 1 && cand.split('.').all(|x| !x.is_empty() && x.len() <= 4) && cand.len() >= 3 {
+                // 排除日期样 2026.12.26 交给下面日期逻辑也行，版本号优先直接用
+                return Some(format!("v{cand}"));
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    // 日期 YYYYMMDD / YYYY-MM-DD
+    for w in decoded.split(|c: char| !c.is_ascii_digit() && c != '-') {
+        let digits: String = w.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 8 && (digits.starts_with("20") || digits.starts_with("19")) {
+            return Some(digits);
+        }
+    }
+    None
+}
+
+fn short_url_tag(url: &str) -> String {
+    // FNV-1a 短哈希，区分同名不同链接，又不像 (1)(2) 那么无脑
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in url.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:06x}", h & 0xffffff)
+}
+
+/// 同名处理：同名但链接/大小不同是不同文件，命名带版本号/日期/大小/链接短标区分，
+/// 不无脑加 (1)(2)；只有实在区分不开才退回括号数字。
 fn unique_path(dir: &Path, filename: &str) -> PathBuf {
+    unique_path_for(dir, filename, "", None)
+}
+fn unique_path_for(dir: &Path, filename: &str, url: &str, total: Option<u64>) -> PathBuf {
     let p = dir.join(filename);
     if !p.exists() && !part_path(&p).exists() {
         return p;
     }
     let stem = Path::new(filename).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = Path::new(filename).extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+    let mut tags: Vec<String> = Vec::new();
+    if let Some(t) = distinguishing_tag(url) {
+        // 文件名里已经带这个版本就不用重复加
+        if !stem.contains(&t) && !stem.contains(t.trim_start_matches('v')) {
+            tags.push(t);
+        }
+    }
+    if let Some(total) = total.filter(|t| *t > 0) {
+        tags.push(format!("{}MB", (total as f64 / 1048576.0).round() as u64));
+    }
+    if !url.is_empty() {
+        tags.push(short_url_tag(url));
+    }
+    for tag in &tags {
+        let p = dir.join(format!("{stem}-{tag}{ext}"));
+        if !p.exists() && !part_path(&p).exists() {
+            return p;
+        }
+    }
+    if tags.len() >= 2 {
+        let p = dir.join(format!("{stem}-{}{ext}", tags.join("-")));
+        if !p.exists() && !part_path(&p).exists() {
+            return p;
+        }
+    }
     for i in 1..1000 {
         let p = dir.join(format!("{stem} ({i}){ext}"));
         if !p.exists() && !part_path(&p).exists() {
@@ -160,6 +236,7 @@ pub struct HttpTask {
     range_mode: AtomicBool, // 探测确认支持 Range 后置 true，动态分段
     final_name: Mutex<Option<String>>, // 探测补全的准确文件名（完成时改名用）
     speed_sample: Mutex<(Instant, u64, f64)>,
+    last_progress: Mutex<Instant>, // 最近一次真正写进数据的时刻，判断报错是否已过期
 }
 
 pub struct TorrentTask {
@@ -185,6 +262,9 @@ pub struct App {
     next_id: AtomicU64,
     clipboard_pending: Mutex<Option<String>>,
     clipboard_seen: Mutex<String>,
+    clipboard_dismissed: Mutex<std::collections::HashSet<String>>,
+    clipboard_notice: Mutex<Option<String>>, // 链接不能下时的具体原因
+    clipboard_gen: AtomicU64, // 只认最新一条，旧探测结果作废
     torrent_session: Mutex<Option<Arc<librqbit::Session>>>,
     runtime: tokio::runtime::Runtime,
 }
@@ -200,6 +280,9 @@ pub fn app() -> Arc<App> {
             next_id: AtomicU64::new(1),
             clipboard_pending: Mutex::new(None),
             clipboard_seen: Mutex::new(String::new()),
+            clipboard_dismissed: Mutex::new(std::collections::HashSet::new()),
+            clipboard_notice: Mutex::new(None),
+            clipboard_gen: AtomicU64::new(0),
             torrent_session: Mutex::new(None),
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -477,6 +560,7 @@ pub fn add_http(url: String, headers: Vec<(String, String)>) -> u64 {
         range_mode: AtomicBool::new(false),
         final_name: Mutex::new(None),
         speed_sample: Mutex::new((Instant::now(), 0, 0.0)),
+        last_progress: Mutex::new(Instant::now()),
     });
     app.tasks.lock().unwrap().push(Arc::new(TaskEntry { id, kind: TaskKind::Http(task.clone()) }));
     spawn_http(task);
@@ -518,7 +602,7 @@ fn run_http(task: &Arc<HttpTask>) {
                 return;
             }
         } else {
-            let path = unique_path(&dir, &rough_name);
+            let path = unique_path_for(&dir, &rough_name, &task.url, None);
             *task.path.lock().unwrap() = Some(path.clone());
             *task.segments.lock().unwrap() = vec![Arc::new(Segment {
                 start: 0,
@@ -597,7 +681,8 @@ fn run_http(task: &Arc<HttpTask>) {
         if let Some(fname) = task.final_name.lock().unwrap().clone() {
             if fname != rough_name_of(&path) {
                 let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                final_path = unique_path(&dir, &fname);
+                let tot = task.total.load(Ordering::SeqCst);
+                final_path = unique_path_for(&dir, &fname, &task.url, if tot > 0 { Some(tot) } else { None });
                 *task.name.lock().unwrap() = fname;
                 *task.path.lock().unwrap() = Some(final_path.clone());
             }
@@ -716,7 +801,7 @@ fn resume_from_sidecar(task: &Arc<HttpTask>, settings: &Settings, dir: &Path) ->
         }
     }
     // 记录对不上：当新任务乐观开下
-    let path = unique_path(dir, &p.filename);
+    let path = unique_path_for(dir, &p.filename, &task.url, p.total);
     if let Some(total) = p.total {
         task.total.store(total, Ordering::SeqCst);
     }
@@ -809,6 +894,16 @@ fn http_worker(task: &Arc<HttpTask>, part: &Path) {
     }
 }
 
+/// 只要还在真正下进数据，之前的“连接中断重试中”就是过期提示，立刻清掉，
+/// 不要一边下得好好的还挂着红字吓人。
+fn note_progress(task: &HttpTask) {
+    *task.last_progress.lock().unwrap() = Instant::now();
+    let mut err = task.error.lock().unwrap();
+    if err.as_deref().map(|e| e.contains("正在自动重试")).unwrap_or(false) {
+        *err = None;
+    }
+}
+
 fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment) -> bool {
     let range_mode = task.range_mode.load(Ordering::SeqCst);
     let mut attempt = 0;
@@ -872,6 +967,8 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment) -
                             }
                             seg.done.fetch_add(n as u64, Ordering::SeqCst);
                             task.downloaded.fetch_add(n as u64, Ordering::SeqCst);
+                            attempt = 0; // 有进展就不算连续失败，之前的断连不累积
+                            note_progress(task);
                             if !range_mode && task.total.load(Ordering::SeqCst) == 0 {
                                 // 不知道总大小时 total 跟着涨，进度显示已下量
                             }
@@ -1009,12 +1106,42 @@ fn magnet_name(url: &str) -> Option<String> {
 pub fn is_torrent_link(url: &str) -> bool {
     url.starts_with("magnet:") || url.to_lowercase().split(['?', '#']).next().map(|p| p.ends_with(".torrent")).unwrap_or(false)
 }
-pub fn looks_like_download_link(text: &str) -> bool {
+/// 严格校验下载链接：null/空/乱填一律不算，免得建出 download.bin 空任务。
+pub fn valid_download_link(text: &str) -> bool {
     let t = text.trim();
-    if t.len() < 10 || t.len() > 4096 || t.contains(char::is_whitespace) {
+    if t.len() < 10 || t.len() > 4096 || t.contains(char::is_whitespace) || t.eq_ignore_ascii_case("null") {
         return false;
     }
-    t.starts_with("magnet:?") || ((t.starts_with("http://") || t.starts_with("https://")) && t.contains('.'))
+    if let Some(rest) = t.strip_prefix("magnet:?") {
+        // 磁力必须带 info-hash，否则下不了
+        return rest.split('&').any(|kv| {
+            kv.strip_prefix("xt=urn:btih:").map(|h| h.len() >= 32 && h.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or(false)
+        });
+    }
+    let rest = match t.strip_prefix("https://").or_else(|| t.strip_prefix("http://")) {
+        Some(r) => r,
+        None => return false,
+    };
+    // 主机名：取 / ? # 前一段，去掉端口和用户信息，必须像域名或 IP
+    let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = hostport.rsplit('@').next().unwrap_or("").split(':').next().unwrap_or("");
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    if host == "localhost" {
+        return true;
+    }
+    if !host.contains('.') || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        return false;
+    }
+    // IP 地址（四段数字）也算合法主机
+    if host.split('.').count() == 4 && host.split('.').all(|o| !o.is_empty() && o.chars().all(|c| c.is_ascii_digit())) {
+        return true;
+    }
+    host.rsplit('.').next().map(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())).unwrap_or(false)
+}
+pub fn looks_like_download_link(text: &str) -> bool {
+    valid_download_link(text)
 }
 
 // ---------- 剪贴板识别（借鉴 IDM/Motrix，只认链接样子，隐私优先） ----------
@@ -1038,14 +1165,70 @@ pub fn report_clipboard(text: &str) {
     if !app.settings.lock().unwrap().clipboard_watch {
         return;
     }
-    let t = text.trim();
-    if looks_like_download_link(t) {
-        let mut seen = app.clipboard_seen.lock().unwrap();
-        if *seen != t {
-            *seen = t.to_string();
-            *app.clipboard_pending.lock().unwrap() = Some(t.to_string());
-        }
+    let t = text.trim().to_string();
+    // 只处理像链接尝试的内容，普通复制文本不打扰
+    let looks_attempt = t.starts_with("http://") || t.starts_with("https://")
+        || t.starts_with("magnet:") || t.contains("://");
+    if !looks_attempt {
+        return;
     }
+    // 只认最新一条：新内容进来，旧的待提示/原因/在途探测全部作废
+    let gen = app.clipboard_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    *app.clipboard_pending.lock().unwrap() = None;
+    *app.clipboard_notice.lock().unwrap() = None;
+    if app.clipboard_dismissed.lock().unwrap().contains(&t) {
+        *app.clipboard_seen.lock().unwrap() = t;
+        return;
+    }
+    {
+        let mut seen = app.clipboard_seen.lock().unwrap();
+        if *seen == t {
+            return;
+        }
+        *seen = t.clone();
+    }
+    if !valid_download_link(&t) {
+        let reason = if t.starts_with("magnet:") {
+            "剪贴板里的磁力链接格式不对：缺少有效的 info-hash（xt=urn:btih:…），下不了。复制完整的磁力链接再试。"
+        } else if !(t.starts_with("http://") || t.starts_with("https://")) {
+            "剪贴板里的链接协议不支持：只支持 http/https 直链和磁力链接。"
+        } else {
+            "剪贴板里的链接格式不对：主机名不像有效域名/IP，可能复制时少了一截。下不了，重新复制完整链接再试。"
+        };
+        *app.clipboard_notice.lock().unwrap() = Some(reason.to_string());
+        return;
+    }
+    if t.starts_with("magnet:?") {
+        // 磁力没法预先探测有没有人做种，格式对就提示添加
+        *app.clipboard_pending.lock().unwrap() = Some(t);
+        return;
+    }
+    // http 直链：先探测能不能下，能下才提示添加，不能下把具体原因告诉用户
+    std::thread::spawn(move || {
+        let result = probe(&t, &[]);
+        let app = crate::app();
+        if app.clipboard_gen.load(Ordering::SeqCst) != gen {
+            return; // 已有更新的剪贴板内容，这条作废
+        }
+        match result {
+            Ok(p) if p.content_type.contains("text/html") => {
+                *app.clipboard_notice.lock().unwrap() = Some(
+                    "剪贴板里的链接打开是网页、不是文件，下不了。需要文件直链，或在浏览器里找到真正的下载链接再复制。".into(),
+                );
+            }
+            Ok(p) if p.total.is_none() && !p.range_ok => {
+                *app.clipboard_notice.lock().unwrap() = Some(
+                    "剪贴板里的链接服务器不给文件大小也不支持断点续传（可能是流媒体/直播流），下不了。".into(),
+                );
+            }
+            Ok(_) => {
+                *app.clipboard_pending.lock().unwrap() = Some(t);
+            }
+            Err(e) => {
+                *app.clipboard_notice.lock().unwrap() = Some(format!("剪贴板里的链接下不了：{e}"));
+            }
+        }
+    });
 }
 
 // ---------- 任务操作 ----------
@@ -1124,6 +1307,15 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
             let downloaded = t.downloaded.load(Ordering::SeqCst);
             let total = t.total.load(Ordering::SeqCst);
             let state = *t.state.lock().unwrap();
+            // 下载中且最近 3 秒有数据进来：重试红字是过期的，不下发给界面
+            let recent_progress = t.last_progress.lock().unwrap().elapsed() < Duration::from_secs(3);
+            let shown_error = {
+                let err = t.error.lock().unwrap().clone();
+                match err {
+                    Some(e) if state == TaskState::Downloading && recent_progress && e.contains("正在自动重试") => None,
+                    other => other,
+                }
+            };
             let speed = {
                 let mut s = t.speed_sample.lock().unwrap();
                 let now = Instant::now();
@@ -1150,7 +1342,7 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
                     "done": sg.done.load(Ordering::SeqCst),
                     "active": sg.active.load(Ordering::SeqCst),
                 })).collect::<Vec<_>>(),
-                "error": t.error.lock().unwrap().clone(),
+                "error": shown_error,
                 "notice": t.notice.lock().unwrap().clone(),
                 "path": t.path.lock().unwrap().as_ref().map(|p| p.to_string_lossy().into_owned()),
             })
@@ -1245,8 +1437,28 @@ fn handle_request(mut req: tiny_http::Request) {
                     }
                 }
             }
-            if link.is_empty() {
-                let _ = req.respond(json_response(serde_json::json!({"ok": false, "error": "链接是空的"})));
+            if !valid_download_link(&link) {
+                let _ = req.respond(json_response(serde_json::json!({"ok": false, "error": "这不是有效的下载链接（要 http/https 直链或带哈希的磁力链接），没有创建任务。"})));
+                return;
+            }
+            // 真重复（同链接，且正在下或已下完文件还在）才提示已存在；同名不同链接照常下
+            let dup = app.tasks.lock().unwrap().iter().find_map(|e| match &e.kind {
+                TaskKind::Http(t) if t.url == link => {
+                    let st = *t.state.lock().unwrap();
+                    let file_ok = t.path.lock().unwrap().as_ref().map(|p| p.exists()).unwrap_or(false);
+                    if st == TaskState::Downloading || st == TaskState::Probing || (st == TaskState::Done && file_ok) {
+                        Some((e.id, st))
+                    } else { None }
+                }
+                _ => None,
+            });
+            if let Some((dup_id, st)) = dup {
+                let msg = if st == TaskState::Done {
+                    "这个链接已经下过了，文件就在下载目录里，没有重复创建任务。想重下先删掉旧任务。"
+                } else {
+                    "这个链接正在下载中，没有重复创建任务。"
+                };
+                let _ = req.respond(json_response(serde_json::json!({"ok": false, "error": msg, "id": dup_id})));
                 return;
             }
             let id = if is_torrent_link(&link) { add_torrent(link) } else { add_http(link, headers) };
@@ -1293,10 +1505,19 @@ fn handle_request(mut req: tiny_http::Request) {
         }
         ("GET", "/api/clipboard") => {
             let pending = app.clipboard_pending.lock().unwrap().clone();
-            let _ = req.respond(json_response(serde_json::json!({"pending": pending})));
+            let notice = app.clipboard_notice.lock().unwrap().clone();
+            let _ = req.respond(json_response(serde_json::json!({"pending": pending, "notice": notice})));
         }
         ("POST", "/api/clipboard/dismiss") => {
-            *app.clipboard_pending.lock().unwrap() = None;
+            // 忽略/添加后记住这条内容，剪贴板里还是它时不再反复弹
+            if let Some(p) = app.clipboard_pending.lock().unwrap().take() {
+                app.clipboard_dismissed.lock().unwrap().insert(p);
+            }
+            *app.clipboard_notice.lock().unwrap() = None;
+            let seen = app.clipboard_seen.lock().unwrap().clone();
+            if !seen.is_empty() {
+                app.clipboard_dismissed.lock().unwrap().insert(seen);
+            }
             let _ = req.respond(json_response(serde_json::json!({"ok": true})));
         }
         ("POST", "/api/clipboard/report") => {
