@@ -1,6 +1,6 @@
 [package]
 name = "liubai-downloader"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "BlankDown 留白下载器：直链多线程动态分段 + 种子/磁力，两种合一"
@@ -16,6 +16,7 @@ serde_json = "1"
 tiny_http = "0.12"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "platform-verifier"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+url = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]

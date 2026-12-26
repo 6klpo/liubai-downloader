@@ -37,3 +37,8 @@
 ## 版本
 - 发版三处同步改版本号：`Cargo.toml`、`android/app/build.gradle.kts`（versionCode +1 / versionName）、README 与关于页文案。
 - compileSdk 37.2 / targetSdk 35 / minSdk 26（安卓 8.0 起，鸿蒙卓易通可装；卓易通早期底层安卓 12、鸿蒙 7 上安卓 16）。
+
+## v0.2.3 备注
+- librqbit 8.1 无连接数上限接口（SessionOptions/PeerConnectionOptions 只有超时与初始化并发），不要加假开关；种子单任务限速运行时改不了，下次入引擎生效；DHT/Tracker 改设置需新会话。
+- 前台服务 dataSync 类型需 FOREGROUND_SERVICE + FOREGROUND_SERVICE_DATA_SYNC 权限；安卓 14+ dataSync 有时长限制，超长下载待真机看。
+- SHA-256 自写实现（无新依赖），有标准向量测试。
