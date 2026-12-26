@@ -14,12 +14,34 @@ const UA_BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 const UA_ALT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0";
 
 // ---------- 设置 ----------
+fn d_threads() -> usize { 8 }
+fn d_true() -> bool { true }
+fn d_concurrent() -> usize { 3 }
+fn d_timeout() -> u64 { 15 }
+fn d_retry() -> u32 { 5 }
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default = "d_threads")]
     pub threads: usize,        // 直链并发线程，1..=32，默认 8
+    #[serde(default = "d_true")]
     pub classify: bool,        // 按类型自动分文件夹
+    #[serde(default = "d_true")]
     pub clipboard_watch: bool, // 剪贴板识别链接
+    #[serde(default)]
     pub download_dir: String,
+    #[serde(default = "d_concurrent")]
+    pub max_concurrent: usize, // 同时下载任务数 1..=10，超出的排队
+    #[serde(default)]
+    pub speed_limit_kbps: u64, // 全局限速 KB/s，0 = 不限
+    #[serde(default)]
+    pub proxy_url: String,     // http://或 socks5://，留空跟随系统
+    #[serde(default = "d_timeout")]
+    pub connect_timeout_secs: u64,
+    #[serde(default = "d_retry")]
+    pub retry_count: u32,      // 段失败自动重试次数
+    #[serde(default = "d_true")]
+    pub notify_on_complete: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -28,7 +50,21 @@ impl Default for Settings {
             classify: true,
             clipboard_watch: true,
             download_dir: default_download_dir().to_string_lossy().into_owned(),
+            max_concurrent: 3,
+            speed_limit_kbps: 0,
+            proxy_url: String::new(),
+            connect_timeout_secs: 15,
+            retry_count: 5,
+            notify_on_complete: true,
         }
+    }
+}
+impl Settings {
+    fn normalize(&mut self) {
+        self.threads = self.threads.clamp(1, 32);
+        self.max_concurrent = self.max_concurrent.clamp(1, 10);
+        self.connect_timeout_secs = self.connect_timeout_secs.clamp(3, 120);
+        self.retry_count = self.retry_count.min(20);
     }
 }
 fn home_dir() -> PathBuf {
@@ -184,11 +220,12 @@ fn sidecar_path(p: &Path) -> PathBuf {
 }
 
 // ---------- 任务模型 ----------
-#[derive(Clone, Copy, PartialEq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TaskState {
     Probing,
     Downloading,
+    Queued,
     Paused,
     Done,
     Error,
@@ -198,6 +235,7 @@ impl TaskState {
         match self {
             TaskState::Probing => "probing",
             TaskState::Downloading => "downloading",
+            TaskState::Queued => "queued",
             TaskState::Paused => "paused",
             TaskState::Done => "done",
             TaskState::Error => "error",
@@ -245,6 +283,8 @@ pub struct TorrentTask {
     handle: Mutex<Option<Arc<librqbit::ManagedTorrent>>>,
     state: Mutex<TaskState>,
     error: Mutex<Option<String>>,
+    cached_downloaded: AtomicU64, // 没 handle 时（重启恢复）显示的历史进度
+    cached_total: AtomicU64,
 }
 
 pub enum TaskKind {
@@ -274,10 +314,11 @@ static APP: OnceLock<Arc<App>> = OnceLock::new();
 pub fn app() -> Arc<App> {
     APP.get_or_init(|| {
         let settings = load_settings();
+        let (restored, max_id) = load_tasks();
         Arc::new(App {
             settings: Mutex::new(settings),
-            tasks: Mutex::new(Vec::new()),
-            next_id: AtomicU64::new(1),
+            tasks: Mutex::new(restored),
+            next_id: AtomicU64::new(max_id + 1),
             clipboard_pending: Mutex::new(None),
             clipboard_seen: Mutex::new(String::new()),
             clipboard_dismissed: Mutex::new(std::collections::HashSet::new()),
@@ -302,16 +343,147 @@ fn load_settings() -> Settings {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    s.threads = s.threads.clamp(1, 32);
+    s.normalize();
     if s.download_dir.is_empty() {
         s.download_dir = default_download_dir().to_string_lossy().into_owned();
     }
     s
 }
+fn current_settings() -> Settings { app().settings.lock().unwrap().clone() }
 fn save_settings(s: &Settings) {
     if let Ok(t) = serde_json::to_string_pretty(s) {
         let _ = std::fs::write(settings_path(), t);
     }
+}
+
+// ---------- 任务历史持久化（重启不丢） ----------
+#[derive(Serialize, Deserialize)]
+struct SavedTask {
+    id: u64,
+    kind: String,
+    url: String,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+    name: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    total: u64,
+    #[serde(default)]
+    downloaded: u64,
+    state: TaskState,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    notice: Option<String>,
+    #[serde(default)]
+    segments: Vec<(u64, u64, u64)>,
+}
+fn tasks_path() -> PathBuf { data_dir().join("liubai-tasks.json") }
+
+fn save_tasks() {
+    let app = app();
+    let saved: Vec<SavedTask> = app.tasks.lock().unwrap().iter().map(|e| match &e.kind {
+        TaskKind::Http(t) => SavedTask {
+            id: e.id, kind: "http".into(), url: t.url.clone(), headers: t.headers.clone(),
+            name: t.name.lock().unwrap().clone(),
+            path: t.path.lock().unwrap().as_ref().map(|p| p.to_string_lossy().into_owned()),
+            total: t.total.load(Ordering::SeqCst),
+            downloaded: t.downloaded.load(Ordering::SeqCst),
+            state: *t.state.lock().unwrap(),
+            error: t.error.lock().unwrap().clone(),
+            notice: t.notice.lock().unwrap().clone(),
+            segments: t.segments.lock().unwrap().iter()
+                .map(|sg| (sg.start, sg.end.load(Ordering::SeqCst), sg.done.load(Ordering::SeqCst))).collect(),
+        },
+        TaskKind::Torrent(t) => {
+            let (mut dl, mut tot) = (t.cached_downloaded.load(Ordering::SeqCst), t.cached_total.load(Ordering::SeqCst));
+            if let Some(h) = t.handle.lock().unwrap().as_ref() {
+                let st = h.stats();
+                dl = st.progress_bytes; tot = st.total_bytes;
+                t.cached_downloaded.store(dl, Ordering::SeqCst);
+                t.cached_total.store(tot, Ordering::SeqCst);
+            }
+            SavedTask {
+                id: e.id, kind: "torrent".into(), url: t.url.clone(), headers: Vec::new(),
+                name: t.name.lock().unwrap().clone(), path: None,
+                total: tot, downloaded: dl,
+                state: *t.state.lock().unwrap(),
+                error: t.error.lock().unwrap().clone(),
+                notice: None, segments: Vec::new(),
+            }
+        }
+    }).collect();
+    if let Ok(text) = serde_json::to_string(&saved) {
+        let tmp = data_dir().join("liubai-tasks.json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, tasks_path());
+        }
+    }
+}
+
+fn load_tasks() -> (Vec<Arc<TaskEntry>>, u64) {
+    let list: Vec<SavedTask> = std::fs::read_to_string(tasks_path())
+        .ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut max_id = 0u64;
+    let mut out = Vec::new();
+    for st in list {
+        max_id = max_id.max(st.id);
+        if st.kind == "torrent" {
+            // 种子重启后先以历史状态展示，点继续重新入引擎（已下部分靠校验续上）
+            let state = match st.state {
+                TaskState::Done => TaskState::Done,
+                TaskState::Error => TaskState::Error,
+                _ => TaskState::Paused,
+            };
+            out.push(Arc::new(TaskEntry { id: st.id, kind: TaskKind::Torrent(Arc::new(TorrentTask {
+                url: st.url, name: Mutex::new(st.name), handle: Mutex::new(None),
+                state: Mutex::new(state), error: Mutex::new(st.error),
+                cached_downloaded: AtomicU64::new(st.downloaded),
+                cached_total: AtomicU64::new(st.total),
+            })) }));
+        } else {
+            let path = st.path.as_ref().map(PathBuf::from);
+            let mut state = st.state;
+            let mut error = st.error;
+            match state {
+                TaskState::Done => {
+                    if path.as_ref().map(|p| !p.exists()).unwrap_or(true) {
+                        state = TaskState::Error;
+                        error = Some("文件不在了，可能被移动或删了。点继续可重新下载。".into());
+                    }
+                }
+                TaskState::Error => {}
+                _ => state = TaskState::Paused, // 下到一半关的，恢复为已暂停可续传
+            }
+            let segs: Vec<Arc<Segment>> = st.segments.iter()
+                .map(|&(start, end, done)| Arc::new(Segment {
+                    start, end: AtomicU64::new(end), done: AtomicU64::new(done),
+                    active: AtomicBool::new(false),
+                })).collect();
+            let downloaded = if segs.is_empty() { st.downloaded }
+                else { segs.iter().map(|x| x.done.load(Ordering::SeqCst)).sum() };
+            let range_mode = segs.len() > 1 || (st.total > 0 && segs.len() == 1 && segs[0].end.load(Ordering::SeqCst) != u64::MAX);
+            out.push(Arc::new(TaskEntry { id: st.id, kind: TaskKind::Http(Arc::new(HttpTask {
+                url: st.url, headers: st.headers,
+                name: Mutex::new(st.name), path: Mutex::new(path),
+                total: AtomicU64::new(st.total),
+                downloaded: AtomicU64::new(downloaded),
+                state: Mutex::new(state), error: Mutex::new(error),
+                notice: Mutex::new(st.notice),
+                segments_created: AtomicUsize::new(segs.len()),
+                segments: Mutex::new(segs),
+                paused: AtomicBool::new(state == TaskState::Paused),
+                cancelled: AtomicBool::new(false), failed: AtomicBool::new(false),
+                running: AtomicBool::new(false),
+                range_mode: AtomicBool::new(range_mode),
+                final_name: Mutex::new(None),
+                speed_sample: Mutex::new((Instant::now(), downloaded, 0.0)),
+                last_progress: Mutex::new(Instant::now()),
+            })) }));
+        }
+    }
+    (out, max_id)
 }
 
 // ---------- 直链探测（智能接管判断也用它） ----------
@@ -332,19 +504,53 @@ fn agent() -> ureq::Agent {
         .build();
     #[cfg(target_os = "android")]
     let tls = ureq::tls::TlsConfig::builder().build();
-    // 全局复用一个 Agent：连接池复用（keep-alive），分段请求不反复握手
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT
-        .get_or_init(|| {
-            ureq::Agent::config_builder()
-                .timeout_connect(Some(Duration::from_secs(15)))
-                .timeout_recv_response(Some(Duration::from_secs(30)))
-                .max_redirects(10)
-                .tls_config(tls)
-                .build()
-                .into()
-        })
-        .clone()
+    // 按（代理， 超时）缓存 Agent：连接池复用，设置改了自动换新 Agent 生效
+    let cs = current_settings();
+    let (proxy_url, timeout) = (cs.proxy_url.trim().to_string(), cs.connect_timeout_secs);
+    static AGENT: OnceLock<Mutex<Option<(String, u64, ureq::Agent)>>> = OnceLock::new();
+    let cache = AGENT.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap();
+    if let Some((p, t, ag)) = &*guard {
+        if *p == proxy_url && *t == timeout {
+            return ag.clone();
+        }
+    }
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(timeout)))
+        .timeout_recv_response(Some(Duration::from_secs(timeout.saturating_mul(2).max(30))))
+        .max_redirects(10)
+        .tls_config(tls);
+    if !proxy_url.is_empty() {
+        if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
+            builder = builder.proxy(Some(proxy));
+        }
+    }
+    // 代理留空：不覆盖，ureq 默认跟随系统环境变量
+    let ag: ureq::Agent = builder.build().into();
+    *guard = Some((proxy_url, timeout, ag.clone()));
+    ag
+}
+
+/// 全局限速：虚拟时间片预约，多 worker 共享一个额度。
+fn rate_limit(n: u64) {
+    let kbps = current_settings().speed_limit_kbps;
+    if kbps == 0 || n == 0 {
+        return;
+    }
+    static SLOT: OnceLock<Mutex<Instant>> = OnceLock::new();
+    let slot = SLOT.get_or_init(|| Mutex::new(Instant::now()));
+    let wait = {
+        let mut next = slot.lock().unwrap();
+        let now = Instant::now();
+        let start = (*next).max(now);
+        let dur = Duration::from_secs_f64(n as f64 / (kbps as f64 * 1024.0));
+        // 预约最多领先 2 秒，避免改设置后长时间还债
+        *next = (start + dur).min(now + Duration::from_secs(2));
+        start.saturating_duration_since(now)
+    };
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
 }
 
 fn filename_from(url: &str, headers: &ureq::http::HeaderMap) -> String {
@@ -563,11 +769,30 @@ pub fn add_http(url: String, headers: Vec<(String, String)>) -> u64 {
         last_progress: Mutex::new(Instant::now()),
     });
     app.tasks.lock().unwrap().push(Arc::new(TaskEntry { id, kind: TaskKind::Http(task.clone()) }));
+    save_tasks();
     spawn_http(task);
     id
 }
 
+fn active_http_count() -> usize {
+    app().tasks.lock().unwrap().iter().filter(|e| match &e.kind {
+        TaskKind::Http(t) => t.running.load(Ordering::SeqCst),
+        _ => false,
+    }).count()
+}
+
 fn spawn_http(task: Arc<HttpTask>) {
+    if task.running.load(Ordering::SeqCst) {
+        return;
+    }
+    // 同时下载任务数上限：超出的排队等，前面的下完自动接上
+    let limit = current_settings().max_concurrent;
+    if active_http_count() >= limit {
+        task.paused.store(false, Ordering::SeqCst);
+        *task.state.lock().unwrap() = TaskState::Queued;
+        save_tasks();
+        return;
+    }
     if task.running.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -576,14 +801,29 @@ fn spawn_http(task: Arc<HttpTask>) {
     std::thread::spawn(move || {
         run_http(&task);
         task.running.store(false, Ordering::SeqCst);
+        save_tasks();
+        promote_queued();
     });
+}
+
+fn promote_queued() {
+    let limit = current_settings().max_concurrent;
+    let queued: Vec<Arc<HttpTask>> = app().tasks.lock().unwrap().iter().filter_map(|e| match &e.kind {
+        TaskKind::Http(t) if *t.state.lock().unwrap() == TaskState::Queued => Some(t.clone()),
+        _ => None,
+    }).collect();
+    for t in queued {
+        if active_http_count() >= limit { break; }
+        spawn_http(t);
+    }
 }
 
 fn run_http(task: &Arc<HttpTask>) {
     let app = app();
     let settings = app.settings.lock().unwrap().clone();
     // 已有路径说明是暂停后恢复，跳过探测
-    let resumed = task.path.lock().unwrap().is_some() && !task.segments.lock().unwrap().is_empty();
+    let resumed = task.path.lock().unwrap().is_some()
+        && (!task.segments.lock().unwrap().is_empty() || task.downloaded.load(Ordering::SeqCst) > 0);
     if !resumed {
         // 核心体验：点下载立刻开始下。先用链接里的粗略文件名建任务、单段流式开下，
         // 探测在后台同时跑，准确文件名/大小/是否支持分段逐步补全到界面。
@@ -622,6 +862,24 @@ fn run_http(task: &Arc<HttpTask>) {
     *task.error.lock().unwrap() = None;
     let path = task.path.lock().unwrap().clone().unwrap();
     let part = part_path(&path);
+    if resumed && !part.exists() {
+        // 临时文件没了（被清掉）：进度作废，从头下但保留任务记录
+        for sg in task.segments.lock().unwrap().iter() { sg.done.store(0, Ordering::SeqCst); }
+        task.downloaded.store(0, Ordering::SeqCst);
+        let _ = std::fs::File::create(&part);
+        if task.range_mode.load(Ordering::SeqCst) {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&part) {
+                let _ = f.set_len(task.total.load(Ordering::SeqCst));
+            }
+        }
+    }
+    if task.segments.lock().unwrap().is_empty() {
+        *task.segments.lock().unwrap() = vec![Arc::new(Segment {
+            start: 0, end: AtomicU64::new(u64::MAX),
+            done: AtomicU64::new(task.downloaded.load(Ordering::SeqCst)),
+            active: AtomicBool::new(false),
+        })];
+    }
 
     // sidecar 定期保存（断电/关程序也能续）
     let saver_stop = Arc::new(AtomicBool::new(false));
@@ -906,6 +1164,7 @@ fn note_progress(task: &HttpTask) {
 
 fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment) -> bool {
     let range_mode = task.range_mode.load(Ordering::SeqCst);
+    let max_retry = current_settings().retry_count;
     let mut attempt = 0;
     loop {
         if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst) {
@@ -937,11 +1196,11 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment) -
                 }
                 if status >= 400 {
                     attempt += 1;
-                    if attempt >= 5 {
-                        *task.error.lock().unwrap() = Some(format!("服务器返回 {status}，重试 5 次仍失败。链接可能过期，可复制链接手动重新添加。"));
+                    if attempt > max_retry {
+                        *task.error.lock().unwrap() = Some(format!("服务器返回 {status}，重试 {max_retry} 次仍失败。链接可能过期，可复制链接手动重新添加。"));
                         return false;
                     }
-                    std::thread::sleep(Duration::from_millis(800 * attempt));
+                    std::thread::sleep(Duration::from_millis(800 * attempt as u64));
                     continue;
                 }
                 let mut reader = resp.body_mut().as_reader();
@@ -967,6 +1226,7 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment) -
                             }
                             seg.done.fetch_add(n as u64, Ordering::SeqCst);
                             task.downloaded.fetch_add(n as u64, Ordering::SeqCst);
+                            rate_limit(n as u64);
                             attempt = 0; // 有进展就不算连续失败，之前的断连不累积
                             note_progress(task);
                             if !range_mode && task.total.load(Ordering::SeqCst) == 0 {
@@ -988,19 +1248,19 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment) -
                     }
                 }
                 attempt += 1;
-                if attempt >= 5 {
-                    *task.error.lock().unwrap() = Some("连接多次中断，已自动重试 5 次。点继续可以断点续传。".into());
+                if attempt > max_retry {
+                    *task.error.lock().unwrap() = Some(format!("连接多次中断，已自动重试 {max_retry} 次。点继续可以断点续传。"));
                     return false;
                 }
-                std::thread::sleep(Duration::from_millis(800 * attempt));
+                std::thread::sleep(Duration::from_millis(800 * attempt as u64));
             }
             Err(e) => {
                 attempt += 1;
-                if attempt >= 5 {
+                if attempt > max_retry {
                     *task.error.lock().unwrap() = Some(friendly_http_error(&e));
                     return false;
                 }
-                std::thread::sleep(Duration::from_millis(800 * attempt));
+                std::thread::sleep(Duration::from_millis(800 * attempt as u64));
             }
         }
     }
@@ -1028,8 +1288,20 @@ pub fn add_torrent(url: String) -> u64 {
         handle: Mutex::new(None),
         state: Mutex::new(TaskState::Probing),
         error: Mutex::new(None),
+        cached_downloaded: AtomicU64::new(0),
+        cached_total: AtomicU64::new(0),
     });
     app.tasks.lock().unwrap().push(Arc::new(TaskEntry { id, kind: TaskKind::Torrent(task.clone()) }));
+    save_tasks();
+    start_torrent(task);
+    id
+}
+
+fn start_torrent(task: Arc<TorrentTask>) {
+    let app = app();
+    let url = task.url.clone();
+    *task.state.lock().unwrap() = TaskState::Probing;
+    *task.error.lock().unwrap() = None;
     let settings = app.settings.lock().unwrap().clone();
     let app2 = app.clone();
     app.runtime.spawn(async move {
@@ -1084,8 +1356,8 @@ pub fn add_torrent(url: String) -> u64 {
                 *task.state.lock().unwrap() = TaskState::Error;
             }
         }
+        save_tasks();
     });
-    id
 }
 
 fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
@@ -1256,19 +1528,25 @@ fn pause_task(id: u64) {
             }
         }
     }
+    save_tasks();
+    promote_queued();
 }
 fn resume_task(id: u64) {
     if let Some(entry) = find_task(id) {
         match &entry.kind {
             TaskKind::Http(t) => spawn_http(t.clone()),
             TaskKind::Torrent(t) => {
-                let app = app();
-                if let (Some(session), Some(handle)) = (app.torrent_session.lock().unwrap().clone(), t.handle.lock().unwrap().clone()) {
-                    app.runtime.spawn(async move {
-                        let _ = session.unpause(&handle).await;
-                    });
+                if t.handle.lock().unwrap().is_none() {
+                    start_torrent(t.clone()); // 重启恢复的种子重新入引擎
+                } else {
+                    let app = app();
+                    if let (Some(session), Some(handle)) = (app.torrent_session.lock().unwrap().clone(), t.handle.lock().unwrap().clone()) {
+                        app.runtime.spawn(async move {
+                            let _ = session.unpause(&handle).await;
+                        });
+                    }
+                    *t.state.lock().unwrap() = TaskState::Downloading;
                 }
-                *t.state.lock().unwrap() = TaskState::Downloading;
             }
         }
     }
@@ -1299,6 +1577,8 @@ fn delete_task(id: u64) {
             }
         }
     }
+    save_tasks();
+    promote_queued();
 }
 
 fn task_json(entry: &TaskEntry) -> serde_json::Value {
@@ -1349,7 +1629,8 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
         }
         TaskKind::Torrent(t) => {
             let handle = t.handle.lock().unwrap().clone();
-            let (mut downloaded, mut total, mut speed, mut up_speed, mut uploaded, mut finished) = (0u64, 0u64, 0f64, 0f64, 0u64, false);
+            let (mut downloaded, mut total, mut speed, mut up_speed, mut uploaded, mut finished) =
+                (t.cached_downloaded.load(Ordering::SeqCst), t.cached_total.load(Ordering::SeqCst), 0f64, 0f64, 0u64, false);
             let mut state = *t.state.lock().unwrap();
             if let Some(h) = &handle {
                 if let Some(n) = h.name() {
@@ -1446,7 +1727,7 @@ fn handle_request(mut req: tiny_http::Request) {
                 TaskKind::Http(t) if t.url == link => {
                     let st = *t.state.lock().unwrap();
                     let file_ok = t.path.lock().unwrap().as_ref().map(|p| p.exists()).unwrap_or(false);
-                    if st == TaskState::Downloading || st == TaskState::Probing || (st == TaskState::Done && file_ok) {
+                    if st == TaskState::Downloading || st == TaskState::Probing || st == TaskState::Queued || (st == TaskState::Done && file_ok) {
                         Some((e.id, st))
                     } else { None }
                 }
@@ -1485,23 +1766,42 @@ fn handle_request(mut req: tiny_http::Request) {
         }
         ("POST", "/api/settings") => {
             let body = read_body(&mut req);
-            let mut s = app.settings.lock().unwrap();
-            if let Some(v) = body["threads"].as_u64() {
-                s.threads = (v as usize).clamp(1, 32);
-            }
-            if let Some(v) = body["classify"].as_bool() {
-                s.classify = v;
-            }
-            if let Some(v) = body["clipboard_watch"].as_bool() {
-                s.clipboard_watch = v;
-            }
-            if let Some(v) = body["download_dir"].as_str() {
-                if !v.trim().is_empty() {
-                    s.download_dir = v.trim().to_string();
+            let mut err: Option<String> = None;
+            {
+                let mut s = app.settings.lock().unwrap();
+                if let Some(v) = body["threads"].as_u64() { s.threads = v as usize; }
+                if let Some(v) = body["classify"].as_bool() { s.classify = v; }
+                if let Some(v) = body["clipboard_watch"].as_bool() { s.clipboard_watch = v; }
+                if let Some(v) = body["max_concurrent"].as_u64() { s.max_concurrent = v as usize; }
+                if let Some(v) = body["speed_limit_kbps"].as_u64() { s.speed_limit_kbps = v; }
+                if let Some(v) = body["connect_timeout_secs"].as_u64() { s.connect_timeout_secs = v; }
+                if let Some(v) = body["retry_count"].as_u64() { s.retry_count = v as u32; }
+                if let Some(v) = body["notify_on_complete"].as_bool() { s.notify_on_complete = v; }
+                if let Some(v) = body["proxy_url"].as_str() {
+                    let v = v.trim().to_string();
+                    if v.is_empty() || ureq::Proxy::new(&v).is_ok() {
+                        s.proxy_url = v;
+                    } else {
+                        err = Some("代理地址格式不对，要像 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080，没保存。".into());
+                    }
                 }
+                if let Some(v) = body["download_dir"].as_str() {
+                    let v = v.trim().to_string();
+                    if !v.is_empty() {
+                        match std::fs::create_dir_all(&v) {
+                            Ok(()) => s.download_dir = v,
+                            Err(e) => err = Some(format!("这个下载目录建不了：{e}，没保存。")),
+                        }
+                    }
+                }
+                s.normalize();
+                save_settings(&s);
             }
-            save_settings(&s);
-            let _ = req.respond(json_response(serde_json::json!({"ok": true})));
+            promote_queued(); // 并发上限调大时排队的立刻接上
+            let _ = req.respond(json_response(match err {
+                Some(e) => serde_json::json!({"ok": false, "error": e}),
+                None => serde_json::json!({"ok": true}),
+            }));
         }
         ("GET", "/api/clipboard") => {
             let pending = app.clipboard_pending.lock().unwrap().clone();
@@ -1555,6 +1855,11 @@ pub fn run_server() {
     let _ = std::fs::create_dir_all(&app.settings.lock().unwrap().download_dir);
     #[cfg(not(target_os = "android"))]
     std::thread::spawn(clipboard_thread);
+    // 任务历史定期落盘：强杀/断电也不丢（最多丢几秒进度）
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(3));
+        save_tasks();
+    });
     let server = match tiny_http::Server::http(("127.0.0.1", PORT)) {
         Ok(s) => Arc::new(s),
         Err(_) => Arc::new(tiny_http::Server::http(("127.0.0.1", 0)).expect("bind")),
@@ -1600,8 +1905,10 @@ pub extern "system" fn Java_com_liubai_downloader_MainActivity_nativeStart(
         let app = app();
         {
             let mut s = app.settings.lock().unwrap();
-            if !dl.is_empty() {
+            // 只在没保存过可用目录时用默认的，用户在设置里改过的目录重启后保留
+            if !dl.is_empty() && !Path::new(&s.download_dir).exists() {
                 s.download_dir = dl;
+                save_settings(&s);
             }
         }
         run_server();

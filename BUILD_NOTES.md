@@ -1,0 +1,39 @@
+# BlankDown 构建笔记（踩过的坑，防重犯）
+
+## 安卓核心 .so 交叉编译
+- 命令：`cargo build --release --lib --target aarch64-linux-android`，产物拷到 `android/app/src/main/jniLibs/arm64-v8a/`。
+- **错误**：`cc-rs: failed to find tool "aarch64-linux-android-clang"`。
+  原因：NDK 的 llvm bin 目录不在 PATH，cc-rs 找不带 API 后缀的 clang。
+  修法：把 `$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin` 加进 PATH，并设
+  `CC_aarch64_linux_android=$NDK/.../aarch64-linux-android26-clang`、
+  `AR_aarch64_linux_android=$NDK/.../llvm-ar`。`.cargo/config.toml` 里 linker/ar 已指向 NDK。
+- 工具链都在持久目录 `~/workspace/tools/`（rust/jdk/gradle/android NDK+SDK），系统目录重启会丢，不要装系统目录。
+
+## Gradle 打 APK
+- 命令：`cd android && gradle assembleRelease`（或 `bash build-apk.sh`），签名复用 `android/debug.keystore`（不进仓库），保证覆盖升级。
+- **错误**：`Could not dispatch a message to the daemon`。
+  原因：本机网络策略拦进程间连接，Gradle daemon 起不来/连不上；`org.gradle.jvmargs` 与启动 JVM 参数不一致时还会 fork 单次 daemon，同样被拦。
+  修法：`gradle --stop` 后用 `--no-daemon`，且 `GRADLE_OPTS` 的 JVM 参数与项目 `org.gradle.jvmargs` 保持一致
+  （`-Xmx2G -Xms512M -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -Djava.net.preferIPv4Stack=true`），
+  命令行再带 `-Djava.net.preferIPv4Stack=true`（不加 daemon 连接会失败）。
+- Java 直连外网被网络策略拦（SSL 报错）：依赖下载走本地代理 `~/workspace/tools/local-proxy.py`（127.0.0.1:18080）
+  + 自定义 truststore `~/workspace/tools/gradle-home/cacerts`，配置在 `GRADLE_USER_HOME=~/workspace/tools/gradle-home/gradle.properties`，不要改仓库文件放本地配置。
+- configuration-cache 与部分插件不兼容，已在 gradle-home 关掉；parallel + build-cache 已开。
+
+## Rust 核心编译
+- **错误**：`temporary value dropped while borrowed`（`app().settings.lock()` 临时 Arc 提前释放）。
+  修法：先 `let a = app();` 再 lock，或用 `current_settings()` 拿克隆。
+- **错误**：`800 * attempt` 类型不匹配（attempt 改 u32 后）。
+  修法：`800 * attempt as u64`。
+- ureq 默认会读环境变量代理；设置里代理留空 = 跟随系统，不要强行 `proxy(None)`，否则本机/用户开魔法时直连失败。
+- 安卓上种子不用 aws-lc（交叉编译难），librqbit 关默认特性，HTTPS tracker 不可用（DHT/HTTP tracker 可用）。
+
+## 界面/数据
+- JSONObject 的 null 用 `optString` 会变成字符串 `"null"`：必须先判 `isNull`（v0.2.1 剪贴板 null 反复弹的根源）。
+- 任务历史存 `liubai-tasks.json`（data_dir），设置存 `liubai-settings.json`；新设置字段必须带 `#[serde(default)]`，否则旧设置文件解析失败被重置。
+- JNI `nativeStart` 传的默认下载目录只在没保存过可用目录时才用，否则用户改的目录重启被覆盖。
+- 同签名覆盖升级：keystore 必须保留复用，丢了就只能卸载重装（历史和设置全丢）。
+
+## 版本
+- 发版三处同步改版本号：`Cargo.toml`、`android/app/build.gradle.kts`（versionCode +1 / versionName）、README 与关于页文案。
+- compileSdk 37.2 / targetSdk 35 / minSdk 26（安卓 8.0 起，鸿蒙卓易通可装；卓易通早期底层安卓 12、鸿蒙 7 上安卓 16）。

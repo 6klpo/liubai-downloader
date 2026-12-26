@@ -39,6 +39,12 @@ object CoreApi {
         val classify: Boolean = true,
         val clipboardWatch: Boolean = true,
         val downloadDir: String = "",
+        val maxConcurrent: Int = 3,
+        val speedLimitKbps: Long = 0,
+        val proxyUrl: String = "",
+        val connectTimeoutSecs: Int = 15,
+        val retryCount: Int = 5,
+        val notifyOnComplete: Boolean = true,
     )
 
     fun categoryOf(filename: String): String {
@@ -162,20 +168,38 @@ object CoreApi {
                 classify = o.optBoolean("classify", true),
                 clipboardWatch = o.optBoolean("clipboard_watch", true),
                 downloadDir = o.optString("download_dir"),
+                maxConcurrent = o.optInt("max_concurrent", 3),
+                speedLimitKbps = o.optLong("speed_limit_kbps", 0),
+                proxyUrl = o.optString("proxy_url"),
+                connectTimeoutSecs = o.optInt("connect_timeout_secs", 15),
+                retryCount = o.optInt("retry_count", 5),
+                notifyOnComplete = o.optBoolean("notify_on_complete", true),
             )
         } catch (e: Exception) {
             null
         }
     }
 
-    fun saveSettings(s: Settings) {
-        request(
+    /** 返回 null 成功，否则失败原因（代理格式不对/目录建不了等）。 */
+    fun saveSettings(s: Settings): String? {
+        val text = request(
             "POST", "/api/settings",
             JSONObject()
                 .put("threads", s.threads)
                 .put("classify", s.classify)
-                .put("clipboard_watch", s.clipboardWatch),
-        )
+                .put("clipboard_watch", s.clipboardWatch)
+                .put("download_dir", s.downloadDir)
+                .put("max_concurrent", s.maxConcurrent)
+                .put("speed_limit_kbps", s.speedLimitKbps)
+                .put("proxy_url", s.proxyUrl)
+                .put("connect_timeout_secs", s.connectTimeoutSecs)
+                .put("retry_count", s.retryCount)
+                .put("notify_on_complete", s.notifyOnComplete),
+        ) ?: return "下载核心没响应，设置可能没保存。"
+        return try {
+            val o = JSONObject(text)
+            if (o.optBoolean("ok")) null else o.optNullableString("error") ?: "设置保存失败。"
+        } catch (e: Exception) { null }
     }
 
     data class ClipboardState(val pending: String?, val notice: String?)

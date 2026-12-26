@@ -6,6 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Environment
 import android.webkit.MimeTypeMap
 import android.widget.Toast
@@ -15,6 +19,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -77,6 +82,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -113,22 +119,47 @@ class MainActivity : ComponentActivity() {
         nativeStart(filesDir.absolutePath, downloadDir.absolutePath)
 
         val prefs = getSharedPreferences("blankdown", Context.MODE_PRIVATE)
-        var dark = prefs.getBoolean("dark", false)
-        applyBars(dark)
+        // themeMode: 0 跟随系统 1 浅色 2 深色（兼容旧版 dark 布尔）
+        var themeMode = prefs.getInt("themeMode", if (prefs.getBoolean("dark", false)) 2 else 1)
+        var accent = prefs.getInt("accent", 0)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
 
         clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard?.addPrimaryClipChangedListener { reportClipboard() }
         handleShareIntent(intent)
 
         setContent {
-            var darkState by remember { mutableStateOf(dark) }
+            var themeModeState by remember { mutableStateOf(themeMode) }
+            var accentState by remember { mutableStateOf(accent) }
+            val darkState = when (themeModeState) {
+                2 -> true
+                1 -> false
+                else -> isSystemInDarkTheme()
+            }
+            LaunchedEffect(darkState) { applyBars(darkState) }
             BlankDownApp(
                 dark = darkState,
+                themeMode = themeModeState,
+                accent = accentState,
+                onThemeModeChange = {
+                    themeModeState = it
+                    themeMode = it
+                    prefs.edit().putInt("themeMode", it).apply()
+                },
+                onAccentChange = {
+                    accentState = it
+                    accent = it
+                    prefs.edit().putInt("accent", it).apply()
+                },
                 onDarkChange = {
-                    darkState = it
-                    dark = it
-                    prefs.edit().putBoolean("dark", it).apply()
-                    applyBars(it)
+                    val mode = if (it) 2 else 1
+                    themeModeState = mode
+                    themeMode = mode
+                    prefs.edit().putInt("themeMode", mode).apply()
                 },
                 shareLink = pendingShareLink,
                 onShareLinkConsumed = { pendingShareLink = null },
@@ -200,21 +231,34 @@ data class Pal(
     val primary: Color,
 )
 
-fun palette(dark: Boolean): Pal = if (dark) {
-    Pal(
-        bg = Color(0xFF0D1019), card = Color(0xFF171B26), text = Color(0xFFE5E7EB),
-        sub = Color(0xFF9CA3AF), line = Color(0xFF232839), chipBg = Color(0xFF1E2433),
-        primary = Color(0xFF3B82F6),
-    )
-} else {
-    Pal(
-        bg = Color(0xFFF3F4F6), card = Color(0xFFFFFFFF), text = Color(0xFF111827),
-        sub = Color(0xFF6B7280), line = Color(0xFFE5E7EB), chipBg = Color(0xFFEEF1F6),
-        primary = Color(0xFF2563EB),
-    )
+val AccentColors = listOf(
+    "蓝色" to Color(0xFF2563EB),
+    "紫色" to Color(0xFF7C3AED),
+    "绿色" to Color(0xFF059669),
+    "橙色" to Color(0xFFEA580C),
+    "红色" to Color(0xFFDC2626),
+    "青色" to Color(0xFF0891B2),
+)
+
+fun palette(dark: Boolean, accent: Int = 0): Pal {
+    val primary = AccentColors.getOrElse(accent) { AccentColors[0] }.second
+    return if (dark) {
+        Pal(
+            bg = Color(0xFF0D1019), card = Color(0xFF171B26), text = Color(0xFFE5E7EB),
+            sub = Color(0xFF9CA3AF), line = Color(0xFF232839), chipBg = Color(0xFF1E2433),
+            primary = primary,
+        )
+    } else {
+        Pal(
+            bg = Color(0xFFF3F4F6), card = Color(0xFFFFFFFF), text = Color(0xFF111827),
+            sub = Color(0xFF6B7280), line = Color(0xFFE5E7EB), chipBg = Color(0xFFEEF1F6),
+            primary = primary,
+        )
+    }
 }
 
-val BlueGradient = Brush.horizontalGradient(listOf(Color(0xFF2E7CF6), Color(0xFF1D6FF2)))
+fun gradientOf(primary: Color): Brush =
+    Brush.horizontalGradient(listOf(primary.copy(alpha = 0.85f), primary))
 
 // ---------- 格式化 ----------
 fun fmtSize(bytes: Long): String {
@@ -247,6 +291,7 @@ fun stateLabel(t: CoreApi.Task): String = when {
     t.seeding -> "做种中"
     t.state == "probing" -> "准备中"
     t.state == "downloading" -> "下载中"
+    t.state == "queued" -> "等待中"
     t.state == "paused" -> "已暂停"
     t.state == "done" -> "已完成"
     t.state == "error" -> "失败"
@@ -267,11 +312,15 @@ fun categoryColor(cat: String): Color = when (cat) {
 @Composable
 fun BlankDownApp(
     dark: Boolean,
+    themeMode: Int,
+    accent: Int,
+    onThemeModeChange: (Int) -> Unit,
+    onAccentChange: (Int) -> Unit,
     onDarkChange: (Boolean) -> Unit,
     shareLink: String?,
     onShareLinkConsumed: () -> Unit,
 ) {
-    val pal = palette(dark)
+    val pal = palette(dark, accent)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -291,6 +340,7 @@ fun BlankDownApp(
     var categoryFilter by remember { mutableStateOf("全部") }
 
     val speedHistory = remember { mutableStateMapOf<Long, List<Double>>() }
+    val prevStates = remember { mutableStateMapOf<Long, String>() }
     val firstSeen = remember { mutableStateMapOf<Long, Long>() }
 
     fun refresh() {
@@ -298,6 +348,14 @@ fun BlankDownApp(
             val t = withContext(Dispatchers.IO) { CoreApi.fetchTasks() }
             if (t != null) {
                 coreReady = true
+                // 下载完成通知（只通知本次运行中刚下完的，历史已完成不重复弹）
+                for (task in t) {
+                    val prev = prevStates[task.id]
+                    if (prev != null && prev != "done" && task.state == "done" && settings.notifyOnComplete) {
+                        notifyComplete(context, task)
+                    }
+                    prevStates[task.id] = task.state
+                }
                 tasks = t
                 val now = System.currentTimeMillis()
                 for (task in t) {
@@ -375,13 +433,24 @@ fun BlankDownApp(
                         tab == 1 -> SettingsScreen(
                             pal = pal,
                             dark = dark,
+                            themeMode = themeMode,
+                            accent = accent,
                             settings = settings,
                             page = settingsPage,
                             onPage = { settingsPage = it },
+                            onThemeModeChange = onThemeModeChange,
+                            onAccentChange = onAccentChange,
                             onDarkChange = onDarkChange,
                             onSettingsChange = { s ->
                                 settings = s
-                                act { CoreApi.saveSettings(s) }
+                                scope.launch {
+                                    val err = withContext(Dispatchers.IO) { CoreApi.saveSettings(s) }
+                                    if (err != null) {
+                                        Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                                        val fresh = withContext(Dispatchers.IO) { CoreApi.fetchSettings() }
+                                        if (fresh != null) settings = fresh
+                                    }
+                                }
                             },
                         )
                         else -> DownloadScreen(
@@ -398,7 +467,7 @@ fun BlankDownApp(
                             onTaskAction = { id, a -> act { CoreApi.taskAction(id, a) } },
                             onPauseAll = {
                                 act {
-                                    tasks.filter { it.state == "downloading" || it.state == "probing" }
+                                    tasks.filter { it.state == "downloading" || it.state == "probing" || it.state == "queued" }
                                         .forEach { CoreApi.taskAction(it.id, "pause") }
                                 }
                             },
@@ -521,7 +590,7 @@ fun BlankDownApp(
                             .size(60.dp)
                             .shadow(10.dp, CircleShape)
                             .clip(CircleShape)
-                            .background(BlueGradient)
+                            .background(gradientOf(pal.primary))
                             .clickable { showAdd = true },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -632,7 +701,7 @@ fun DownloadScreen(
     val stateTabs = listOf("全部", "下载中", "已完成", "做种中", "失败", "已暂停")
     fun countFor(tab: String): Int = when (tab) {
         "全部" -> tasks.size
-        "下载中" -> tasks.count { it.state == "downloading" || it.state == "probing" }
+        "下载中" -> tasks.count { it.state == "downloading" || it.state == "probing" || it.state == "queued" }
         "已完成" -> tasks.count { it.state == "done" && !it.seeding }
         "做种中" -> tasks.count { it.seeding }
         "失败" -> tasks.count { it.state == "error" }
@@ -643,7 +712,7 @@ fun DownloadScreen(
     val shown = tasks.filter { t ->
         val stateOk = when (stateFilter) {
             "全部" -> true
-            "下载中" -> t.state == "downloading" || t.state == "probing"
+            "下载中" -> t.state == "downloading" || t.state == "probing" || t.state == "queued"
             "已完成" -> t.state == "done" && !t.seeding
             "做种中" -> t.seeding
             "失败" -> t.state == "error"
@@ -683,7 +752,7 @@ fun DownloadScreen(
                     .fillMaxWidth()
                     .shadow(8.dp, RoundedCornerShape(28.dp))
                     .clip(RoundedCornerShape(28.dp))
-                    .background(BlueGradient)
+                    .background(gradientOf(pal.primary))
                     .padding(20.dp),
             ) {
                 Column {
@@ -832,7 +901,7 @@ fun TaskRow(pal: Pal, task: CoreApi.Task, onClick: () -> Unit, onAction: (String
                     )
                 }
                 when {
-                    task.state == "downloading" || task.state == "probing" -> {
+                    task.state == "downloading" || task.state == "probing" || task.state == "queued" -> {
                         IconButton(onClick = { onAction("pause") }) {
                             Icon(BdIcons.Pause, contentDescription = "暂停", tint = pal.primary)
                         }
@@ -860,7 +929,7 @@ fun TaskRow(pal: Pal, task: CoreApi.Task, onClick: () -> Unit, onAction: (String
                     }
                 }
             }
-            if (task.state == "downloading" || task.state == "probing" || task.state == "paused") {
+            if (task.state == "downloading" || task.state == "probing" || task.state == "queued" || task.state == "paused") {
                 Spacer(Modifier.height(12.dp))
                 Box(
                     modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(pal.chipBg),
@@ -870,7 +939,7 @@ fun TaskRow(pal: Pal, task: CoreApi.Task, onClick: () -> Unit, onAction: (String
                             .fillMaxWidth(max(task.progress, 0.02f))
                             .height(6.dp)
                             .clip(RoundedCornerShape(3.dp))
-                            .background(BlueGradient),
+                            .background(gradientOf(pal.primary)),
                     )
                 }
                 Row(modifier = Modifier.padding(top = 8.dp)) {
@@ -1058,7 +1127,7 @@ fun DetailScreen(
                 ) {
                     Box(
                         modifier = Modifier.fillMaxWidth(max(task.progress, 0.02f)).height(8.dp)
-                            .clip(RoundedCornerShape(4.dp)).background(BlueGradient),
+                            .clip(RoundedCornerShape(4.dp)).background(gradientOf(pal.primary)),
                     )
                 }
                 val shownDetailError = task.error?.takeUnless {
@@ -1297,26 +1366,41 @@ data class SettingItem(
 fun SettingsScreen(
     pal: Pal,
     dark: Boolean,
+    themeMode: Int,
+    accent: Int,
     settings: CoreApi.Settings,
     page: String?,
     onPage: (String?) -> Unit,
+    onThemeModeChange: (Int) -> Unit,
+    onAccentChange: (Int) -> Unit,
     onDarkChange: (Boolean) -> Unit,
     onSettingsChange: (CoreApi.Settings) -> Unit,
 ) {
     if (page != null) {
         BackHandler { onPage(null) }
-        SettingsSubPage(pal, dark, settings, page, onBack = { onPage(null) }, onDarkChange, onSettingsChange)
+        SettingsSubPage(pal, dark, themeMode, accent, settings, page, onBack = { onPage(null) },
+            onThemeModeChange, onAccentChange, onSettingsChange)
         return
     }
     var query by remember { mutableStateOf("") }
+    val themeLabel = when (themeMode) { 0 -> "跟随系统"; 2 -> "深色模式"; else -> "浅色模式" }
+    val accentLabel = AccentColors.getOrElse(accent) { AccentColors[0] }.first
     val items = listOf(
-        SettingItem("appearance", "通用", "外观", if (dark) "深色模式" else "浅色模式", BdIcons.Moon),
+        SettingItem("appearance", "通用", "外观", "$themeLabel · 主题色$accentLabel", BdIcons.Moon),
         SettingItem("clipboard", "通用", "剪贴板识别", if (settings.clipboardWatch) "复制链接自动提示添加" else "已关闭", BdIcons.Check),
-        SettingItem("download", "下载", "下载设置", "线程 ${settings.threads} · 动态分段", BdIcons.Download),
+        SettingItem("notify", "通用", "通知", if (settings.notifyOnComplete) "下载完成时通知" else "已关闭", BdIcons.Check),
+        SettingItem("download", "下载", "下载设置",
+            "线程 ${settings.threads} · 同时 ${settings.maxConcurrent} 个" +
+                if (settings.speedLimitKbps > 0) " · 限速 ${settings.speedLimitKbps} KB/s" else " · 不限速",
+            BdIcons.Download),
         SettingItem("classify", "下载", "分类与识别", if (settings.classify) "按类型自动分文件夹" else "全部放一个文件夹", BdIcons.Folder),
         SettingItem("storage", "下载", "存储", settings.downloadDir.ifEmpty { "Download/LiubaiDownloads" }, BdIcons.File),
+        SettingItem("network", "网络", "网络与代理",
+            if (settings.proxyUrl.isEmpty()) "直连（跟随系统）· 超时 ${settings.connectTimeoutSecs} 秒 · 重试 ${settings.retryCount} 次"
+            else "代理 ${settings.proxyUrl} · 超时 ${settings.connectTimeoutSecs} 秒",
+            BdIcons.Search),
         SettingItem("torrent", "BitTorrent", "种子与磁力", "DHT / HTTP tracker，下完自动做种", BdIcons.Magnet),
-        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.0 · AGPL-3.0", BdIcons.Search),
+        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.2 · AGPL-3.0", BdIcons.Search),
     ).filter {
         query.isBlank() || it.title.contains(query) || it.subtitle.contains(query) || it.group.contains(query)
     }
@@ -1386,18 +1470,24 @@ fun SettingsScreen(
 fun SettingsSubPage(
     pal: Pal,
     dark: Boolean,
+    themeMode: Int,
+    accent: Int,
     settings: CoreApi.Settings,
     page: String,
     onBack: () -> Unit,
-    onDarkChange: (Boolean) -> Unit,
+    onThemeModeChange: (Int) -> Unit,
+    onAccentChange: (Int) -> Unit,
     onSettingsChange: (CoreApi.Settings) -> Unit,
 ) {
+    val context = LocalContext.current
     val title = when (page) {
         "appearance" -> "外观"
         "clipboard" -> "剪贴板识别"
+        "notify" -> "通知"
         "download" -> "下载设置"
         "classify" -> "分类与识别"
         "storage" -> "存储"
+        "network" -> "网络与代理"
         "torrent" -> "种子与磁力"
         else -> "关于 BlankDown"
     }
@@ -1418,42 +1508,157 @@ fun SettingsSubPage(
             Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 when (page) {
                     "appearance" -> {
-                        SwitchRow(pal, "深色模式", "界面和状态栏一起变深", dark) { onDarkChange(it) }
+                        Text("主题模式", color = pal.text, fontWeight = FontWeight.SemiBold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(0 to "跟随系统", 1 to "浅色", 2 to "深色").forEach { (mode, label) ->
+                                val selected = themeMode == mode
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = if (selected) pal.primary else pal.chipBg,
+                                    modifier = Modifier.clickable { onThemeModeChange(mode) },
+                                ) {
+                                    Text(label, color = if (selected) Color.White else pal.sub, fontSize = 13.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp))
+                                }
+                            }
+                        }
+                        Text("主题色", color = pal.text, fontWeight = FontWeight.SemiBold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            AccentColors.forEachIndexed { i, (label, color) ->
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Box(
+                                        modifier = Modifier.size(44.dp).clip(CircleShape).background(color)
+                                            .clickable { onAccentChange(i) },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (accent == i) {
+                                            Icon(BdIcons.Check, contentDescription = label, tint = Color.White,
+                                                modifier = Modifier.size(22.dp))
+                                        }
+                                    }
+                                    Text(label, color = pal.sub, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
+                                }
+                            }
+                        }
+                        Text("状态栏和导航栏会跟界面背景同色。", color = pal.sub, fontSize = 13.sp)
                     }
                     "clipboard" -> {
                         SwitchRow(pal, "剪贴板识别链接", "复制下载链接后提示添加，只看像链接的内容", settings.clipboardWatch) {
                             onSettingsChange(settings.copy(clipboardWatch = it))
                         }
                     }
+                    "notify" -> {
+                        SwitchRow(pal, "下载完成通知", "任务下完时发一条系统通知", settings.notifyOnComplete) {
+                            onSettingsChange(settings.copy(notifyOnComplete = it))
+                        }
+                        Text("第一次打开应用时会请求通知权限；如果拒绝了，去系统设置里给 BlankDown 打开通知。", color = pal.sub, fontSize = 13.sp)
+                    }
                     "download" -> {
                         Text("并发线程：${settings.threads}", color = pal.text, fontWeight = FontWeight.SemiBold)
                         Slider(
                             value = settings.threads.toFloat(),
                             onValueChange = { onSettingsChange(settings.copy(threads = it.toInt().coerceIn(1, 32))) },
-                            valueRange = 1f..32f,
-                            steps = 30,
+                            valueRange = 1f..32f, steps = 30,
                         )
+                        Text("段数不用调：小文件少分段，大文件边下边自动切细，哪段慢补哪段。服务器只支持单段时会明说。", color = pal.sub, fontSize = 13.sp)
+                        Text("同时下载任务：${settings.maxConcurrent} 个", color = pal.text, fontWeight = FontWeight.SemiBold)
+                        Slider(
+                            value = settings.maxConcurrent.toFloat(),
+                            onValueChange = { onSettingsChange(settings.copy(maxConcurrent = it.toInt().coerceIn(1, 10))) },
+                            valueRange = 1f..10f, steps = 8,
+                        )
+                        Text("超出的任务排队等待，前面的下完自动接上。", color = pal.sub, fontSize = 13.sp)
                         Text(
-                            "段数不用调：小文件少分段，大文件边下边自动切细，哪段慢补哪段。服务器只支持单段时会明说。",
-                            color = pal.sub, fontSize = 13.sp,
+                            if (settings.speedLimitKbps == 0L) "全局限速：不限速"
+                            else "全局限速：${settings.speedLimitKbps} KB/s",
+                            color = pal.text, fontWeight = FontWeight.SemiBold,
                         )
-                        Text(
-                            "点下载立刻开下，文件大小、分类这些信息在下载同时慢慢补全，不用等探测。",
-                            color = pal.sub, fontSize = 13.sp,
+                        val speedOptions = listOf(0L, 256L, 512L, 1024L, 2048L, 5120L, 10240L)
+                        val speedIndex = speedOptions.indexOf(settings.speedLimitKbps).coerceAtLeast(0)
+                        Slider(
+                            value = speedIndex.toFloat(),
+                            onValueChange = {
+                                onSettingsChange(settings.copy(speedLimitKbps = speedOptions[it.toInt().coerceIn(0, speedOptions.lastIndex)]))
+                            },
+                            valueRange = 0f..speedOptions.lastIndex.toFloat(),
+                            steps = speedOptions.size - 2,
                         )
+                        Text("限速对所有直链任务合计生效，滑到最左是不限速。", color = pal.sub, fontSize = 13.sp)
+                        Text("点下载立刻开下，文件大小、分类这些信息在下载同时慢慢补全，不用等探测。", color = pal.sub, fontSize = 13.sp)
                     }
                     "classify" -> {
                         SwitchRow(pal, "自动分类", "视频/音频/图片/文档/压缩包/程序分文件夹放", settings.classify) {
                             onSettingsChange(settings.copy(classify = it))
                         }
+                        SwitchRow(pal, "剪贴板识别链接", "复制下载链接后提示添加", settings.clipboardWatch) {
+                            onSettingsChange(settings.copy(clipboardWatch = it))
+                        }
                     }
                     "storage" -> {
                         Text("保存目录", color = pal.sub, fontSize = 12.sp)
                         Text(settings.downloadDir.ifEmpty { "Download/LiubaiDownloads" }, color = pal.text, fontSize = 14.sp)
-                        Text(
-                            "开启自动分类时，文件会进这个目录下对应的类型文件夹。断点续传记录跟文件放一起，删任务会清掉没下完的记录。",
-                            color = pal.sub, fontSize = 13.sp,
+                        val downloadRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
+                        val presets = listOf(
+                            "Download/LiubaiDownloads" to "$downloadRoot/LiubaiDownloads",
+                            "Download/BlankDown" to "$downloadRoot/BlankDown",
+                            "Download 根目录" to downloadRoot,
                         )
+                        presets.forEach { (label, path) ->
+                            val selected = settings.downloadDir == path
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = if (selected) pal.primary.copy(alpha = 0.12f) else pal.chipBg,
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    onSettingsChange(settings.copy(downloadDir = path))
+                                },
+                            ) {
+                                Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(label, color = pal.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(path, color = pal.sub, fontSize = 11.sp)
+                                    }
+                                    if (selected) Icon(BdIcons.Check, contentDescription = null, tint = pal.primary)
+                                }
+                            }
+                        }
+                        Text("新任务下到新目录，老任务文件不搬家。开启自动分类时文件进类型子文件夹。", color = pal.sub, fontSize = 13.sp)
+                    }
+                    "network" -> {
+                        var proxyText by remember(settings.proxyUrl) { mutableStateOf(settings.proxyUrl) }
+                        Text("代理服务器", color = pal.text, fontWeight = FontWeight.SemiBold)
+                        OutlinedTextField(
+                            value = proxyText,
+                            onValueChange = { proxyText = it },
+                            placeholder = { Text("留空跟随系统，如 http://127.0.0.1:7890", color = pal.sub, fontSize = 13.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(
+                                onClick = { onSettingsChange(settings.copy(proxyUrl = proxyText.trim())) },
+                                shape = RoundedCornerShape(14.dp),
+                            ) { Text("保存代理") }
+                            TextButton(onClick = {
+                                proxyText = ""
+                                onSettingsChange(settings.copy(proxyUrl = ""))
+                            }) { Text("清除") }
+                        }
+                        Text("支持 http:// 和 socks5:// 代理，只影响直链下载。留空时跟随系统（魔法软件开的系统代理照常生效）。", color = pal.sub, fontSize = 13.sp)
+                        Text("连接超时：${settings.connectTimeoutSecs} 秒", color = pal.text, fontWeight = FontWeight.SemiBold)
+                        Slider(
+                            value = settings.connectTimeoutSecs.toFloat(),
+                            onValueChange = { onSettingsChange(settings.copy(connectTimeoutSecs = it.toInt().coerceIn(3, 120))) },
+                            valueRange = 3f..60f, steps = 56,
+                        )
+                        Text("失败重试：${settings.retryCount} 次", color = pal.text, fontWeight = FontWeight.SemiBold)
+                        Slider(
+                            value = settings.retryCount.toFloat(),
+                            onValueChange = { onSettingsChange(settings.copy(retryCount = it.toInt().coerceIn(0, 20))) },
+                            valueRange = 0f..20f, steps = 19,
+                        )
+                        Text("关于 WiFi+移动数据双通道（聚合网卡）：安卓应用层没法把两个网络绑成一条连接一起下，那是系统/厂商层的功能，应用里加开关也是假的，所以不加。咱们靠多段并发把单条网络跑满；想双通道加速，开手机系统自带的双通道/网络加速功能即可。", color = pal.sub, fontSize = 13.sp)
                     }
                     "torrent" -> {
                         Text("支持磁力链接和 .torrent 种子文件。", color = pal.text, fontSize = 14.sp)
@@ -1464,13 +1669,30 @@ fun SettingsSubPage(
                     }
                     else -> {
                         Text("BlankDown 留白下载器", color = pal.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                        Text("版本 0.2.0（测试版）", color = pal.sub, fontSize = 13.sp)
+                        Text("版本 0.2.2（测试版）", color = pal.sub, fontSize = 13.sp)
+                        InfoLine(pal, "开发者", "留白（6klpo）")
+                        InfoLine(pal, "许可证", "AGPL-3.0")
+                        Text("项目地址", color = pal.sub, fontSize = 12.sp)
+                        Text(
+                            "https://github.com/6klpo/liubai-downloader",
+                            color = pal.primary, fontSize = 13.sp,
+                            modifier = Modifier.clickable {
+                                try {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/6klpo/liubai-downloader"))
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                } catch (e: Exception) {
+                                    Toast.makeText(context, "打不开浏览器，复制地址手动打开", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                        )
                         Text(
                             "直链多线程动态分段 + 种子/磁力，两种合一。下载核心用 Rust 写，安卓界面是原生 Compose。点下载立刻下，信息边下边补全。",
                             color = pal.sub, fontSize = 13.sp,
                         )
                         Text(
-                            "界面布局参考 FluxDown 手机版的路子（过渡版），后期会换自己的 UI。本项目以 AGPL-3.0 开源，源码在 GitHub：6klpo/liubai-downloader。",
+                            "声明：本项目界面布局参考 FluxDown 手机版的路子（过渡版），后期会换自己的 UI；下载核心为本项目自写。项目以 AGPL-3.0 许可证开源，使用、修改和分发请遵守该许可证。",
                             color = pal.sub, fontSize = 13.sp,
                         )
                     }
@@ -1488,5 +1710,38 @@ fun SwitchRow(pal: Pal, title: String, subtitle: String, checked: Boolean, onCha
             Text(subtitle, color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
         }
         Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+/** 下载完成系统通知。没权限时退回 Toast，不静默失败。 */
+fun notifyComplete(context: Context, task: CoreApi.Task) {
+    try {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(
+                NotificationChannel("download_done", "下载完成", NotificationManager.IMPORTANCE_DEFAULT)
+            )
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            Toast.makeText(context, "下载完成：${task.name}", Toast.LENGTH_LONG).show()
+            return
+        }
+        val launch = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val pending = android.app.PendingIntent.getActivity(
+            context, task.id.toInt(), launch,
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(context, "download_done")
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("下载完成")
+            .setContentText(task.name)
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(task.id.toInt(), notification)
+    } catch (e: Exception) {
+        Toast.makeText(context, "下载完成：${task.name}", Toast.LENGTH_LONG).show()
     }
 }
