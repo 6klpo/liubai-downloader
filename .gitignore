@@ -9,3 +9,7 @@ liubai-settings.json
 *.keystore
 /test-dl
 /.cargo
+/android/.gradle
+/android/app/build
+/android/local.properties
+/android/app/src/main/jniLibs/**/*.so

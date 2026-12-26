@@ -17,7 +17,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/agpl-3.0.txt
 参考来源说明（过渡版 UI）：
 本项目当前版本的界面布局参考了 FluxDown 手机版的 UI 路子
 （实时吞吐卡、状态标签、底部悬浮导航等布局思路），
-界面代码为本项目自写并与核心下载逻辑分离存放（ui/ 目录），
+安卓原生界面代码（Kotlin + Jetpack Compose）为本项目自写，
+与 Rust 核心下载逻辑分离（界面在 android/，核心在 src/），
 方便后期整体替换为自有 UI。按项目决定，本仓库许可证为
 AGPL-3.0-only；后期换回自有 UI 后再评估许可证。
 核心下载逻辑思路参考 IDM（动态分段、剪贴板识别）、aria2
