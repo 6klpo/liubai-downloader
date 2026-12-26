@@ -1,4 +1,4 @@
-//! 留白下载器核心：直链多线程动态分段下载 + 种子/磁力下载，本地网页界面。
+//! BlankDown 留白下载器核心：直链多线程动态分段下载 + 种子/磁力下载，本地网页界面。
 //! 借鉴思路（代码自写）：IDM 动态分段/剪贴板识别、aria2 断点续传、
 //! Motrix 简洁界面、FDM 自动分类、qBittorrent 做种信息。
 use serde::{Deserialize, Serialize};
@@ -157,6 +157,8 @@ pub struct HttpTask {
     cancelled: AtomicBool,
     failed: AtomicBool,
     running: AtomicBool,
+    range_mode: AtomicBool, // 探测确认支持 Range 后置 true，动态分段
+    final_name: Mutex<Option<String>>, // 探测补全的准确文件名（完成时改名用）
     speed_sample: Mutex<(Instant, u64, f64)>,
 }
 
@@ -463,7 +465,7 @@ pub fn add_http(url: String, headers: Vec<(String, String)>) -> u64 {
         path: Mutex::new(None),
         total: AtomicU64::new(0),
         downloaded: AtomicU64::new(0),
-        state: Mutex::new(TaskState::Probing),
+        state: Mutex::new(TaskState::Downloading),
         error: Mutex::new(None),
         notice: Mutex::new(None),
         segments: Mutex::new(Vec::new()),
@@ -472,6 +474,8 @@ pub fn add_http(url: String, headers: Vec<(String, String)>) -> u64 {
         cancelled: AtomicBool::new(false),
         failed: AtomicBool::new(false),
         running: AtomicBool::new(false),
+        range_mode: AtomicBool::new(false),
+        final_name: Mutex::new(None),
         speed_sample: Mutex::new((Instant::now(), 0, 0.0)),
     });
     app.tasks.lock().unwrap().push(Arc::new(TaskEntry { id, kind: TaskKind::Http(task.clone()) }));
@@ -497,90 +501,43 @@ fn run_http(task: &Arc<HttpTask>) {
     // 已有路径说明是暂停后恢复，跳过探测
     let resumed = task.path.lock().unwrap().is_some() && !task.segments.lock().unwrap().is_empty();
     if !resumed {
-        *task.state.lock().unwrap() = TaskState::Probing;
-        let p = match probe(&task.url, &task.headers) {
-            Ok(p) => p,
-            Err(e) => {
-                *task.error.lock().unwrap() = Some(e);
-                *task.state.lock().unwrap() = TaskState::Error;
-                return;
-            }
-        };
-        *task.name.lock().unwrap() = p.filename.clone();
+        // 核心体验：点下载立刻开始下。先用链接里的粗略文件名建任务、单段流式开下，
+        // 探测在后台同时跑，准确文件名/大小/是否支持分段逐步补全到界面。
+        let rough_name = task.name.lock().unwrap().clone();
         let base = PathBuf::from(&settings.download_dir);
-        let dir = if settings.classify { base.join(classify_dir(&p.filename)) } else { base };
+        let dir = if settings.classify { base.join(classify_dir(&rough_name)) } else { base.clone() };
         if let Err(e) = std::fs::create_dir_all(&dir) {
             *task.error.lock().unwrap() = Some(format!("建不了下载文件夹：{e}"));
             *task.state.lock().unwrap() = TaskState::Error;
             return;
         }
-        // 断点续传：同名 .part + sidecar 且 URL/大小对得上就接着下
-        let mut resumed_path: Option<PathBuf> = None;
-        let candidate = dir.join(&p.filename);
-        if let (Some(total), Ok(text)) = (p.total, std::fs::read_to_string(sidecar_path(&candidate))) {
-            if let Ok(sc) = serde_json::from_str::<Sidecar>(&text) {
-                if sc.url == task.url && sc.total == total && part_path(&candidate).exists() {
-                    task.total.store(total, Ordering::SeqCst);
-                    let segs: Vec<Arc<Segment>> = sc
-                        .segments
-                        .iter()
-                        .map(|&(start, end, done)| Arc::new(Segment { start, end: AtomicU64::new(end), done: AtomicU64::new(done), active: AtomicBool::new(false) }))
-                        .collect();
-                    task.downloaded.store(segs.iter().map(|s| s.done.load(Ordering::SeqCst)).sum(), Ordering::SeqCst);
-                    task.segments_created.store(segs.len(), Ordering::SeqCst);
-                    *task.segments.lock().unwrap() = segs;
-                    resumed_path = Some(candidate.clone());
-                }
+        // 有断点续传记录时走旧路：先探测核对大小再续，避免乐观开下冲掉已有进度
+        let candidate = dir.join(&rough_name);
+        if sidecar_path(&candidate).exists() && part_path(&candidate).exists() {
+            if !resume_from_sidecar(task, &settings, &dir) {
+                return;
             }
-        }
-        let path = resumed_path.unwrap_or_else(|| unique_path(&dir, &p.filename));
-        *task.path.lock().unwrap() = Some(path.clone());
-        if task.segments.lock().unwrap().is_empty() {
-            match (p.total, p.range_ok) {
-                (Some(total), true) => {
-                    task.total.store(total, Ordering::SeqCst);
-                    let n = initial_segments(total, settings.threads);
-                    let seg_size = total.div_ceil(n as u64);
-                    let mut segs = Vec::new();
-                    let mut start = 0;
-                    while start < total {
-                        let end = (start + seg_size).min(total);
-                        segs.push(Arc::new(Segment { start, end: AtomicU64::new(end), done: AtomicU64::new(0), active: AtomicBool::new(false) }));
-                        start = end;
-                    }
-                    task.segments_created.store(segs.len(), Ordering::SeqCst);
-                    *task.segments.lock().unwrap() = segs;
-                    // 预分配文件
-                    if let Ok(f) = std::fs::File::create(part_path(&path)) {
-                        let _ = f.set_len(total);
-                    }
-                }
-                _ => {
-                    // 不支持 Range 或不知道大小：单段下载，明确提示是服务器限制
-                    if let Some(total) = p.total {
-                        task.total.store(total, Ordering::SeqCst);
-                    }
-                    *task.notice.lock().unwrap() = Some(
-                        "这个服务器不支持多段/断点续传（常见于网盘直链限速），只能单段下，慢是服务器限制，不是下载器的问题。已尝试换浏览器标识重试。".into(),
-                    );
-                    *task.segments.lock().unwrap() = vec![Arc::new(Segment {
-                        start: 0,
-                        end: AtomicU64::new(p.total.unwrap_or(u64::MAX)),
-                        done: AtomicU64::new(0),
-                        active: AtomicBool::new(false),
-                    })];
-                    task.segments_created.store(1, Ordering::SeqCst);
-                    let _ = std::fs::File::create(part_path(&path));
-                }
-            }
+        } else {
+            let path = unique_path(&dir, &rough_name);
+            *task.path.lock().unwrap() = Some(path.clone());
+            *task.segments.lock().unwrap() = vec![Arc::new(Segment {
+                start: 0,
+                end: AtomicU64::new(u64::MAX),
+                done: AtomicU64::new(0),
+                active: AtomicBool::new(false),
+            })];
+            task.segments_created.store(1, Ordering::SeqCst);
+            let _ = std::fs::File::create(part_path(&path));
+            // 后台探测补全：准确文件名、总大小、Range 支持；确认可分段就动态切分加速
+            let t2 = task.clone();
+            let threads = settings.threads;
+            std::thread::spawn(move || enrich_from_probe(&t2, threads));
         }
     }
     *task.state.lock().unwrap() = TaskState::Downloading;
     *task.error.lock().unwrap() = None;
     let path = task.path.lock().unwrap().clone().unwrap();
     let part = part_path(&path);
-    let total = task.total.load(Ordering::SeqCst);
-    let range_mode = total > 0 && task.segments.lock().unwrap().len() > 0 && task.notice.lock().unwrap().is_none();
 
     // sidecar 定期保存（断电/关程序也能续）
     let saver_stop = Arc::new(AtomicBool::new(false));
@@ -589,18 +546,32 @@ fn run_http(task: &Arc<HttpTask>) {
     let saver = std::thread::spawn(move || {
         while !saver_stop2.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_secs(2));
-            if range_mode && !saver_stop2.load(Ordering::SeqCst) {
+            if saver_task.range_mode.load(Ordering::SeqCst) && !saver_stop2.load(Ordering::SeqCst) {
                 save_sidecar(&saver_task);
             }
         }
     });
 
-    let workers = if range_mode { settings.threads } else { 1 };
+    // 先起 1 个 worker 立刻开下；探测确认可分段后由 enrich 线程补起其余 worker
     let mut handles = Vec::new();
-    for _ in 0..workers {
+    {
         let task = task.clone();
         let part = part.clone();
-        handles.push(std::thread::spawn(move || http_worker(&task, &part, range_mode)));
+        handles.push(std::thread::spawn(move || http_worker(&task, &part)));
+    }
+    // 等探测结论（最多等 worker 结束）：若已切分段模式，补齐 worker 数
+    loop {
+        std::thread::sleep(Duration::from_millis(150));
+        if task.range_mode.load(Ordering::SeqCst) && handles.len() < settings.threads {
+            while handles.len() < settings.threads {
+                let task = task.clone();
+                let part = part.clone();
+                handles.push(std::thread::spawn(move || http_worker(&task, &part)));
+            }
+        }
+        if handles.iter().all(|h| h.is_finished()) {
+            break;
+        }
     }
     for h in handles {
         let _ = h.join();
@@ -612,16 +583,26 @@ fn run_http(task: &Arc<HttpTask>) {
         return;
     }
     if task.paused.load(Ordering::SeqCst) {
-        if range_mode {
+        if task.range_mode.load(Ordering::SeqCst) {
             save_sidecar(task);
         }
         *task.state.lock().unwrap() = TaskState::Paused;
         return;
     }
+    let total = task.total.load(Ordering::SeqCst);
     let downloaded = task.downloaded.load(Ordering::SeqCst);
     if total == 0 || downloaded >= total {
-        // 完成：改名去 .part
-        match std::fs::rename(&part, &path) {
+        // 完成：按探测补全的准确文件名改名（与粗略名不同时）
+        let mut final_path = path.clone();
+        if let Some(fname) = task.final_name.lock().unwrap().clone() {
+            if fname != rough_name_of(&path) {
+                let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                final_path = unique_path(&dir, &fname);
+                *task.name.lock().unwrap() = fname;
+                *task.path.lock().unwrap() = Some(final_path.clone());
+            }
+        }
+        match std::fs::rename(&part, &final_path) {
             Ok(()) => {
                 let _ = std::fs::remove_file(sidecar_path(&path));
                 *task.state.lock().unwrap() = TaskState::Done;
@@ -637,6 +618,123 @@ fn run_http(task: &Arc<HttpTask>) {
     } else {
         *task.state.lock().unwrap() = TaskState::Error;
     }
+}
+
+fn rough_name_of(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// 后台探测补全：不阻塞已开始的下载。确认支持 Range 时把剩余部分动态切段。
+fn enrich_from_probe(task: &Arc<HttpTask>, threads: usize) {
+    let p = match probe(&task.url, &task.headers) {
+        Ok(p) => p,
+        Err(_) => return, // 探测失败不打扰正在下的任务，单段下完即可
+    };
+    if task.cancelled.load(Ordering::SeqCst) {
+        return;
+    }
+    *task.final_name.lock().unwrap() = Some(p.filename.clone());
+    if *task.state.lock().unwrap() == TaskState::Downloading {
+        *task.name.lock().unwrap() = p.filename.clone();
+    }
+    if let Some(total) = p.total {
+        task.total.store(total, Ordering::SeqCst);
+    }
+    match (p.total, p.range_ok) {
+        (Some(total), true) if total > MIN_SPLIT => {
+            // 把初始单段的剩余部分切成多段，worker 随即并行加速
+            let mut segs = task.segments.lock().unwrap();
+            if segs.len() == 1 && segs[0].start == 0 {
+                let done = segs[0].done.load(Ordering::SeqCst);
+                if done < total {
+                    let n = initial_segments(total, threads).max(2);
+                    let seg_size = total.div_ceil(n as u64);
+                    let first_end = (done + seg_size).min(total);
+                    segs[0].end.store(first_end, Ordering::SeqCst);
+                    let mut start = first_end;
+                    while start < total {
+                        let end = (start + seg_size).min(total);
+                        segs.push(Arc::new(Segment {
+                            start,
+                            end: AtomicU64::new(end),
+                            done: AtomicU64::new(0),
+                            active: AtomicBool::new(false),
+                        }));
+                        start = end;
+                    }
+                    task.segments_created.store(segs.len(), Ordering::SeqCst);
+                    drop(segs);
+                    // 预分配到总大小（已写部分不受影响）
+                    if let Some(path) = task.path.lock().unwrap().clone() {
+                        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(part_path(&path)) {
+                            let _ = f.set_len(total);
+                        }
+                    }
+                    task.range_mode.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        _ => {
+            if task.total.load(Ordering::SeqCst) > 0 || !p.range_ok {
+                *task.notice.lock().unwrap() = Some(
+                    "这个服务器不支持多段/断点续传（常见于网盘直链限速），只能单段下，慢是服务器限制，不是下载器的问题。".into(),
+                );
+            }
+        }
+    }
+}
+
+/// 有 sidecar 时的恢复路径：探测核对后按记录续下。返回 false 表示已报错停下。
+fn resume_from_sidecar(task: &Arc<HttpTask>, settings: &Settings, dir: &Path) -> bool {
+    let p = match probe(&task.url, &task.headers) {
+        Ok(p) => p,
+        Err(e) => {
+            *task.error.lock().unwrap() = Some(e);
+            *task.state.lock().unwrap() = TaskState::Error;
+            return false;
+        }
+    };
+    *task.name.lock().unwrap() = p.filename.clone();
+    *task.final_name.lock().unwrap() = Some(p.filename.clone());
+    let candidate = dir.join(&p.filename);
+    if let (Some(total), Ok(text)) = (p.total, std::fs::read_to_string(sidecar_path(&candidate))) {
+        if let Ok(sc) = serde_json::from_str::<Sidecar>(&text) {
+            if sc.url == task.url && sc.total == total && part_path(&candidate).exists() {
+                task.total.store(total, Ordering::SeqCst);
+                let segs: Vec<Arc<Segment>> = sc
+                    .segments
+                    .iter()
+                    .map(|&(start, end, done)| Arc::new(Segment { start, end: AtomicU64::new(end), done: AtomicU64::new(done), active: AtomicBool::new(false) }))
+                    .collect();
+                task.downloaded.store(segs.iter().map(|s| s.done.load(Ordering::SeqCst)).sum(), Ordering::SeqCst);
+                task.segments_created.store(segs.len(), Ordering::SeqCst);
+                *task.segments.lock().unwrap() = segs;
+                *task.path.lock().unwrap() = Some(candidate);
+                task.range_mode.store(true, Ordering::SeqCst);
+                return true;
+            }
+        }
+    }
+    // 记录对不上：当新任务乐观开下
+    let path = unique_path(dir, &p.filename);
+    if let Some(total) = p.total {
+        task.total.store(total, Ordering::SeqCst);
+    }
+    *task.path.lock().unwrap() = Some(path.clone());
+    *task.segments.lock().unwrap() = vec![Arc::new(Segment {
+        start: 0,
+        end: AtomicU64::new(p.total.unwrap_or(u64::MAX)),
+        done: AtomicU64::new(0),
+        active: AtomicBool::new(false),
+    })];
+    task.segments_created.store(1, Ordering::SeqCst);
+    let _ = std::fs::File::create(part_path(&path));
+    if p.range_ok && p.total.map(|t| t > MIN_SPLIT).unwrap_or(false) {
+        let t2 = task.clone();
+        let threads = settings.threads;
+        std::thread::spawn(move || enrich_from_probe(&t2, threads));
+    }
+    true
 }
 
 /// 找一段来下：先找没人下的；没有就把剩余最大的一段切一半（work stealing）。
@@ -678,7 +776,7 @@ fn claim_segment(task: &HttpTask) -> Option<Arc<Segment>> {
     None
 }
 
-fn http_worker(task: &Arc<HttpTask>, part: &Path, range_mode: bool) {
+fn http_worker(task: &Arc<HttpTask>, part: &Path) {
     let file = match std::fs::OpenOptions::new().write(true).open(part) {
         Ok(f) => f,
         Err(e) => {
@@ -702,7 +800,7 @@ fn http_worker(task: &Arc<HttpTask>, part: &Path, range_mode: bool) {
                 continue;
             }
         };
-        let ok = download_segment(task, &file, &seg, range_mode);
+        let ok = download_segment(task, &file, &seg);
         seg.active.store(false, Ordering::SeqCst);
         if !ok {
             task.failed.store(true, Ordering::SeqCst);
@@ -711,7 +809,8 @@ fn http_worker(task: &Arc<HttpTask>, part: &Path, range_mode: bool) {
     }
 }
 
-fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, range_mode: bool) -> bool {
+fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment) -> bool {
+    let range_mode = task.range_mode.load(Ordering::SeqCst);
     let mut attempt = 0;
     loop {
         if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst) {
@@ -765,6 +864,8 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, r
                     match reader.read(&mut buf[..want]) {
                         Ok(0) => break, // 连接结束，外层判断是否下完
                         Ok(n) => {
+                            let n = n.min((seg.end.load(Ordering::SeqCst).saturating_sub(cur_pos)) as usize);
+                            if n == 0 { return true; }
                             if write_at(file, &buf[..n], cur_pos).is_err() {
                                 *task.error.lock().unwrap() = Some("写文件失败，磁盘可能满了。".into());
                                 return false;
@@ -1035,13 +1136,20 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
                 if state == TaskState::Downloading { s.2 } else { 0.0 }
             };
             serde_json::json!({
-                "id": entry.id, "kind": "http",
+                "id": entry.id, "kind": "http", "url": t.url,
                 "name": t.name.lock().unwrap().clone(),
                 "state": state.as_str(),
                 "downloaded": downloaded, "total": total,
                 "speed": speed,
                 "eta": if speed > 0.0 && total > downloaded { ((total - downloaded) as f64 / speed) as u64 } else { 0 },
                 "segments": t.segments_created.load(Ordering::SeqCst),
+                "url": t.url,
+                "seg_detail": t.segments.lock().unwrap().iter().map(|sg| serde_json::json!({
+                    "start": sg.start,
+                    "end": sg.end.load(Ordering::SeqCst),
+                    "done": sg.done.load(Ordering::SeqCst),
+                    "active": sg.active.load(Ordering::SeqCst),
+                })).collect::<Vec<_>>(),
                 "error": t.error.lock().unwrap().clone(),
                 "notice": t.notice.lock().unwrap().clone(),
                 "path": t.path.lock().unwrap().as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -1070,12 +1178,14 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
                 }
             }
             serde_json::json!({
-                "id": entry.id, "kind": "torrent",
+                "id": entry.id, "kind": "torrent", "url": t.url,
                 "name": t.name.lock().unwrap().clone(),
                 "state": state.as_str(),
                 "downloaded": downloaded, "total": total,
                 "speed": speed, "up_speed": up_speed, "uploaded": uploaded,
                 "eta": if speed > 0.0 && total > downloaded { ((total - downloaded) as f64 / speed) as u64 } else { 0 },
+                "url": t.url,
+                "uploaded": uploaded,
                 "error": t.error.lock().unwrap().clone(),
                 "notice": if finished { Some("下完了，正在做种（上传分享）。不想做种可以暂停或删除任务。".to_string()) } else { None },
             })
@@ -1084,7 +1194,7 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
 }
 
 // ---------- 本地网页界面服务 ----------
-const UI_HTML: &str = include_str!("ui.html");
+const UI_HTML: &str = include_str!("../ui/ui.html");
 
 fn json_response(v: serde_json::Value) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
     let body = serde_json::to_vec(&v).unwrap_or_default();
@@ -1228,7 +1338,7 @@ pub fn run_server() {
         Ok(s) => Arc::new(s),
         Err(_) => Arc::new(tiny_http::Server::http(("127.0.0.1", 0)).expect("bind")),
     };
-    println!("留白下载器已启动：http://{}", server.server_addr());
+    println!("BlankDown 已启动：http://{}", server.server_addr());
     let mut threads = Vec::new();
     for _ in 0..4 {
         let server = server.clone();

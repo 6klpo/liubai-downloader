@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
-  "name": "留白下载器接管",
+  "name": "BlankDown 接管",
   "version": "0.1.0",
   "description": "智能接管浏览器下载：先让下载器探测能不能下，能下才接管，不能下放行给浏览器，不抢了又报错。",
   "permissions": ["downloads", "cookies", "storage"],
   "host_permissions": ["<all_urls>", "http://127.0.0.1:17890/*"],
   "background": { "service_worker": "background.js" },
-  "action": { "default_title": "留白下载器接管（点击开关）" }
+  "action": { "default_title": "BlankDown 接管（点击开关）" }
 }

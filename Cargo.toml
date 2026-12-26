@@ -1,9 +1,9 @@
 [package]
 name = "liubai-downloader"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
-license = "MIT"
-description = "留白下载器：直链多线程动态分段 + 种子/磁力，两种合一"
+license = "AGPL-3.0-only"
+description = "BlankDown 留白下载器：直链多线程动态分段 + 种子/磁力，两种合一"
 
 [lib]
 name = "liubai_downloader"
