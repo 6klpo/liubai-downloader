@@ -46,6 +46,11 @@ object UiPrefs {
     fun load(context: Context) {
         if (loaded) return
         loaded = true
+        // 旧数据损坏/类型对不上不能让启动闪退：读失败就用默认值进界面
+        try { loadUnsafe(context) } catch (e: Throwable) { }
+    }
+
+    private fun loadUnsafe(context: Context) {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         themePack = p.getInt("themePack", 0)
         sizeUnitBinary = p.getBoolean("sizeUnitBinary", true)

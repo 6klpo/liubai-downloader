@@ -38,6 +38,10 @@
 - 发版三处同步改版本号：`Cargo.toml`、`android/app/build.gradle.kts`（versionCode +1 / versionName）、README 与关于页文案。
 - compileSdk 37.2 / targetSdk 35 / minSdk 26（安卓 8.0 起，鸿蒙卓易通可装；卓易通早期底层安卓 12、鸿蒙 7 上安卓 16）。
 
+## v0.2.5 备注
+- **事故**：v0.2.4 真机打开空白闪退。根因 `internal external fun nativeStart` 被 Kotlin 改名为 `nativeStart$app`，与 Rust JNI 符号 `Java_com_liubai_downloader_MainActivity_nativeStart` 对不上，onCreate 调 native 即 UnsatisfiedLinkError。external 方法禁止加 internal；发版前 strings 查 dex 方法名与 nm -D 查 .so 符号必须一致。
+- 启动兜底：loadLibrary/nativeStart/UiPrefs.load 全接 Throwable，核心失败进界面横幅报错，不空白闪退。
+
 ## v0.2.4 备注
 - 本机控制接口加 token 鉴权（core-token.txt，桌面 ui.html 从 URL 取 token 带请求头），CORS 收紧；重复 nativeStart 防重入。
 - Kotlin 局部函数前向引用会编译失败：局部函数须先声明后使用，或改成 lambda/成员函数。

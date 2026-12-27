@@ -114,21 +114,33 @@ import kotlin.math.max
 object CoreBootstrap {
     @Volatile private var started = false
 
-    fun ensureStarted(context: Context) {
-        CoreApi.init(context)
-        if (started) return
+    /** 核心启动失败原因（界面横幅显示）；启动成功为 null。失败不闪退，进界面报错。 */
+    var startError by mutableStateOf<String?>(null)
+        private set
+
+    fun ensureStarted(context: Context): Boolean {
+        try { CoreApi.init(context) } catch (e: Throwable) { }
+        if (started) return startError == null
         synchronized(this) {
-            if (started) return
-            val downloadDir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "LiubaiDownloads",
-            )
-            try { downloadDir.mkdirs() } catch (e: Exception) { }
-            // nativeStart 的 JNI 符号绑在 MainActivity 上；无 Activity 时用一个裸实例调用，
-            // 它只传路径字符串给 Rust，不依赖 Activity 生命周期。
-            val host = (context as? MainActivity) ?: MainActivity()
-            host.nativeStart(context.filesDir.absolutePath, downloadDir.absolutePath)
-            started = true
+            if (started) return startError == null
+            started = true // 先占位：失败也不在同一进程反复重试刷屏
+            return try {
+                val downloadDir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "LiubaiDownloads",
+                )
+                try { downloadDir.mkdirs() } catch (e: Exception) { }
+                // nativeStart 的 JNI 符号绑在 MainActivity 上；无 Activity 时用一个裸实例调用，
+                // 它只传路径字符串给 Rust，不依赖 Activity 生命周期。
+                val host = (context as? MainActivity) ?: MainActivity()
+                host.nativeStart(context.filesDir.absolutePath, downloadDir.absolutePath)
+                startError = null
+                true
+            } catch (e: Throwable) {
+                // UnsatisfiedLinkError 等也接住：界面照常打开并显示原因，不空白闪退
+                startError = "下载核心启动失败：${e.javaClass.simpleName} ${e.message ?: ""}".trim()
+                false
+            }
         }
     }
 }
@@ -136,11 +148,14 @@ object CoreBootstrap {
 class MainActivity : ComponentActivity() {
     companion object {
         init {
-            System.loadLibrary("liubai_downloader")
+            // 加载失败不让类初始化崩掉整个界面；错误在 CoreBootstrap 调 native 时统一报
+            try { System.loadLibrary("liubai_downloader") } catch (e: Throwable) { }
         }
     }
 
-    internal external fun nativeStart(dataDir: String, downloadDir: String)
+    // 注意：不能加 internal——Kotlin 会把字节码方法名改成 nativeStart$app，
+    // 与 Rust 导出的 JNI 符号 Java_..._MainActivity_nativeStart 对不上，启动即闪退（v0.2.4 事故）。
+    external fun nativeStart(dataDir: String, downloadDir: String)
 
     private var clipboard: ClipboardManager? = null
     private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
@@ -715,6 +730,20 @@ fun BlankDownApp(
                         .statusBarsPadding()
                         .padding(bottom = 96.dp),
                 ) {
+                    CoreBootstrap.startError?.let { err ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth().padding(16.dp),
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color(0xFFB3261E),
+                        ) {
+                            Text(
+                                "$err\n界面可正常打开，但下载功能暂不可用；请更新到修复版或把这行字发给开发者。",
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                modifier = Modifier.padding(16.dp),
+                            )
+                        }
+                    }
                     when {
                         detailTask != null -> DetailScreen(
                             pal = pal,
