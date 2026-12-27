@@ -122,3 +122,81 @@ object ScheduledStore {
         return due
     }
 }
+
+/**
+ * 剪贴板守卫（安卓层持久化）：
+ * - enabled/exts 缓存核心设置，Activity 在拿到核心设置前也知道该不该监听；
+ *   关闭时真停监听（MainActivity 按 enabled 注册/注销 listener）。
+ * - ignored：用户点过「忽略」的链接，持久化，重启不再弹。
+ * - selfCopied：应用自己复制出去的链接（长按复制），短时间内不反弹提示。
+ */
+object ClipboardGuard {
+    private const val KEY_ENABLED = "clip_watch_enabled"
+    private const val KEY_EXTS = "clip_watch_exts"
+    private const val KEY_EXTS_SET = "clip_watch_exts_set"
+    private const val KEY_IGNORED = "clip_ignored_links"
+    private const val KEY_SELF = "clip_self_copied"
+    private const val SELF_TTL_MS = 10 * 60_000L
+    private const val MAX_IGNORED = 200
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences("blankdown", Context.MODE_PRIVATE)
+
+    fun enabled(context: Context): Boolean = prefs(context).getBoolean(KEY_ENABLED, true)
+
+    /** 核心设置到达/保存时同步缓存。 */
+    fun syncFromSettings(context: Context, s: CoreApi.Settings) {
+        val p = prefs(context)
+        if (p.getBoolean(KEY_ENABLED, true) == s.clipboardWatch &&
+            (p.getString(KEY_EXTS, "") ?: "") == s.clipboardExtensions &&
+            p.getBoolean(KEY_EXTS_SET, false) == s.clipboardExtensionsSet
+        ) {
+            return // 没变化不写，服务每秒同步也不刷盘
+        }
+        p.edit()
+            .putBoolean(KEY_ENABLED, s.clipboardWatch)
+            .putString(KEY_EXTS, s.clipboardExtensions)
+            .putBoolean(KEY_EXTS_SET, s.clipboardExtensionsSet)
+            .apply()
+    }
+
+    /** 按缓存判断扩展名是否在监视范围（与界面 clipExtAllowed 同口径）。 */
+    fun extAllowed(context: Context, link: String): Boolean {
+        if (link.startsWith("magnet:")) return true
+        val p = prefs(context)
+        val exts = (p.getString(KEY_EXTS, "") ?: "")
+            .split(',', ' ', ';').map { it.trim().trimStart('.').lowercase() }
+            .filter { it.isNotEmpty() }
+        val set = p.getBoolean(KEY_EXTS_SET, false)
+        if (exts.isEmpty()) return set // 没手动设过且核心还没下发预置时先不乱弹；手动设为空=全部提示
+        val path = link.substringBefore('?').substringBefore('#')
+        val ext = path.substringAfterLast('.', "").lowercase()
+        return ext in exts
+    }
+
+    fun ignored(context: Context): Set<String> =
+        (prefs(context).getString(KEY_IGNORED, "") ?: "")
+            .split('\n').filter { it.isNotEmpty() }.toSet()
+
+    fun ignore(context: Context, link: String) {
+        val next = (ignored(context) + link).toList().takeLast(MAX_IGNORED)
+        prefs(context).edit().putString(KEY_IGNORED, next.joinToString("\n")).apply()
+    }
+
+    fun isIgnored(context: Context, link: String): Boolean = link in ignored(context)
+
+    /** 应用内复制链接前调用，剪贴板监听见到它不反弹。 */
+    fun markSelfCopied(context: Context, link: String) {
+        prefs(context).edit()
+            .putString(KEY_SELF, "$link\n${System.currentTimeMillis()}")
+            .apply()
+    }
+
+    fun isSelfCopied(context: Context, link: String): Boolean {
+        val raw = prefs(context).getString(KEY_SELF, "") ?: return false
+        val parts = raw.split('\n')
+        if (parts.size < 2 || parts[0] != link) return false
+        val at = parts[1].toLongOrNull() ?: return false
+        return System.currentTimeMillis() - at in 0..SELF_TTL_MS
+    }
+}

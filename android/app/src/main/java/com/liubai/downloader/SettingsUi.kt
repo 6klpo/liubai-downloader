@@ -56,6 +56,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -84,6 +87,8 @@ fun SettingsScreen(
     settings: CoreApi.Settings,
     page: String?,
     hasActiveTasks: Boolean,
+    tasks: List<CoreApi.Task>,
+    onRefresh: () -> Unit,
     onPage: (String?) -> Unit,
     onThemeModeChange: (Int) -> Unit,
     onAccentChange: (Int) -> Unit,
@@ -93,7 +98,7 @@ fun SettingsScreen(
     if (page != null) {
         BackHandler { onPage(null) }
         SettingsSubPage(
-            pal, dark, themeMode, accent, settings, page, hasActiveTasks,
+            pal, dark, themeMode, accent, settings, page, hasActiveTasks, tasks, onRefresh,
             onBack = { onPage(null) }, onThemeModeChange, onAccentChange, onSettingsChange,
         )
         return
@@ -111,8 +116,11 @@ fun SettingsScreen(
         SettingItem(
             "clipboard", "通用", "剪贴板识别",
             when {
-                !settings.clipboardWatch -> "已关闭"
-                settings.clipboardExtensions.isNotEmpty() -> "只提示 ${settings.clipboardExtensions} 等扩展名"
+                !settings.clipboardWatch -> "已关闭，不监听剪贴板"
+                settings.clipboardExtensionsSet && settings.clipboardExtensions.isEmpty() ->
+                    "全部链接都提示"
+                settings.clipboardExtensions.isNotEmpty() ->
+                    "只提示 ${settings.clipboardExtensions} 等类型"
                 else -> "复制链接自动提示添加"
             },
             BdIcons.Check,
@@ -128,7 +136,7 @@ fun SettingsScreen(
         ),
         SettingItem(
             "download", "下载", "下载设置",
-            "线程 ${settings.threads} · 同时 ${settings.maxConcurrent} 个" +
+            "${when (settings.segmentMode) { "max" -> "极速分段"; "fixed" -> "固定 ${settings.fixedSegments} 段"; else -> "智能分段" }} · 连接上限 ${settings.threads} · 同时 ${settings.maxConcurrent} 个" +
                 if (settings.speedLimitKbps > 0) " · 限速 ${settings.speedLimitKbps} KB/s" else " · 不限速",
             BdIcons.Download,
         ),
@@ -163,7 +171,12 @@ fun SettingsScreen(
             ).joinToString(" · ").ifEmpty { "保持唤醒 / 仅 WiFi / 电池优化 / 检查更新" },
             BdIcons.Settings,
         ),
-        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.3 · AGPL-3.0", BdIcons.Search),
+        SettingItem(
+            "backup", "系统", "备份与清理",
+            "导出/恢复任务与设置 · 清理已完成记录",
+            BdIcons.File,
+        ),
+        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.4 · AGPL-3.0", BdIcons.Search),
     ).filter {
         query.isBlank() || it.title.contains(query) || it.subtitle.contains(query) || it.group.contains(query)
     }
@@ -242,6 +255,8 @@ fun SettingsSubPage(
     settings: CoreApi.Settings,
     page: String,
     hasActiveTasks: Boolean,
+    tasks: List<CoreApi.Task>,
+    onRefresh: () -> Unit,
     onBack: () -> Unit,
     onThemeModeChange: (Int) -> Unit,
     onAccentChange: (Int) -> Unit,
@@ -259,6 +274,7 @@ fun SettingsSubPage(
         "network" -> "网络与代理"
         "torrent" -> "种子与磁力"
         "system" -> "系统与后台"
+        "backup" -> "备份与清理"
         else -> "关于 BlankDown"
     }
     Column(
@@ -278,58 +294,22 @@ fun SettingsSubPage(
             Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 when (page) {
                     "appearance" -> AppearancePage(pal, themeMode, accent, onThemeModeChange, onAccentChange)
-                    "clipboard" -> {
-                        SwitchRow(pal, "剪贴板识别链接", "复制下载链接后提示添加，只看像链接的内容", settings.clipboardWatch) {
-                            onSettingsChange(settings.copy(clipboardWatch = it))
-                        }
-                        var extText by remember(settings.clipboardExtensions) {
-                            mutableStateOf(settings.clipboardExtensions)
-                        }
-                        Text("只监视这些扩展名", color = pal.text, fontWeight = FontWeight.SemiBold)
-                        OutlinedTextField(
-                            value = extText,
-                            onValueChange = { extText = it },
-                            placeholder = { Text("如 zip,apk,mp4；留空 = 所有链接都提示", color = pal.sub, fontSize = 13.sp) },
-                            shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(
-                                onClick = {
-                                    val cleaned = extText.split(',', ' ', ';', '\n')
-                                        .map { it.trim().trimStart('.').lowercase() }
-                                        .filter { it.isNotEmpty() }.distinct().joinToString(",")
-                                    extText = cleaned
-                                    onSettingsChange(settings.copy(clipboardExtensions = cleaned))
-                                    Toast.makeText(context, "已保存", Toast.LENGTH_SHORT).show()
-                                },
-                                shape = RoundedCornerShape(14.dp),
-                            ) { Text("保存扩展名") }
-                            TextButton(onClick = {
-                                extText = ""
-                                onSettingsChange(settings.copy(clipboardExtensions = ""))
-                            }) { Text("清空（全部提示）") }
-                        }
-                        Text(
-                            "填了扩展名后，剪贴板里只有对应类型的文件链接才弹窗，磁力链接不受影响。网页链接本身没有扩展名时不会提示。",
-                            color = pal.sub, fontSize = 13.sp,
-                        )
-                    }
+                    "clipboard" -> ClipboardPage(pal, settings, onSettingsChange)
                     "notify" -> {
-                        SwitchRow(pal, "常驻进度通知", "下载中在通知栏常驻显示总进度和速度，后台也不容易被杀", settings.notifyProgress) {
+                        SwitchRow(pal, "常驻进度通知", "下载中在通知栏常驻显示总进度和速度；关掉只留系统要求的最低保活通知，完成/失败提醒照常。", settings.notifyProgress) {
                             onSettingsChange(settings.copy(notifyProgress = it))
                             if (it && hasActiveTasks) DownloadService.ensureRunning(context)
                         }
-                        SwitchRow(pal, "下载完成通知", "任务下完时发一条系统通知", settings.notifyOnComplete) {
+                        SwitchRow(pal, "下载完成通知", "任务下完时发一条系统通知，应用在后台也能收到；关掉就只能打开应用看。", settings.notifyOnComplete) {
                             onSettingsChange(settings.copy(notifyOnComplete = it))
                         }
-                        SwitchRow(pal, "下载失败通知", "任务失败时发一条系统通知，带失败原因", settings.notifyOnError) {
+                        SwitchRow(pal, "下载失败通知", "任务失败时发一条系统通知并带失败原因，方便及时重试；关掉失败了也不提醒。", settings.notifyOnError) {
                             onSettingsChange(settings.copy(notifyOnError = it))
                         }
-                        SwitchRow(pal, "提示音", "完成/失败通知响一声（常驻进度不响）", UiPrefs.notifySound) {
+                        SwitchRow(pal, "提示音", "完成/失败通知响一声（常驻进度不响）；关掉只弹通知不响。", UiPrefs.notifySound) {
                             UiPrefs.notifySound = it; UiPrefs.save(context)
                         }
-                        SwitchRow(pal, "震动", "完成/失败通知震一下", UiPrefs.notifyVibrate) {
+                        SwitchRow(pal, "震动", "完成/失败通知震一下；关掉不震。", UiPrefs.notifyVibrate) {
                             UiPrefs.notifyVibrate = it; UiPrefs.save(context)
                         }
                         Text("第一次打开应用时会请求通知权限；如果拒绝了，去系统设置里给 BlankDown 打开通知。", color = pal.sub, fontSize = 13.sp)
@@ -340,11 +320,143 @@ fun SettingsSubPage(
                     "network" -> NetworkPage(pal, settings, onSettingsChange)
                     "torrent" -> TorrentPage(pal, settings, onSettingsChange)
                     "system" -> SystemPage(pal, settings, onSettingsChange)
+                    "backup" -> BackupPage(pal, tasks, settings, onSettingsChange, onRefresh)
                     else -> AboutPage(pal)
                 }
             }
         }
     }
+}
+
+/** 剪贴板监视扩展名分类卡片：点选整类，手动补充，全部提示/恢复预置。 */
+val ClipboardExtGroups = listOf(
+    "安装包" to listOf("apk", "xapk", "apks"),
+    "压缩包" to listOf("zip", "rar", "7z", "tar", "gz", "xz", "bz2", "zst"),
+    "视频" to listOf("mp4", "mkv", "avi", "mov", "webm", "flv", "ts", "rmvb", "m4v"),
+    "音乐" to listOf("mp3", "flac", "wav", "aac", "ogg", "m4a", "opus"),
+    "文档" to listOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "epub", "mobi"),
+    "镜像" to listOf("iso", "img", "dmg"),
+    "种子" to listOf("torrent"),
+)
+
+@Composable
+private fun ClipboardPage(
+    pal: Pal,
+    settings: CoreApi.Settings,
+    onSettingsChange: (CoreApi.Settings) -> Unit,
+) {
+    val context = LocalContext.current
+    SwitchRow(
+        pal, "剪贴板识别链接",
+        "打开后复制下载链接会提示添加，只看像链接的内容；关掉立刻停止监听剪贴板，不再读取。代价：复制链接时多一次弹窗确认。",
+        settings.clipboardWatch,
+    ) {
+        onSettingsChange(settings.copy(clipboardWatch = it))
+    }
+    val currentExts = settings.clipboardExtensions.split(',', ' ', ';')
+        .map { it.trim().trimStart('.').lowercase() }.filter { it.isNotEmpty() }.toSet()
+    val allGroupExts = ClipboardExtGroups.flatMap { it.second }.toSet()
+    val manualExts = currentExts - allGroupExts
+    val allPrompt = settings.clipboardExtensionsSet && currentExts.isEmpty()
+
+    Text("只提示这些类型", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        when {
+            allPrompt -> "当前：全部链接都提示（包括没有扩展名的网页链接）。"
+            !settings.clipboardExtensionsSet ->
+                "当前：核心默认预置的常用类型，点下面的分类卡片即可改成自己的选择。"
+            else -> "当前：只提示选中的类型，磁力链接不受影响。"
+        },
+        color = pal.sub, fontSize = 12.sp,
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        ClipboardExtGroups.chunked(2).forEach { rowGroups ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                rowGroups.forEach { (label, exts) ->
+                    val selected = !allPrompt && exts.all { it in currentExts }
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (selected) pal.primary else pal.chipBg,
+                        modifier = Modifier.weight(1f).clickable {
+                            val next = if (selected) currentExts - exts.toSet()
+                            else currentExts + exts
+                            onSettingsChange(
+                                settings.copy(
+                                    clipboardExtensions = next.sorted().joinToString(","),
+                                    clipboardExtensionsSet = true,
+                                ),
+                            )
+                        },
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                label,
+                                color = if (selected) Color.White else pal.text,
+                                fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                            )
+                            Text(
+                                exts.take(4).joinToString(" ") + if (exts.size > 4) " …" else "",
+                                color = if (selected) Color.White.copy(alpha = 0.85f) else pal.sub,
+                                fontSize = 11.sp, textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
+                if (rowGroups.size == 1) Spacer(Modifier.weight(1f))
+            }
+        }
+    }
+    var manualText by remember(settings.clipboardExtensions) {
+        mutableStateOf(manualExts.sorted().joinToString(","))
+    }
+    Text("手动添加扩展名", color = pal.text, fontWeight = FontWeight.SemiBold)
+    OutlinedTextField(
+        value = manualText,
+        onValueChange = { manualText = it },
+        placeholder = { Text("分类里没有的，如 exe,dmg；逗号分隔", color = pal.sub, fontSize = 13.sp) },
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Button(
+            onClick = {
+                val manual = manualText.split(',', ' ', ';', '\n')
+                    .map { it.trim().trimStart('.').lowercase() }
+                    .filter { it.isNotEmpty() }.toSet()
+                val kept = currentExts.intersect(allGroupExts)
+                onSettingsChange(
+                    settings.copy(
+                        clipboardExtensions = (kept + manual).sorted().joinToString(","),
+                        clipboardExtensionsSet = true,
+                    ),
+                )
+                Toast.makeText(context, "已保存", Toast.LENGTH_SHORT).show()
+            },
+            shape = RoundedCornerShape(14.dp),
+        ) { Text("保存手动扩展名") }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        TextButton(onClick = {
+            onSettingsChange(
+                settings.copy(clipboardExtensions = "", clipboardExtensionsSet = true),
+            )
+        }) { Text("全部链接都提示") }
+        TextButton(onClick = {
+            // 恢复核心预置：清掉手动标记，下次取设置时核心下发预置表
+            onSettingsChange(
+                settings.copy(clipboardExtensions = "", clipboardExtensionsSet = false),
+            )
+            Toast.makeText(context, "已恢复默认预置，重新打开设置页查看", Toast.LENGTH_SHORT).show()
+        }) { Text("恢复默认预置") }
+    }
+    Text(
+        "填了类型后，剪贴板里只有对应文件链接才弹窗；网页链接没有扩展名时只在「全部链接都提示」下才弹。忽略过的链接不会再弹，自己在应用里复制的链接也不会反弹。",
+        color = pal.sub, fontSize = 13.sp,
+    )
 }
 
 @Composable
@@ -434,7 +546,7 @@ private fun AppearancePage(
         CustomColorPicker(pal)
     }
     if (UiPrefs.themePack == THEME_PACK_RAINBOW) {
-        Text("彩虹流彩：主色和渐变会自己慢慢变色。", color = pal.sub, fontSize = 13.sp)
+        Text("彩虹流彩：主色、背景和卡片会低饱和慢慢变色，不晃眼。", color = pal.sub, fontSize = 13.sp)
     }
     BackgroundPicker(pal)
     SwitchRow(
@@ -457,10 +569,10 @@ private fun AppearancePage(
         onValueChange = { UiPrefs.uiScale = it; UiPrefs.save(context) },
         valueRange = 0.85f..1.2f, steps = 6,
     )
-    SwitchRow(pal, "紧凑列表", "任务卡片更矮，一屏看更多；关掉是舒适密度", UiPrefs.compactList) {
+    SwitchRow(pal, "紧凑列表", "打开后任务卡片更矮、一屏看更多；关掉是舒适密度，字大一点。", UiPrefs.compactList) {
         UiPrefs.compactList = it; UiPrefs.save(context)
     }
-    SwitchRow(pal, "隐藏任务来源", "列表不显示 HTTP/BT，详情不显示来源地址", UiPrefs.hideSource) {
+    SwitchRow(pal, "隐藏任务来源", "打开后列表不显示 HTTP/BT、详情不显示来源地址，截图分享时不泄漏链接。", UiPrefs.hideSource) {
         UiPrefs.hideSource = it; UiPrefs.save(context)
     }
     Text("状态栏和导航栏会跟界面背景同色。", color = pal.sub, fontSize = 13.sp)
@@ -468,20 +580,61 @@ private fun AppearancePage(
 
 @Composable
 private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: (CoreApi.Settings) -> Unit) {
-    Text("并发线程：${settings.threads}", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text("分段模式", color = pal.text, fontWeight = FontWeight.SemiBold)
+    val segmentModes = listOf(
+        Triple("smart", "智能分段（推荐）", "按文件大小和速度自适应增减连接，涨速才加连接、不涨就回收，省电也稳。"),
+        Triple("max", "极速分段", "尽量切最多段抢速度，保留最小段长；代价是连接多、更费电，服务器可能限流。"),
+        Triple("fixed", "固定分段", "每个文件固定切成你选的段数；段数太高对小文件没用，还可能被服务器拒绝。"),
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        segmentModes.forEach { (value, label, desc) ->
+            val selected = settings.segmentMode == value
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = if (selected) pal.primary.copy(alpha = 0.14f) else pal.chipBg,
+                modifier = Modifier.fillMaxWidth().clickable {
+                    onSettingsChange(settings.copy(segmentMode = value))
+                },
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    Text(
+                        label,
+                        color = if (selected) pal.primary else pal.text,
+                        fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(desc, color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
+                }
+            }
+        }
+    }
+    if (settings.segmentMode == "fixed") {
+        Text("固定段数：${settings.fixedSegments} 段", color = pal.text, fontWeight = FontWeight.SemiBold)
+        Slider(
+            value = settings.fixedSegments.toFloat(),
+            onValueChange = {
+                onSettingsChange(settings.copy(fixedSegments = it.toInt().coerceIn(1, 128)))
+            },
+            valueRange = 1f..128f, steps = 126,
+        )
+    }
+    Text("并发连接上限：${settings.threads}", color = pal.text, fontWeight = FontWeight.SemiBold)
     Slider(
         value = settings.threads.toFloat(),
-        onValueChange = { onSettingsChange(settings.copy(threads = it.toInt().coerceIn(1, 32))) },
-        valueRange = 1f..32f, steps = 30,
+        onValueChange = { onSettingsChange(settings.copy(threads = it.toInt().coerceIn(1, 128))) },
+        valueRange = 1f..128f, steps = 126,
     )
-    Text("段数不用调：小文件少分段，大文件边下边自动切细，哪段慢补哪段。服务器只支持单段时会明说。", color = pal.sub, fontSize = 13.sp)
+    Text(
+        "这是单个任务最多同时开的连接数（1–128）。智能模式下实际连接会自己增减，不会盲目开满；" +
+            "服务器只支持单段时会明说。开太高可能被服务器限流或断开。",
+        color = pal.sub, fontSize = 13.sp,
+    )
     Text("同时下载任务：${settings.maxConcurrent} 个", color = pal.text, fontWeight = FontWeight.SemiBold)
     Slider(
         value = settings.maxConcurrent.toFloat(),
         onValueChange = { onSettingsChange(settings.copy(maxConcurrent = it.toInt().coerceIn(1, 10))) },
         valueRange = 1f..10f, steps = 8,
     )
-    Text("超出的任务排队等待，前面的下完自动接上。", color = pal.sub, fontSize = 13.sp)
+    Text("同时开太多会互相抢带宽、更费电；超出的任务排队等待，前面的下完自动接上。", color = pal.sub, fontSize = 13.sp)
     Text(
         if (settings.speedLimitKbps == 0L) "全局限速：不限速" else "全局限速：${settings.speedLimitKbps} KB/s",
         color = pal.text, fontWeight = FontWeight.SemiBold,
@@ -496,7 +649,7 @@ private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSetting
         valueRange = 0f..speedOptions.lastIndex.toFloat(),
         steps = speedOptions.size - 2,
     )
-    Text("限速对直链和种子下载合计生效，滑到最左是不限速。单个任务的限速在任务长按菜单里设。", color = pal.sub, fontSize = 13.sp)
+    Text("限速对直链和种子下载合计生效，滑到最左是不限速；开着能给其他应用留带宽，代价是下得慢。单个任务的限速在任务长按菜单里设。", color = pal.sub, fontSize = 13.sp)
 
     Text("同名文件已存在时", color = pal.text, fontWeight = FontWeight.SemiBold)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -517,12 +670,33 @@ private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSetting
     }
 
     Text("浏览器标识（User-Agent）", color = pal.text, fontWeight = FontWeight.SemiBold)
-    Text("有些站点按标识给不同文件或限速，换一个试试。", color = pal.sub, fontSize = 12.sp)
+    Text(
+        "有些站点按标识给不同文件或限速。智能适配会依次试 Chrome、Edge、Firefox、Safari、BlankDown，" +
+            "并记住每个站点成功用的那个，下次直接用；代价是第一次失败时多试几次。",
+        color = pal.sub, fontSize = 12.sp,
+    )
     val uaOptions = listOf(
         "chrome" to "Chrome", "firefox" to "Firefox", "edge" to "Edge",
         "safari" to "Safari", "blankdown" to "BlankDown", "custom" to "自定义",
     )
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // 智能适配置顶整行
+        val smartSelected = settings.userAgent == "smart"
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = if (smartSelected) pal.primary else pal.chipBg,
+            modifier = Modifier.fillMaxWidth().clickable {
+                onSettingsChange(settings.copy(userAgent = "smart"))
+            },
+        ) {
+            Text(
+                "智能适配（推荐）",
+                color = if (smartSelected) Color.White else pal.sub, fontSize = 13.sp,
+                fontWeight = if (smartSelected) FontWeight.Bold else FontWeight.Normal,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+            )
+        }
         uaOptions.chunked(3).forEach { rowOptions ->
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 rowOptions.forEach { (value, label) ->
@@ -537,7 +711,8 @@ private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSetting
                         Text(
                             label, color = if (selected) Color.White else pal.sub, fontSize = 13.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                            modifier = Modifier.padding(vertical = 9.dp),
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 9.dp),
                         )
                     }
                 }
@@ -559,10 +734,10 @@ private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSetting
         ) { Text("保存自定义标识") }
     }
 
-    SwitchRow(pal, "静默下载", "剪贴板识别到链接直接开始下，不弹窗确认", settings.silentDownload) {
+    SwitchRow(pal, "静默下载", "打开后剪贴板识别到链接直接开始下、不弹窗确认；代价是复制到不想下的链接也会被下下来。", settings.silentDownload) {
         onSettingsChange(settings.copy(silentDownload = it))
     }
-    SwitchRow(pal, "下载完校验完整性", "下完做哈希校验，文件损坏会提示（大文件要多花一点时间）", settings.hashCheck) {
+    SwitchRow(pal, "下载完校验完整性", "下完做哈希校验并和期望值对照，文件损坏会明确提示；代价是大文件要多花一点时间读盘。", settings.hashCheck) {
         onSettingsChange(settings.copy(hashCheck = it))
     }
     Text("点下载立刻开下，文件大小、分类这些信息在下载同时慢慢补全，不用等探测。", color = pal.sub, fontSize = 13.sp)
@@ -573,7 +748,7 @@ private fun ClassifyPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange:
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var editing by remember { mutableStateOf<Int?>(null) } // -1 = 新增
-    SwitchRow(pal, "自动分类", "按下面的分类表把文件分文件夹放；关掉全部放下载目录", settings.classify) {
+    SwitchRow(pal, "自动分类", "打开后按下面的分类表把文件分文件夹放，找文件方便；关掉全部放下载目录根下。只对新任务生效。", settings.classify) {
         onSettingsChange(settings.copy(classify = it))
     }
     Text("分类表（从上到下匹配，顺序即优先级）", color = pal.text, fontWeight = FontWeight.SemiBold)
@@ -740,7 +915,7 @@ private fun StoragePage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
         },
         shape = RoundedCornerShape(14.dp),
     ) { Text("用这个目录") }
-    SwitchRow(pal, "跟随上次目录", "新建下载默认用上次选的保存目录", settings.followLastDir) {
+    SwitchRow(pal, "跟随上次目录", "打开后新建下载默认用上次选的保存目录，省得每次选；关掉每次用上面的保存目录。", settings.followLastDir) {
         onSettingsChange(settings.copy(followLastDir = it))
     }
     Text("新任务下到新目录，老任务文件不搬家。开启自动分类时文件进类型子文件夹。目录建不了会直接报错，不会偷偷换地方。", color = pal.sub, fontSize = 13.sp)
@@ -749,12 +924,78 @@ private fun StoragePage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
 @Composable
 private fun NetworkPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: (CoreApi.Settings) -> Unit) {
     var proxyText by remember(settings.proxyUrl) { mutableStateOf(settings.proxyUrl) }
+    // 代理里带账号密码时默认密码样式遮住，可手动显示
+    var proxyVisible by remember { mutableStateOf(false) }
+    val proxyHasPassword = proxyText.contains("@") &&
+        proxyText.substringBefore("@").substringAfter("://", "").contains(":")
     Text("代理服务器", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        "直链下载走哪个代理。跟随系统就是用手机/魔法软件开的系统代理；" +
+            "本机端口是给手机上开着的代理软件用的，点卡片直接填好。填错会连不上下载。",
+        color = pal.sub, fontSize = 12.sp,
+    )
+    // 跟随系统 + 本机常用端口卡片
+    val proxyCards = listOf(
+        Triple("跟随系统", "留空", ""),
+        Triple("本机 7890", "http", "http://127.0.0.1:7890"),
+        Triple("本机 1080", "socks5", "socks5://127.0.0.1:1080"),
+        Triple("本机 7891", "http", "http://127.0.0.1:7891"),
+        Triple("本机 10809", "socks5", "socks5://127.0.0.1:10809"),
+        Triple("本机 10808", "socks5", "socks5://127.0.0.1:10808"),
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        proxyCards.chunked(3).forEach { rowCards ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                rowCards.forEach { (label, sub, value) ->
+                    val selected = settings.proxyUrl == value
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (selected) pal.primary else pal.chipBg,
+                        modifier = Modifier.weight(1f).clickable {
+                            proxyText = value
+                            onSettingsChange(settings.copy(proxyUrl = value))
+                        },
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(vertical = 9.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                label,
+                                color = if (selected) Color.White else pal.text,
+                                fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                            )
+                            Text(
+                                sub,
+                                color = if (selected) Color.White.copy(alpha = 0.85f) else pal.sub,
+                                fontSize = 11.sp, textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
     OutlinedTextField(
         value = proxyText,
         onValueChange = { proxyText = it },
-        placeholder = { Text("留空跟随系统，如 http://127.0.0.1:7890", color = pal.sub, fontSize = 13.sp) },
+        placeholder = { Text("手动填，如 http://127.0.0.1:7890", color = pal.sub, fontSize = 13.sp) },
         singleLine = true,
+        visualTransformation = if (proxyHasPassword && !proxyVisible) {
+            PasswordVisualTransformation()
+        } else {
+            VisualTransformation.None
+        },
+        trailingIcon = if (proxyHasPassword) {
+            {
+                TextButton(onClick = { proxyVisible = !proxyVisible }) {
+                    Text(if (proxyVisible) "隐藏" else "显示", fontSize = 12.sp)
+                }
+            }
+        } else {
+            null
+        },
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth(),
     )
@@ -766,9 +1007,9 @@ private fun NetworkPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
         TextButton(onClick = {
             proxyText = ""
             onSettingsChange(settings.copy(proxyUrl = ""))
-        }) { Text("清除") }
+        }) { Text("清除（跟随系统）") }
     }
-    Text("支持 http:// 和 socks5:// 代理，只影响直链下载。留空时跟随系统（魔法软件开的系统代理照常生效）。", color = pal.sub, fontSize = 13.sp)
+    Text("支持 http:// 和 socks5:// 代理，可带账号密码（输入框会遮住密码）；只影响直链下载，种子连接不走这里。", color = pal.sub, fontSize = 13.sp)
     Text("连接超时：${settings.connectTimeoutSecs} 秒", color = pal.text, fontWeight = FontWeight.SemiBold)
     Slider(
         value = settings.connectTimeoutSecs.toFloat(),
@@ -797,10 +1038,10 @@ private fun NetworkPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
 @Composable
 private fun TorrentPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: (CoreApi.Settings) -> Unit) {
     val context = LocalContext.current
-    SwitchRow(pal, "启用种子/磁力", "关掉后磁力和 .torrent 添加会直接报已关闭", settings.btEnabled) {
+    SwitchRow(pal, "启用种子/磁力", "打开才能下磁力和 .torrent；关掉后添加会直接报已关闭，已在下的种子任务也会停。", settings.btEnabled) {
         onSettingsChange(settings.copy(btEnabled = it))
     }
-    SwitchRow(pal, "下完自动做种", "下完继续上传分享；关掉下完就停", settings.btSeedEnabled) {
+    SwitchRow(pal, "下完自动做种", "打开后下完继续上传分享给别人；代价是费流量费电，关掉下完就停。", settings.btSeedEnabled) {
         onSettingsChange(settings.copy(btSeedEnabled = it))
     }
     Text(
@@ -848,25 +1089,9 @@ private fun TorrentPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
         valueRange = 0f..upOptions.lastIndex.toFloat(),
         steps = upOptions.size - 2,
     )
-    SwitchRow(pal, "DHT 找源", "不用 tracker 也能找到 peer；改完重启应用（新会话）生效", settings.btDht) {
+    SwitchRow(pal, "DHT 找源", "打开后不用 tracker 也能找到 peer，冷门种子更容易下；代价是多一点网络开销，改完重启应用生效。", settings.btDht) {
         onSettingsChange(settings.copy(btDht = it))
     }
-    Text(
-        if (settings.btMaxConnections == 0) "最大连接数：引擎默认"
-        else "最大连接数：${settings.btMaxConnections}",
-        color = pal.text, fontWeight = FontWeight.SemiBold,
-    )
-    val connOptions = listOf(0, 50, 100, 200, 300, 500)
-    val connIndex = connOptions.indexOf(settings.btMaxConnections).coerceAtLeast(0)
-    Slider(
-        value = connIndex.toFloat(),
-        onValueChange = {
-            onSettingsChange(settings.copy(btMaxConnections = connOptions[it.toInt().coerceIn(0, connOptions.lastIndex)]))
-        },
-        valueRange = 0f..connOptions.lastIndex.toFloat(),
-        steps = connOptions.size - 2,
-    )
-    Text("连接数改完重启应用（新会话）生效。连太多会费电费流量，手机上 100~200 够用。", color = pal.sub, fontSize = 13.sp)
     var trackers by remember(settings.btTrackers) { mutableStateOf(settings.btTrackers) }
     Text("额外 Tracker（每行一个）", color = pal.text, fontWeight = FontWeight.SemiBold)
     OutlinedTextField(
@@ -877,15 +1102,36 @@ private fun TorrentPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
         modifier = Modifier.fillMaxWidth(),
         minLines = 3,
     )
-    Button(
-        onClick = {
-            onSettingsChange(settings.copy(btTrackers = trackers.trim()))
-            Toast.makeText(context, "已保存，重启应用后新会话生效", Toast.LENGTH_SHORT).show()
-        },
-        shape = RoundedCornerShape(14.dp),
-    ) { Text("保存 Tracker") }
+    val scope = rememberCoroutineScope()
+    var updatingTrackers by remember { mutableStateOf(false) }
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Button(
+            onClick = {
+                onSettingsChange(settings.copy(btTrackers = trackers.trim()))
+                Toast.makeText(context, "已保存，重启应用后新会话生效", Toast.LENGTH_SHORT).show()
+            },
+            shape = RoundedCornerShape(14.dp),
+        ) { Text("保存 Tracker") }
+        Button(
+            onClick = {
+                if (updatingTrackers) return@Button
+                updatingTrackers = true
+                scope.launch {
+                    val (msg, fresh) = withContext(Dispatchers.IO) { CoreApi.updateTrackers() }
+                    updatingTrackers = false
+                    if (fresh != null) {
+                        trackers = fresh
+                        onSettingsChange(settings.copy(btTrackers = fresh))
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            shape = RoundedCornerShape(14.dp),
+        ) { Text(if (updatingTrackers) "更新中…" else "一键更新 Tracker") }
+    }
     Text(
-        "安卓版走 DHT 和 HTTP tracker；HTTPS tracker 暂时用不了，个别种子找 peer 会慢。",
+        "已内置一批公开 Tracker，一键更新会联网拉最新列表替换；手动填的保存后重启应用（新会话）生效。" +
+            "安卓版走 DHT 和 HTTP tracker，HTTPS tracker 暂时用不了，个别种子找 peer 会慢。",
         color = pal.sub, fontSize = 13.sp,
     )
 }
@@ -893,16 +1139,16 @@ private fun TorrentPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
 @Composable
 private fun SystemPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: (CoreApi.Settings) -> Unit) {
     val context = LocalContext.current
-    SwitchRow(pal, "下载时保持屏幕常亮", "有任务在下时屏幕不自动熄，费电", settings.keepAwake) {
+    SwitchRow(pal, "下载时保持唤醒", "打开后下载中屏幕不自动熄、切后台也持有唤醒锁防系统休眠断下载；代价是明显费电。", settings.keepAwake) {
         onSettingsChange(settings.copy(keepAwake = it))
     }
-    SwitchRow(pal, "仅 WiFi 下载", "切到移动数据自动暂停全部，连回 WiFi 自动继续（只继续被它暂停的）", settings.wifiOnly) {
+    SwitchRow(pal, "仅 WiFi 下载", "打开后切到移动数据自动暂停、连回 WiFi 自动继续（只继续被它暂停的，你手动操作的不会被覆盖）；代价是没 WiFi 时下不了。", settings.wifiOnly) {
         onSettingsChange(settings.copy(wifiOnly = it))
         if (it) DownloadService.ensureRunning(context)
     }
     Text(
-        if (settings.lowBatteryPercent == 0) "低电量自动停止：关闭"
-        else "低电量自动停止：电量低于 ${settings.lowBatteryPercent}% 且没充电时暂停，恢复后继续",
+        if (settings.lowBatteryPercent == 0) "低电量自动停止：关闭（电量再低也继续下）"
+        else "低电量自动停止：电量低于 ${settings.lowBatteryPercent}% 且没充电时暂停，充电或电量恢复后继续（手动继续的不覆盖）",
         color = pal.text, fontWeight = FontWeight.SemiBold,
     )
     val batteryOptions = listOf(0, 5, 10, 15, 20, 30, 50)
@@ -917,12 +1163,12 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: (
         valueRange = 0f..batteryOptions.lastIndex.toFloat(),
         steps = batteryOptions.size - 2,
     )
-    SwitchRow(pal, "启动时继续未完成", "打开应用自动继续上次暂停的任务（失败的不自动重试）", settings.resumeOnStart) {
+    SwitchRow(pal, "启动时继续未完成", "打开后打开应用自动继续上次暂停的任务（失败的不自动重试）；代价是可能一开应用就开始费流量。", settings.resumeOnStart) {
         onSettingsChange(settings.copy(resumeOnStart = it))
     }
     Text(
-        if (settings.autoCleanDoneDays == 0L) "已完成记录保留：一直保留"
-        else "已完成记录保留：${settings.autoCleanDoneDays} 天（只删记录，文件保留）",
+        if (settings.autoCleanDoneDays == 0L) "已完成记录保留：一直保留（记录会越积越多）"
+        else "已完成记录保留：${settings.autoCleanDoneDays} 天后自动删记录，文件保留不动",
         color = pal.text, fontWeight = FontWeight.SemiBold,
     )
     val cleanOptions = listOf(0L, 7L, 30L, 90L, 365L)
@@ -1035,11 +1281,182 @@ fun shareLog(context: Context) {
     }
 }
 
+/**
+ * 备份与清理（从下载页三点菜单归位到设置）：
+ * 导出含任务链接与全部设置，可能含代理账号密码，导出前明确提醒。
+ */
+@Composable
+private fun BackupPage(
+    pal: Pal,
+    tasks: List<CoreApi.Task>,
+    settings: CoreApi.Settings,
+    onSettingsChange: (CoreApi.Settings) -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var confirmExport by remember { mutableStateOf(false) }
+    var confirmClear by remember { mutableStateOf(false) }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    try {
+                        context.contentResolver.openOutputStream(uri)?.use {
+                            it.write(buildBackupJson(tasks, settings).toByteArray(Charsets.UTF_8))
+                        }
+                        true
+                    } catch (e: Exception) {
+                        false
+                    }
+                }
+                Toast.makeText(
+                    context,
+                    if (ok) "备份已导出（${tasks.size} 个任务链接 + 设置）" else "备份导出失败",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+    }
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val text = withContext(Dispatchers.IO) {
+                    try {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText()
+                    } catch (e: Exception) {
+                        null
+                    }
+                }
+                if (text.isNullOrEmpty()) {
+                    Toast.makeText(context, "备份文件读不出来", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                val parsed = parseBackupJson(text)
+                if (parsed == null) {
+                    Toast.makeText(context, "这不是 BlankDown 备份文件", Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                val (links, restoredSettings) = parsed
+                if (restoredSettings != null) onSettingsChange(restoredSettings)
+                var ok = 0
+                var bad = 0
+                withContext(Dispatchers.IO) {
+                    for (link in links) {
+                        if (CoreApi.add(link) == null) ok++ else bad++
+                    }
+                }
+                Toast.makeText(
+                    context,
+                    "恢复完成：任务 $ok 个" +
+                        (if (bad > 0) "（$bad 个没加上，可能已存在）" else "") +
+                        (if (restoredSettings != null) "，设置已恢复" else ""),
+                    Toast.LENGTH_LONG,
+                ).show()
+                logLine(context, "导入备份 任务 $ok 失败 $bad 设置 ${restoredSettings != null}")
+                onRefresh()
+            }
+        }
+    }
+
+    Text("备份导出", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        "把任务链接和全部设置导出成 JSON 文件，换手机或重装后可恢复。" +
+            "注意：备份里含下载链接和代理设置（可能带代理账号密码），别发给不信任的人。",
+        color = pal.sub, fontSize = 13.sp,
+    )
+    Button(onClick = { confirmExport = true }, shape = RoundedCornerShape(14.dp)) {
+        Text("导出备份（JSON）")
+    }
+    Text("备份恢复", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        "选之前导出的 JSON：设置会覆盖当前设置，任务链接会重新添加下载（已下好的文件不会重复下同名时按同名策略处理）。",
+        color = pal.sub, fontSize = 13.sp,
+    )
+    Button(onClick = { importLauncher.launch("*/*") }, shape = RoundedCornerShape(14.dp)) {
+        Text("恢复备份（选 JSON）")
+    }
+    Text("清理已完成记录", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        "只删已完成任务的记录，下好的文件保留不动。做种中的任务记录也会被清掉并停止做种，清之前想清楚。",
+        color = pal.sub, fontSize = 13.sp,
+    )
+    Button(
+        onClick = { confirmClear = true },
+        shape = RoundedCornerShape(14.dp),
+    ) { Text("清理已完成记录") }
+
+    if (confirmExport) {
+        AlertDialog(
+            onDismissRequest = { confirmExport = false },
+            containerColor = pal.card,
+            title = { Text("导出备份", color = pal.text, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "备份文件包含全部任务链接和设置，可能含代理账号密码等敏感信息。" +
+                        "请只存在自己手里，不要发到群里或公开网盘。",
+                    color = pal.sub, fontSize = 13.sp,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmExport = false
+                        val stamp = java.text.SimpleDateFormat(
+                            "yyyyMMdd-HHmm", java.util.Locale.getDefault(),
+                        ).format(java.util.Date())
+                        exportLauncher.launch("blankdown-backup-$stamp.json")
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                ) { Text("知道了，导出") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmExport = false }) { Text("取消") }
+            },
+        )
+    }
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            containerColor = pal.card,
+            title = { Text("清理已完成记录", color = pal.text, fontWeight = FontWeight.Bold) },
+            text = {
+                Text("只删记录、文件保留；做种中的会停止做种。确定清理？", color = pal.sub, fontSize = 13.sp)
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmClear = false
+                        scope.launch {
+                            val n = withContext(Dispatchers.IO) { CoreApi.clearDone(false) }
+                            Toast.makeText(
+                                context,
+                                if (n >= 0) "已清理 $n 条记录，文件保留" else "清理失败，核心没响应",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            onRefresh()
+                        }
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                ) { Text("清理") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClear = false }) { Text("取消") }
+            },
+        )
+    }
+}
+
 @Composable
 private fun AboutPage(pal: Pal) {
     val context = LocalContext.current
-    Text("BlankDown 留白下载器", color = pal.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-    Text("版本 0.2.3（测试版）", color = pal.sub, fontSize = 13.sp)
+    Text("BlankDown", color = pal.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+    Text("版本 0.2.4（测试版）", color = pal.sub, fontSize = 13.sp)
     InfoLine(pal, "开发者", "留白（6klpo）")
     InfoLine(pal, "许可证", "AGPL-3.0")
     Text("项目地址", color = pal.sub, fontSize = 12.sp)

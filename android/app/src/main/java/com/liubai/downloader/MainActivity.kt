@@ -106,6 +106,33 @@ import kotlin.math.max
  * 界面布局参考 FluxDown 手机版的路子（过渡版），代码为本项目自写；
  * 下载核心是 Rust（本地服务 127.0.0.1:17890），界面通过 CoreApi 跟它说话。
  */
+/**
+ * 核心启动单例守卫：一个进程只 nativeStart 一次。
+ * Activity 重建（旋转/深浅色切换）不再重复启动核心，避免端口漂移/双核心；
+ * 前台服务被系统重启、闹钟唤醒时也能经这里把核心拉起来。
+ */
+object CoreBootstrap {
+    @Volatile private var started = false
+
+    fun ensureStarted(context: Context) {
+        CoreApi.init(context)
+        if (started) return
+        synchronized(this) {
+            if (started) return
+            val downloadDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "LiubaiDownloads",
+            )
+            try { downloadDir.mkdirs() } catch (e: Exception) { }
+            // nativeStart 的 JNI 符号绑在 MainActivity 上；无 Activity 时用一个裸实例调用，
+            // 它只传路径字符串给 Rust，不依赖 Activity 生命周期。
+            val host = (context as? MainActivity) ?: MainActivity()
+            host.nativeStart(context.filesDir.absolutePath, downloadDir.absolutePath)
+            started = true
+        }
+    }
+}
+
 class MainActivity : ComponentActivity() {
     companion object {
         init {
@@ -113,20 +140,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private external fun nativeStart(dataDir: String, downloadDir: String)
+    internal external fun nativeStart(dataDir: String, downloadDir: String)
 
     private var clipboard: ClipboardManager? = null
+    private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
     private var lastClip = ""
     private var pendingShareLink by mutableStateOf<String?>(null)
+    private var pendingShareTorrent by mutableStateOf<TorrentMagnet.TorrentInfo?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val downloadDir = File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-            "LiubaiDownloads",
-        )
-        downloadDir.mkdirs()
-        nativeStart(filesDir.absolutePath, downloadDir.absolutePath)
+        CoreBootstrap.ensureStarted(this)
 
         UiPrefs.load(this)
         val prefs = getSharedPreferences("blankdown", Context.MODE_PRIVATE)
@@ -140,7 +164,8 @@ class MainActivity : ComponentActivity() {
         }
 
         clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard?.addPrimaryClipChangedListener { reportClipboard() }
+        // 剪贴板识别关着就不注册监听（真停，不是注册了再忽略）
+        setClipboardWatchEnabled(ClipboardGuard.enabled(this))
         handleShareIntent(intent)
 
         setContent {
@@ -180,7 +205,8 @@ class MainActivity : ComponentActivity() {
                     prefs.edit().putInt("themeMode", mode).apply()
                 },
                 shareLink = pendingShareLink,
-                onShareLinkConsumed = { pendingShareLink = null },
+                shareTorrent = pendingShareTorrent,
+                onShareLinkConsumed = { pendingShareLink = null; pendingShareTorrent = null },
             )
           }
         }
@@ -197,7 +223,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        reportClipboard() // 只看剪贴板最新一条
+        if (ClipboardGuard.enabled(this)) reportClipboard() // 只看剪贴板最新一条
+    }
+
+    /** 剪贴板识别开关：开才注册监听，关立刻注销。设置页切换时由界面调用。 */
+    fun setClipboardWatchEnabled(enabled: Boolean) {
+        val cm = clipboard ?: (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+            .also { clipboard = it }
+        if (enabled) {
+            if (clipListener == null) {
+                val listener = ClipboardManager.OnPrimaryClipChangedListener { reportClipboard() }
+                clipListener = listener
+                cm.addPrimaryClipChangedListener(listener)
+            }
+        } else {
+            clipListener?.let { cm.removePrimaryClipChangedListener(it) }
+            clipListener = null
+            lastClip = ""
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -224,13 +267,27 @@ class MainActivity : ComponentActivity() {
         if (torrentUri != null) {
             Thread {
                 try {
-                    val bytes = contentResolver.openInputStream(torrentUri)?.use { it.readBytes() }
-                    val magnet = bytes?.let { TorrentMagnet.fromTorrentBytes(it) }
+                    val bytes = contentResolver.openInputStream(torrentUri)?.use { input ->
+                        // 种子文件设大小上限，超限不读进内存
+                        val buf = ByteArray(TorrentMagnet.MAX_TORRENT_BYTES + 1)
+                        var total = 0
+                        while (true) {
+                            val n = input.read(buf, total, buf.size - total)
+                            if (n < 0) break
+                            total += n
+                            if (total > TorrentMagnet.MAX_TORRENT_BYTES) break
+                        }
+                        if (total > TorrentMagnet.MAX_TORRENT_BYTES) null
+                        else buf.copyOf(total)
+                    }
+                    val info = bytes?.let { TorrentMagnet.parse(it) }
                     runOnUiThread {
-                        if (magnet != null) {
-                            pendingShareLink = magnet
+                        if (info != null) {
+                            // 先确认再下，不自动添加
+                            pendingShareTorrent = info
+                            pendingShareLink = info.magnet
                         } else {
-                            Toast.makeText(this, "这个 .torrent 文件读不懂，没添加。", Toast.LENGTH_LONG).show()
+                            Toast.makeText(this, "这个 .torrent 文件读不懂或太大了，没添加。", Toast.LENGTH_LONG).show()
                         }
                     }
                 } catch (e: Exception) {
@@ -246,31 +303,37 @@ class MainActivity : ComponentActivity() {
             Intent.ACTION_VIEW -> intent.data?.toString()
             else -> null
         }
-        if (text != null && looksLikeLink(text.trim())) {
-            pendingShareLink = text.trim()
+        // 带标题的分享文本（「xxx https://…」）提取链接，不再整段被拒
+        val link = text?.let { CoreApi.extractLink(it) }
+        if (link != null) {
+            pendingShareLink = link
+        } else if (!text.isNullOrBlank() && intent.action == Intent.ACTION_SEND) {
+            Toast.makeText(this, "分享内容里没找到下载链接，没添加。", Toast.LENGTH_LONG).show()
         }
     }
 
     private fun reportClipboard() {
         try {
+            if (!ClipboardGuard.enabled(this)) return
             val cm = clipboard ?: return
             if (!cm.hasPrimaryClip()) return
             val clip: ClipData = cm.primaryClip ?: return
             if (clip.itemCount == 0) return
             val text = clip.getItemAt(0).coerceToText(this)?.toString()?.trim() ?: return
-            // 只上报像链接尝试的内容（核心会校验+探测并说明原因），普通文本不看
-            val attempt = text.startsWith("http://") || text.startsWith("https://") ||
-                text.startsWith("magnet:") || text.contains("://")
-            if (attempt && text != lastClip) {
-                lastClip = text
-                Thread { CoreApi.clipboardReport(text) }.start()
-            }
+            // 带标题文本提取链接；普通文本不看、不上报
+            val link = CoreApi.extractLink(text) ?: return
+            if (link == lastClip) return
+            // 自己复制出去的链接不反弹；忽略过的持久化不再弹；不在监视扩展名内的不探测
+            if (ClipboardGuard.isSelfCopied(this, link)) return
+            if (ClipboardGuard.isIgnored(this, link)) return
+            if (!ClipboardGuard.extAllowed(this, link)) return
+            lastClip = link
+            Thread { CoreApi.clipboardReport(link) }.start()
         } catch (e: Exception) {
             // 剪贴板读不到就算了，不打扰用户
         }
     }
 
-    private fun looksLikeLink(t: String): Boolean = CoreApi.isValidLink(t)
 }
 
 // ---------- 配色 ----------
@@ -304,16 +367,17 @@ data class ThemePack(
 )
 
 val ThemePacks = listOf(
-    ThemePack("默认", Color(0xFF2563EB), Color(0xFFF3F4F6), Color(0xFFFFFFFF), Color(0xFF0D1019), Color(0xFF171B26)),
-    ThemePack("海洋", Color(0xFF0284C7), Color(0xFFEFF6FB), Color(0xFFFFFFFF), Color(0xFF07141F), Color(0xFF0E2233)),
-    ThemePack("森林", Color(0xFF15803D), Color(0xFFF0F7F0), Color(0xFFFFFFFF), Color(0xFF0A1710), Color(0xFF12261A)),
-    ThemePack("落日", Color(0xFFEA580C), Color(0xFFFFF5EC), Color(0xFFFFFFFF), Color(0xFF1D120A), Color(0xFF2B1B10)),
-    ThemePack("葡萄", Color(0xFF7C3AED), Color(0xFFF5F0FF), Color(0xFFFFFFFF), Color(0xFF150E24), Color(0xFF211736)),
-    ThemePack("樱花", Color(0xFFDB2777), Color(0xFFFFF0F6), Color(0xFFFFFFFF), Color(0xFF1F0D16), Color(0xFF2E1521)),
-    ThemePack("石墨", Color(0xFF475569), Color(0xFFF1F5F9), Color(0xFFFFFFFF), Color(0xFF0B0F14), Color(0xFF161D26)),
-    ThemePack("蜜糖", Color(0xFFD97706), Color(0xFFFFFAEB), Color(0xFFFFFFFF), Color(0xFF1C1507), Color(0xFF2A200D)),
-    ThemePack("自定义", Color(0xFF2563EB), Color(0xFFF3F4F6), Color(0xFFFFFFFF), Color(0xFF0D1019), Color(0xFF171B26)),
-    ThemePack("彩虹", Color(0xFFEC4899), Color(0xFFFFF7FB), Color(0xFFFFFFFF), Color(0xFF140D1F), Color(0xFF201631)),
+    // 整套协调配色：主色/辅色调背景/卡片/标签底同色系，浅色卡片带一点主题 tint 不再纯白刺眼
+    ThemePack("默认", Color(0xFF2563EB), Color(0xFFEEF2F7), Color(0xFFF8FAFC), Color(0xFF0B1120), Color(0xFF141E33)),
+    ThemePack("海洋", Color(0xFF0284C7), Color(0xFFE8F4FA), Color(0xFFF4FAFD), Color(0xFF061824), Color(0xFF0C2A3D)),
+    ThemePack("森林", Color(0xFF15803D), Color(0xFFEDF5EE), Color(0xFFF6FBF6), Color(0xFF08170E), Color(0xFF10281A)),
+    ThemePack("落日", Color(0xFFEA580C), Color(0xFFFDF0E6), Color(0xFFFFF8F1), Color(0xFF1E1208), Color(0xFF2E1D0F)),
+    ThemePack("葡萄", Color(0xFF7C3AED), Color(0xFFF1EBFC), Color(0xFFF9F6FE), Color(0xFF140C26), Color(0xFF211640)),
+    ThemePack("樱花", Color(0xFFDB2777), Color(0xFFFDEDF3), Color(0xFFFFF6F9), Color(0xFF200D17), Color(0xFF311625)),
+    ThemePack("石墨", Color(0xFF475569), Color(0xFFEEF1F5), Color(0xFFF8FAFC), Color(0xFF0A0F16), Color(0xFF151E2A)),
+    ThemePack("蜜糖", Color(0xFFD97706), Color(0xFFFCF4E0), Color(0xFFFFFBF0), Color(0xFF1D1606), Color(0xFF2C210C)),
+    ThemePack("自定义", Color(0xFF2563EB), Color(0xFFEEF2F7), Color(0xFFF8FAFC), Color(0xFF0B1120), Color(0xFF141E33)),
+    ThemePack("彩虹", Color(0xFFDB2777), Color(0xFFFDF2F7), Color(0xFFFFF8FB), Color(0xFF170E22), Color(0xFF241737)),
 )
 
 val THEME_PACK_CUSTOM = 8
@@ -321,32 +385,49 @@ val THEME_PACK_RAINBOW = 9
 
 fun palette(dark: Boolean, accent: Int = 0): Pal {
     val pack = ThemePacks.getOrElse(UiPrefs.themePack) { ThemePacks[0] }
+    val rainbow = UiPrefs.themePack == THEME_PACK_RAINBOW
+    val hue = UiPrefs.rainbowHue
     val primary = when (UiPrefs.themePack) {
         0 -> AccentColors.getOrElse(accent) { AccentColors[0] }.second
         THEME_PACK_CUSTOM -> Color(UiPrefs.customColor)
-        THEME_PACK_RAINBOW -> Color.hsv(UiPrefs.rainbowHue, 0.75f, 0.92f)
+        // 彩虹低饱和：不刺眼，慢速流彩
+        THEME_PACK_RAINBOW -> Color.hsv(hue, 0.48f, 0.82f)
         else -> pack.primary
     }
+    // 自定义背景时卡片半透明亚克力，背景透出来；无背景时不透明保可读性
+    val acrylic = UiPrefs.bgType != 0 && UiPrefs.bgPath.isNotEmpty()
+    val cardAlpha = if (acrylic) (if (dark) 0.66f else 0.72f) else 1f
+    val chipAlpha = if (acrylic) 0.5f else 1f
     return if (dark) {
+        // 彩虹时背景/卡片跟随色相微变（低饱和深色）
+        val bg = if (rainbow) Color.hsv(hue, 0.32f, 0.10f) else pack.darkBg
+        val card = if (rainbow) Color.hsv(hue, 0.28f, 0.16f) else pack.darkCard
         Pal(
-            bg = pack.darkBg, card = pack.darkCard, text = Color(0xFFE5E7EB),
-            sub = Color(0xFF9CA3AF), line = pack.darkCard.copy(alpha = 0.9f).let {
-                Color(it.red * 1.25f, it.green * 1.25f, it.blue * 1.25f)
-            },
-            chipBg = Color(
-                (pack.darkCard.red * 1.35f).coerceAtMost(1f),
-                (pack.darkCard.green * 1.35f).coerceAtMost(1f),
-                (pack.darkCard.blue * 1.35f).coerceAtMost(1f),
+            bg = bg, card = card.copy(alpha = cardAlpha), text = Color(0xFFE8EDF5),
+            sub = Color(0xFF9FB0C3),
+            line = Color(
+                (card.red * 1.35f).coerceAtMost(1f),
+                (card.green * 1.35f).coerceAtMost(1f),
+                (card.blue * 1.35f).coerceAtMost(1f),
+                alpha = if (acrylic) 0.55f else 1f,
             ),
+            chipBg = Color(
+                (card.red * 1.45f).coerceAtMost(1f),
+                (card.green * 1.45f).coerceAtMost(1f),
+                (card.blue * 1.45f).coerceAtMost(1f),
+            ).copy(alpha = chipAlpha),
             primary = primary,
         )
     } else {
+        val bg = if (rainbow) Color.hsv(hue, 0.10f, 0.97f) else pack.lightBg
+        val card = if (rainbow) Color.hsv(hue, 0.05f, 0.995f) else pack.lightCard
         Pal(
-            bg = pack.lightBg, card = pack.lightCard, text = Color(0xFF111827),
-            sub = Color(0xFF6B7280), line = Color(0xFFE5E7EB),
+            bg = bg, card = card.copy(alpha = cardAlpha), text = Color(0xFF14213A),
+            sub = Color(0xFF5B6B82),
+            line = primary.copy(alpha = 0.14f),
             chipBg = Color(
-                (pack.lightBg.red * 0.96f), (pack.lightBg.green * 0.96f), (pack.lightBg.blue * 0.97f),
-            ),
+                (bg.red * 0.94f), (bg.green * 0.95f), (bg.blue * 0.97f),
+            ).copy(alpha = chipAlpha),
             primary = primary,
         )
     }
@@ -356,12 +437,13 @@ fun gradientOf(primary: Color): Brush =
     if (UiPrefs.themePack == THEME_PACK_RAINBOW) {
         // 彩虹流彩：色相随时间推进，渐变跟着流动
         val h = UiPrefs.rainbowHue
+        // 低饱和 + 相邻色相，流动柔和不晃眼
         Brush.horizontalGradient(
             listOf(
-                Color.hsv(h, 0.75f, 0.92f),
-                Color.hsv((h + 60f) % 360f, 0.75f, 0.92f),
-                Color.hsv((h + 140f) % 360f, 0.75f, 0.92f),
-                Color.hsv((h + 220f) % 360f, 0.75f, 0.92f),
+                Color.hsv(h, 0.45f, 0.84f),
+                Color.hsv((h + 45f) % 360f, 0.45f, 0.84f),
+                Color.hsv((h + 95f) % 360f, 0.45f, 0.84f),
+                Color.hsv((h + 150f) % 360f, 0.45f, 0.84f),
             ),
         )
     } else {
@@ -393,17 +475,21 @@ fun stateLabel(t: CoreApi.Task): String = when {
     t.state == "paused" -> "已暂停"
     t.state == "done" -> "已完成"
     t.state == "error" -> "失败"
+    t.state == "scheduled" -> "定时等待"
     else -> t.state
 }
 
 fun categoryColor(cat: String): Color = when (cat) {
-    "视频" -> Color(0xFF8B5CF6)
-    "音频" -> Color(0xFFEC4899)
-    "图片" -> Color(0xFF10B981)
-    "文档" -> Color(0xFFF59E0B)
-    "压缩包" -> Color(0xFF6366F1)
-    "程序" -> Color(0xFF2563EB)
-    else -> Color(0xFF6B7280)
+    "视频" -> Color(0xFF7C6BD9)
+    "音频" -> Color(0xFFD96C9E)
+    "图片" -> Color(0xFF3FA37C)
+    "文档" -> Color(0xFFD99A2B)
+    "压缩包" -> Color(0xFF5B7FD4)
+    "程序" -> Color(0xFF3E7CB1)
+    "安装包" -> Color(0xFF3E7CB1)
+    "镜像" -> Color(0xFF6B7C93)
+    "种子" -> Color(0xFF4C9A6C)
+    else -> Color(0xFF7A8799)
 }
 
 // ---------- 主界面 ----------
@@ -411,7 +497,9 @@ fun categoryColor(cat: String): Color = when (cat) {
 fun clipExtAllowed(link: String, settings: CoreApi.Settings): Boolean {
     val exts = settings.clipboardExtensions.split(',', ' ', ';')
         .map { it.trim().trimStart('.').lowercase() }.filter { it.isNotEmpty() }
-    if (exts.isEmpty() || link.startsWith("magnet:")) return true
+    if (link.startsWith("magnet:")) return true
+    // 空列表：手动设过 = 全部提示；没设过 = 核心预置还没下发，先不乱弹
+    if (exts.isEmpty()) return settings.clipboardExtensionsSet
     val path = link.substringBefore('?').substringBefore('#')
     val ext = path.substringAfterLast('.', "").lowercase()
     return ext in exts
@@ -426,6 +514,7 @@ fun BlankDownApp(
     onAccentChange: (Int) -> Unit,
     onDarkChange: (Boolean) -> Unit,
     shareLink: String?,
+    shareTorrent: TorrentMagnet.TorrentInfo?,
     onShareLinkConsumed: () -> Unit,
 ) {
     val pal = palette(dark, accent)
@@ -435,10 +524,18 @@ fun BlankDownApp(
     var tasks by remember { mutableStateOf<List<CoreApi.Task>>(emptyList()) }
     var settings by remember { mutableStateOf(CoreApi.Settings()) }
     var pendingClip by remember { mutableStateOf<String?>(null) }
-    val dismissedClips = remember { mutableSetOf<String>() } // 忽略过的内容不再弹
     var clipNotice by remember { mutableStateOf<String?>(null) }
     val dismissedNotices = remember { mutableSetOf<String>() }
     var coreReady by remember { mutableStateOf(false) }
+    // 外部分享先确认：链接先存这里弹窗，用户点了添加才下；核心未就绪不丢
+    var shareConfirmLink by remember { mutableStateOf<String?>(null) }
+    var shareConfirmTorrent by remember { mutableStateOf<TorrentMagnet.TorrentInfo?>(null) }
+    // + 菜单动作（导入链接/打开种子）转交下载页的启动器执行
+    var pendingAddAction by remember { mutableStateOf<String?>(null) }
+    var showAddMenu by remember { mutableStateOf(false) }
+    // 刷新防重叠 + 设置保存串行化（滑杆连发不竞态）
+    val refreshing = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    var saveJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
     var tab by remember { mutableStateOf(0) } // 0 下载 1 设置
     var detailId by remember { mutableStateOf<Long?>(null) }
@@ -449,71 +546,108 @@ fun BlankDownApp(
     var categoryFilter by remember { mutableStateOf("全部") }
 
     val speedHistory = remember { mutableStateMapOf<Long, List<Double>>() }
-    val prevStates = remember { mutableStateMapOf<Long, String>() }
     var scheduled by remember { mutableStateOf<List<ScheduledItem>>(emptyList()) }
 
+    /** 设置变更统一入口：本地立刻生效，保存去抖串行化，剪贴板开关同步真停/真开监听。 */
+    fun applySettings(s: CoreApi.Settings) {
+        settings = s
+        ClipboardGuard.syncFromSettings(context, s)
+        (context as? MainActivity)?.setClipboardWatchEnabled(s.clipboardWatch)
+        saveJob?.cancel()
+        saveJob = scope.launch {
+            delay(250)
+            val err = withContext(Dispatchers.IO) { CoreApi.saveSettings(s) }
+            if (err == null && !s.clipboardExtensionsSet && s.clipboardExtensions.isEmpty()) {
+                // 恢复默认预置后回取核心下发的预置表，界面与剪贴板过滤立刻对齐
+                val fresh = withContext(Dispatchers.IO) { CoreApi.fetchSettings() }
+                if (fresh != null && settings == s) {
+                    settings = fresh
+                    ClipboardGuard.syncFromSettings(context, fresh)
+                }
+            }
+            if (err != null) {
+                Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                val fresh = withContext(Dispatchers.IO) { CoreApi.fetchSettings() }
+                if (fresh != null && settings == s) settings = fresh
+            }
+        }
+    }
+
     fun refresh() {
+        // 防重叠：上一轮没跑完就跳过，下一轮轮询（800ms）自然补上
+        if (!refreshing.compareAndSet(false, true)) return
         scope.launch {
-            val t = withContext(Dispatchers.IO) { CoreApi.fetchTasks() }
-            if (t != null) {
-                coreReady = true
-                // 完成/失败通知（只通知本次运行中刚变化的，历史任务不重复弹）
-                for (task in t) {
-                    val prev = prevStates[task.id]
-                    if (prev != null && prev != "done" && task.state == "done" && settings.notifyOnComplete) {
-                        notifyTaskEvent(context, task, done = true)
+            try {
+                val t = withContext(Dispatchers.IO) { CoreApi.fetchTasks() }
+                if (t != null) {
+                    coreReady = true
+                    // 完成/失败通知由前台服务侧轮询发，这里只更新界面，不重复弹
+                    tasks = t
+                    for (task in t) {
+                        val hist = (speedHistory[task.id] ?: emptyList()) + task.speed
+                        speedHistory[task.id] = hist.takeLast(60)
                     }
-                    if (prev != null && prev != "error" && task.state == "error" && settings.notifyOnError) {
-                        notifyTaskEvent(context, task, done = false)
+                    scheduled = ScheduledStore.list(context)
+                    ScheduleAlarm.scheduleNext(
+                        context, t.map { it.scheduledAtMillis }.filter { it > 0 },
+                    )
+                    // 前台服务：下载中/定时临近/守护暂停待恢复时常驻，无待办它自己停
+                    if (t.any { it.active } || scheduled.isNotEmpty() ||
+                        t.any { it.scheduledAtMillis > System.currentTimeMillis() } ||
+                        GuardStore.ids(context).isNotEmpty()
+                    ) {
+                        DownloadService.ensureRunning(context)
                     }
-                    prevStates[task.id] = task.state
                 }
-                tasks = t
-                for (task in t) {
-                    val hist = (speedHistory[task.id] ?: emptyList()) + task.speed
-                    speedHistory[task.id] = hist.takeLast(60)
+                if (!settings.clipboardWatch) {
+                    pendingClip = null
+                    clipNotice = null
+                } else {
+                    val cs = withContext(Dispatchers.IO) { CoreApi.clipboardState() }
+                    val clip = cs.pending?.takeIf {
+                        CoreApi.isValidLink(it) &&
+                            !ClipboardGuard.isIgnored(context, it) &&
+                            !ClipboardGuard.isSelfCopied(context, it) &&
+                            clipExtAllowed(it, settings)
+                    }
+                    if (clip != null && settings.silentDownload) {
+                        // 静默下载：不弹窗直接添加（忽略名单持久化，防重复添加）
+                        ClipboardGuard.ignore(context, clip)
+                        val err = withContext(Dispatchers.IO) {
+                            val e = CoreApi.add(clip)
+                            CoreApi.clipboardDismiss()
+                            e
+                        }
+                        Toast.makeText(
+                            context, err ?: "已静默添加下载",
+                            if (err == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
+                        ).show()
+                        if (err == null) DownloadService.ensureRunning(context)
+                        pendingClip = null
+                    } else {
+                        pendingClip = clip
+                    }
+                    clipNotice = cs.notice?.takeIf { it !in dismissedNotices }
                 }
-                scheduled = ScheduledStore.list(context)
-                // 前台服务：下载中/有定时/守护暂停待恢复时常驻，无待办它自己停
-                if (t.any { it.active } || scheduled.isNotEmpty() ||
-                    GuardStore.ids(context).isNotEmpty()
-                ) {
-                    DownloadService.ensureRunning(context)
-                }
+            } finally {
+                refreshing.set(false)
             }
-            val cs = withContext(Dispatchers.IO) { CoreApi.clipboardState() }
-            val clip = cs.pending?.takeIf {
-                CoreApi.isValidLink(it) && it !in dismissedClips && clipExtAllowed(it, settings)
-            }
-            if (clip != null && settings.silentDownload) {
-                // 静默下载：不弹窗直接添加
-                dismissedClips.add(clip)
-                val err = withContext(Dispatchers.IO) {
-                    val e = CoreApi.add(clip)
-                    CoreApi.clipboardDismiss()
-                    e
-                }
-                Toast.makeText(
-                    context, err ?: "已静默添加下载",
-                    if (err == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
-                ).show()
-                pendingClip = null
-            } else {
-                pendingClip = clip
-            }
-            clipNotice = cs.notice?.takeIf { it !in dismissedNotices }
         }
     }
 
     LaunchedEffect(Unit) {
-        // 等 Rust 核心本地服务起来
-        repeat(30) {
+        // 等 Rust 核心本地服务起来；设置只取一次成功即停，不反复覆盖用户刚改的设置
+        var attempts = 0
+        while (attempts < 40) {
             val s = withContext(Dispatchers.IO) { CoreApi.fetchSettings() }
             if (s != null) {
                 settings = s
                 coreReady = true
-                return@repeat
+                ClipboardGuard.syncFromSettings(context, s)
+                (context as? MainActivity)?.setClipboardWatchEnabled(s.clipboardWatch)
+                break
             }
+            attempts++
             delay(300)
         }
         while (true) {
@@ -525,8 +659,8 @@ fun BlankDownApp(
     LaunchedEffect(UiPrefs.themePack) {
         if (UiPrefs.themePack == THEME_PACK_RAINBOW) {
             while (true) {
-                delay(60)
-                UiPrefs.rainbowHue = (UiPrefs.rainbowHue + 1.5f) % 360f
+                delay(140)
+                UiPrefs.rainbowHue = (UiPrefs.rainbowHue + 0.35f) % 360f
             }
         }
     }
@@ -542,10 +676,19 @@ fun BlankDownApp(
     }
 
     LaunchedEffect(shareLink) {
+        // 外部分享先确认再下，不自动添加；确认前链接一直留着，核心未就绪也不丢
         if (shareLink != null) {
-            withContext(Dispatchers.IO) { CoreApi.add(shareLink) }
-            onShareLinkConsumed()
+            shareConfirmLink = shareLink
+            shareConfirmTorrent = shareTorrent
             tab = 0
+        }
+    }
+
+    /** 手动暂停/继续：守护名单摘掉，不被仅WiFi/低电量守护覆盖。 */
+    fun manualTaskAction(id: Long, action: String) {
+        GuardStore.manualTouch(context, id, resumed = action == "resume")
+        scope.launch {
+            withContext(Dispatchers.IO) { CoreApi.taskAction(id, action) }
             refresh()
         }
     }
@@ -579,7 +722,7 @@ fun BlankDownApp(
                             history = speedHistory[detailTask.id] ?: emptyList(),
                             elapsedSec = detailTask.elapsedSec,
                             onBack = { detailId = null },
-                            onAction = { a -> act { CoreApi.taskAction(detailTask.id, a) } },
+                            onAction = { a -> manualTaskAction(detailTask.id, a) },
                             onDelete = { deleteFile ->
                                 act { CoreApi.deleteTask(detailTask.id, deleteFile) }
                                 detailId = null
@@ -594,7 +737,7 @@ fun BlankDownApp(
                                 showSearch = false
                                 detailId = id
                             },
-                            onTaskAction = { id, a -> act { CoreApi.taskAction(id, a) } },
+                            onTaskAction = { id, a -> manualTaskAction(id, a) },
                         )
                         tab == 1 -> SettingsScreen(
                             pal = pal,
@@ -604,21 +747,13 @@ fun BlankDownApp(
                             settings = settings,
                             page = settingsPage,
                             hasActiveTasks = tasks.any { it.active },
+                            tasks = tasks,
+                            onRefresh = { refresh() },
                             onPage = { settingsPage = it },
                             onThemeModeChange = onThemeModeChange,
                             onAccentChange = onAccentChange,
                             onDarkChange = onDarkChange,
-                            onSettingsChange = { s ->
-                                settings = s
-                                scope.launch {
-                                    val err = withContext(Dispatchers.IO) { CoreApi.saveSettings(s) }
-                                    if (err != null) {
-                                        Toast.makeText(context, err, Toast.LENGTH_LONG).show()
-                                        val fresh = withContext(Dispatchers.IO) { CoreApi.fetchSettings() }
-                                        if (fresh != null) settings = fresh
-                                    }
-                                }
-                            },
+                            onSettingsChange = { s -> applySettings(s) },
                         )
                         else -> DownloadScreen(
                             pal = pal,
@@ -629,15 +764,16 @@ fun BlankDownApp(
                             onCancelScheduled = { item ->
                                 ScheduledStore.remove(context, item)
                                 scheduled = ScheduledStore.list(context)
+                                ScheduleAlarm.scheduleNext(context)
                                 Toast.makeText(context, "已取消定时下载", Toast.LENGTH_SHORT).show()
                             },
-                            onSettingsChange = { s ->
-                                settings = s
-                                scope.launch {
-                                    val err = withContext(Dispatchers.IO) { CoreApi.saveSettings(s) }
-                                    if (err != null) Toast.makeText(context, err, Toast.LENGTH_LONG).show()
-                                }
+                            onCancelCoreScheduled = { task ->
+                                act { CoreApi.deleteTask(task.id, false) }
+                                Toast.makeText(context, "已取消定时下载", Toast.LENGTH_SHORT).show()
                             },
+                            addAction = pendingAddAction,
+                            onAddActionConsumed = { pendingAddAction = null },
+                            onSettingsChange = { s -> applySettings(s) },
                             coreReady = coreReady,
                             stateFilter = stateFilter,
                             onStateFilter = { stateFilter = it },
@@ -646,18 +782,19 @@ fun BlankDownApp(
                             onDarkToggle = { onDarkChange(!dark) },
                             onOpenSearch = { showSearch = true },
                             onOpenTask = { detailId = it },
-                            onTaskAction = { id, a -> act { CoreApi.taskAction(id, a) } },
+                            onTaskAction = { id, a -> manualTaskAction(id, a) },
                             onPauseAll = {
-                                act {
-                                    tasks.filter { it.active }
-                                        .forEach { CoreApi.taskAction(it.id, "pause") }
-                                }
+                                // 先快照名单再逐个暂停，期间新任务不被误伤；手动暂停摘守护名单
+                                val ids = tasks.filter { it.active }.map { it.id }
+                                ids.forEach { GuardStore.manualTouch(context, it, resumed = false) }
+                                act { ids.forEach { CoreApi.taskAction(it, "pause") } }
                             },
                             onResumeAll = {
-                                act {
-                                    tasks.filter { it.state == "paused" || it.state == "error" }
-                                        .forEach { CoreApi.taskAction(it.id, "resume") }
-                                }
+                                val ids = tasks.filter { it.state == "paused" || it.state == "error" }
+                                    .map { it.id }
+                                ids.forEach { GuardStore.manualTouch(context, it, resumed = true) }
+                                act { ids.forEach { CoreApi.taskAction(it, "resume") } }
+                                DownloadService.ensureRunning(context)
                             },
                             onDeleteTask = { id, deleteFile ->
                                 act { CoreApi.deleteTask(id, deleteFile) }
@@ -693,7 +830,7 @@ fun BlankDownApp(
                                 horizontalArrangement = Arrangement.End,
                             ) {
                                 TextButton(onClick = {
-                                    pendingClip?.let { dismissedClips.add(it) }
+                                    pendingClip?.let { ClipboardGuard.ignore(context, it) }
                                     pendingClip = null
                                     act { CoreApi.clipboardDismiss() }
                                 }) { Text("忽略") }
@@ -701,7 +838,7 @@ fun BlankDownApp(
                                 Button(
                                     onClick = {
                                         val link = pendingClip ?: ""
-                                        dismissedClips.add(link)
+                                        ClipboardGuard.ignore(context, link)
                                         pendingClip = null
                                         scope.launch {
                                             val err = withContext(Dispatchers.IO) {
@@ -710,6 +847,7 @@ fun BlankDownApp(
                                                 e
                                             }
                                             if (err != null) Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                                            else DownloadService.ensureRunning(context)
                                             refresh()
                                         }
                                     },
@@ -772,16 +910,46 @@ fun BlankDownApp(
                         }
                     }
                     Spacer(Modifier.width(12.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(60.dp)
-                            .shadow(10.dp, CircleShape)
-                            .clip(CircleShape)
-                            .background(gradientOf(pal.primary))
-                            .clickable { showAdd = true },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(BdIcons.Add, contentDescription = "新建下载", tint = Color.White, modifier = Modifier.size(30.dp))
+                    Box {
+                        Box(
+                            modifier = Modifier
+                                .size(60.dp)
+                                .shadow(10.dp, CircleShape)
+                                .clip(CircleShape)
+                                .background(gradientOf(pal.primary))
+                                .clickable { showAddMenu = true },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(BdIcons.Add, contentDescription = "新建下载", tint = Color.White, modifier = Modifier.size(30.dp))
+                        }
+                        // 菜单归位：新建/导入链接/打开种子都在 + 里，右上角不再有三点菜单
+                        DropdownMenu(expanded = showAddMenu, onDismissRequest = { showAddMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("新建下载") },
+                                onClick = { showAddMenu = false; showAdd = true },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("导入链接（粘贴多行）") },
+                                onClick = {
+                                    showAddMenu = false; tab = 0; detailId = null
+                                    pendingAddAction = "import_paste"
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("导入链接（选文本文件）") },
+                                onClick = {
+                                    showAddMenu = false; tab = 0; detailId = null
+                                    pendingAddAction = "import_file"
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("打开 .torrent 种子文件") },
+                                onClick = {
+                                    showAddMenu = false; tab = 0; detailId = null
+                                    pendingAddAction = "open_torrent"
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -796,22 +964,91 @@ fun BlankDownApp(
                     tab = 0
                     if (delayMinutes > 0) {
                         val at = System.currentTimeMillis() + delayMinutes * 60_000L
-                        ScheduledStore.add(context, ScheduledItem(link, at))
-                        scheduled = ScheduledStore.list(context)
-                        DownloadService.ensureRunning(context)
                         val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
-                        Toast.makeText(
-                            context, "已定时：${fmt.format(Date(at))} 开始下载（保持应用别被划掉）",
-                            Toast.LENGTH_LONG,
-                        ).show()
-                        logLine(context, "新建定时下载 ${fmt.format(Date(at))} $link")
+                        scope.launch {
+                            // 定时以核心 scheduled_at 为准；核心没接住才退本地名单 + 闹钟唤醒
+                            val err = withContext(Dispatchers.IO) { CoreApi.addScheduled(link, at) }
+                            if (err != null) {
+                                ScheduledStore.add(context, ScheduledItem(link, at))
+                                scheduled = ScheduledStore.list(context)
+                            }
+                            ScheduleAlarm.scheduleNext(context, listOf(at))
+                            DownloadService.ensureRunning(context)
+                            Toast.makeText(
+                                context, "已定时：${fmt.format(Date(at))} 开始下载",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                            logLine(context, "新建定时下载 ${fmt.format(Date(at))}")
+                            refresh()
+                        }
                     } else {
                         scope.launch {
                             val err = withContext(Dispatchers.IO) { CoreApi.add(link) }
                             Toast.makeText(context, err ?: "已开始下载", if (err == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
+                            if (err == null) DownloadService.ensureRunning(context)
                             refresh()
                         }
                     }
+                },
+            )
+        }
+
+        // 外部分享确认：点了添加才下；核心未就绪时保留弹窗不丢链接
+        val confirmLink = shareConfirmLink
+        if (confirmLink != null) {
+            AlertDialog(
+                onDismissRequest = {
+                    shareConfirmLink = null
+                    shareConfirmTorrent = null
+                    onShareLinkConsumed()
+                },
+                containerColor = pal.card,
+                title = { Text("添加这个下载？", color = pal.text, fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        shareConfirmTorrent?.name?.let {
+                            Text(it, color = pal.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        Text(
+                            confirmLink, color = pal.sub, fontSize = 12.sp,
+                            maxLines = 4, overflow = TextOverflow.Ellipsis,
+                        )
+                        if (!coreReady) {
+                            Text("下载核心还在启动，稍等一下再点添加，链接不会丢。", color = pal.sub, fontSize = 12.sp)
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            val torrent = shareConfirmTorrent
+                            scope.launch {
+                                val err = withContext(Dispatchers.IO) {
+                                    if (torrent != null) CoreApi.addTorrent(torrent)
+                                    else CoreApi.add(confirmLink)
+                                }
+                                if (err == null) {
+                                    shareConfirmLink = null
+                                    shareConfirmTorrent = null
+                                    onShareLinkConsumed()
+                                    DownloadService.ensureRunning(context)
+                                    Toast.makeText(context, "已开始下载", Toast.LENGTH_SHORT).show()
+                                    refresh()
+                                } else {
+                                    // 没加上就留着弹窗，核心就绪后可再点，不丢链接
+                                    Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                    ) { Text("添加下载") }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        shareConfirmLink = null
+                        shareConfirmTorrent = null
+                        onShareLinkConsumed()
+                    }) { Text("取消") }
                 },
             )
         }
@@ -908,8 +1145,10 @@ fun DetailScreen(
                             .clip(RoundedCornerShape(4.dp)).background(gradientOf(pal.primary)),
                     )
                 }
+                // 已完成不显示残留 error（核心也会清，这里兜底）
                 val shownDetailError = task.error?.takeUnless {
-                    task.state == "downloading" && task.speed > 0 && it.contains("正在自动重试")
+                    task.state == "done" ||
+                        (task.state == "downloading" && task.speed > 0 && it.contains("正在自动重试"))
                 }
                 if (!shownDetailError.isNullOrEmpty()) {
                     Text(shownDetailError, color = Color(0xFFEF4444), fontSize = 13.sp, modifier = Modifier.padding(top = 12.dp))
@@ -938,6 +1177,17 @@ fun DetailScreen(
                     }
                     DetailButton(pal, BdIcons.Delete, "删除", Modifier.weight(1f), danger = true) {
                         confirmDelete = true
+                    }
+                }
+                if (task.seeding) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        DetailButton(pal, BdIcons.Pause, "停止做种", Modifier.weight(1f)) {
+                            onAction("pause")
+                        }
+                        DetailButton(pal, BdIcons.File, "打开文件", Modifier.weight(1f)) {
+                            openTaskFile(context, task)
+                        }
                     }
                 }
             }
@@ -989,7 +1239,26 @@ fun DetailScreen(
                                 InfoLine(pal, "状态", stateLabel(task))
                                 InfoLine(pal, "已下载", fmtSize(task.downloaded))
                                 InfoLine(pal, "总大小", if (task.total > 0) fmtSize(task.total) else "探测中…")
-                                if (task.kind == "http") InfoLine(pal, "分段数", "${task.segments}")
+                                if (task.kind == "http") {
+                                    // 活跃连接/分段/模式都用核心真实下发值
+                                    val limit = task.threadsLimit.takeIf { it > 0 } ?: task.segments
+                                    InfoLine(pal, "活跃连接", "${task.activeConnections} / 上限 $limit")
+                                    val totalSegs = task.totalSegments.takeIf { it > 0 } ?: task.segments
+                                    InfoLine(pal, "活跃分段", "${task.activeSegments} / 总分段 $totalSegs")
+                                    InfoLine(
+                                        pal, "分段模式",
+                                        when (task.segmentMode) {
+                                            "max" -> "极速分段"
+                                            "fixed" -> "固定分段"
+                                            "smart" -> "智能分段"
+                                            else -> "智能分段"
+                                        },
+                                    )
+                                }
+                                if (task.scheduledAtMillis > 0 && task.state == "scheduled") {
+                                    val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+                                    InfoLine(pal, "定时开始", fmt.format(Date(task.scheduledAtMillis)))
+                                }
                                 if (task.kind == "torrent") InfoLine(pal, "已上传", fmtSize(task.uploaded))
                             }
                         }
@@ -1063,6 +1332,16 @@ fun DetailScreen(
                         InfoLine(pal, "协议", if (task.kind == "torrent") "BitTorrent / 磁力" else "HTTP / HTTPS")
                         InfoLine(pal, "分类", task.category)
                         InfoLine(pal, "大小", if (task.total > 0) fmtSize(task.total) else "探测中…")
+                        when (task.hashOk) {
+                            true -> InfoLine(pal, "完整性", "哈希校验通过")
+                            false -> InfoLine(pal, "完整性", "哈希不一致，文件可能损坏")
+                            null -> { }
+                        }
+                        if (!task.expectedSha256.isNullOrEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text("期望 SHA-256", color = pal.sub, fontSize = 12.sp)
+                            Text(task.expectedSha256, color = pal.text, fontSize = 11.sp, modifier = Modifier.padding(top = 2.dp))
+                        }
                         if (!UiPrefs.hideSource) {
                             Spacer(Modifier.height(6.dp))
                             Text("来源地址", color = pal.sub, fontSize = 12.sp)

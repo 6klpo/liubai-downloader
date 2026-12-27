@@ -34,8 +34,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
@@ -136,7 +134,7 @@ fun AddDialog(pal: Pal, onDismiss: () -> Unit, onAdd: (String, Int) -> Unit) {
         confirmButton = {
             Button(
                 onClick = {
-                    val link = text.trim()
+                    val link = CoreApi.extractLink(text) ?: text.trim() // 带标题粘贴也能提取
                     if (CoreApi.isValidLink(link)) {
                         onAdd(link, customDelay.toIntOrNull() ?: delayMinutes)
                     } else {
@@ -161,6 +159,9 @@ fun DownloadScreen(
     settings: CoreApi.Settings,
     scheduled: List<ScheduledItem>,
     onCancelScheduled: (ScheduledItem) -> Unit,
+    onCancelCoreScheduled: (CoreApi.Task) -> Unit,
+    addAction: String?,
+    onAddActionConsumed: () -> Unit,
     onSettingsChange: (CoreApi.Settings) -> Unit,
     coreReady: Boolean,
     stateFilter: String,
@@ -184,7 +185,6 @@ fun DownloadScreen(
     val active = tasks.count { it.state == "downloading" || it.state == "probing" }
     val eta = tasks.filter { it.eta > 0 }.minOfOrNull { it.eta } ?: 0
 
-    var showMenu by remember { mutableStateOf(false) }
     var showImportPaste by remember { mutableStateOf(false) }
     var menuTask by remember { mutableStateOf<CoreApi.Task?>(null) }
     var renameTask by remember { mutableStateOf<CoreApi.Task?>(null) }
@@ -192,7 +192,11 @@ fun DownloadScreen(
     var deleteTask by remember { mutableStateOf<CoreApi.Task?>(null) }
 
     fun importLinks(raw: String, source: String) {
-        val links = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        // 每行提取链接：带标题/说明的行也能导入，纯链接照常
+        val links = raw.lines().mapNotNull { line ->
+            val t = line.trim()
+            if (t.isEmpty()) null else CoreApi.extractLink(t) ?: t
+        }
         if (links.isEmpty()) {
             Toast.makeText(context, "没有读到链接", Toast.LENGTH_SHORT).show()
             return
@@ -246,18 +250,29 @@ fun DownloadScreen(
     ) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
-                val magnet = withContext(Dispatchers.IO) {
+                val info = withContext(Dispatchers.IO) {
                     try {
-                        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        bytes?.let { TorrentMagnet.fromTorrentBytes(it) }
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                            val buf = ByteArray(TorrentMagnet.MAX_TORRENT_BYTES + 1)
+                            var total = 0
+                            while (true) {
+                                val n = input.read(buf, total, buf.size - total)
+                                if (n < 0) break
+                                total += n
+                                if (total > TorrentMagnet.MAX_TORRENT_BYTES) break
+                            }
+                            if (total > TorrentMagnet.MAX_TORRENT_BYTES) null else buf.copyOf(total)
+                        }
+                        bytes?.let { TorrentMagnet.parse(it) }
                     } catch (e: Exception) {
                         null
                     }
                 }
-                if (magnet == null) {
-                    Toast.makeText(context, "这个 .torrent 文件读不懂，没添加。", Toast.LENGTH_LONG).show()
+                if (info == null) {
+                    Toast.makeText(context, "这个 .torrent 文件读不懂或太大了，没添加。", Toast.LENGTH_LONG).show()
                 } else {
-                    val err = withContext(Dispatchers.IO) { CoreApi.add(magnet) }
+                    // tracker/webseed/私有标记一并传核心
+                    val err = withContext(Dispatchers.IO) { CoreApi.addTorrent(info) }
                     Toast.makeText(
                         context, err ?: "种子已添加",
                         if (err == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
@@ -268,69 +283,12 @@ fun DownloadScreen(
         }
     }
 
-    val backupExportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json"),
-    ) { uri: Uri? ->
-        if (uri != null) {
-            scope.launch {
-                val ok = withContext(Dispatchers.IO) {
-                    try {
-                        context.contentResolver.openOutputStream(uri)?.use {
-                            it.write(buildBackupJson(tasks, settings).toByteArray(Charsets.UTF_8))
-                        }
-                        true
-                    } catch (e: Exception) {
-                        false
-                    }
-                }
-                Toast.makeText(
-                    context,
-                    if (ok) "备份已导出（${tasks.size} 个任务链接 + 设置）" else "备份导出失败",
-                    Toast.LENGTH_LONG,
-                ).show()
-            }
-        }
-    }
-
-    val backupImportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.GetContent(),
-    ) { uri: Uri? ->
-        if (uri != null) {
-            scope.launch {
-                val text = withContext(Dispatchers.IO) {
-                    try {
-                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText()
-                    } catch (e: Exception) {
-                        null
-                    }
-                }
-                if (text.isNullOrEmpty()) {
-                    Toast.makeText(context, "备份文件读不出来", Toast.LENGTH_SHORT).show()
-                    return@launch
-                }
-                val parsed = parseBackupJson(text)
-                if (parsed == null) {
-                    Toast.makeText(context, "这不是 BlankDown 备份文件", Toast.LENGTH_LONG).show()
-                    return@launch
-                }
-                val (links, restoredSettings) = parsed
-                if (restoredSettings != null) onSettingsChange(restoredSettings)
-                var ok = 0
-                var bad = 0
-                withContext(Dispatchers.IO) {
-                    for (link in links) {
-                        if (CoreApi.add(link) == null) ok++ else bad++
-                    }
-                }
-                Toast.makeText(
-                    context,
-                    "恢复完成：任务 $ok 个" + if (bad > 0) "（$bad 个没加上，可能已存在）" else "" +
-                        if (restoredSettings != null) "，设置已恢复" else "",
-                    Toast.LENGTH_LONG,
-                ).show()
-                logLine(context, "导入备份 任务 $ok 失败 $bad 设置 ${restoredSettings != null}")
-                onRefresh()
-            }
+    // + 菜单转交的动作：导入链接/打开种子
+    androidx.compose.runtime.LaunchedEffect(addAction) {
+        when (addAction) {
+            "import_paste" -> { showImportPaste = true; onAddActionConsumed() }
+            "import_file" -> { importFileLauncher.launch("text/*"); onAddActionConsumed() }
+            "open_torrent" -> { torrentFileLauncher.launch("*/*"); onAddActionConsumed() }
         }
     }
 
@@ -383,58 +341,6 @@ fun DownloadScreen(
                     }
                 }
                 Spacer(Modifier.width(10.dp))
-                Box {
-                    Surface(
-                        shape = CircleShape, color = pal.card,
-                        modifier = Modifier.size(44.dp).shadow(4.dp, CircleShape),
-                    ) {
-                        IconButton(onClick = { showMenu = true }) {
-                            Text("⋮", color = pal.text, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                    DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                        DropdownMenuItem(
-                            text = { Text("导入链接列表（粘贴多行）") },
-                            onClick = { showMenu = false; showImportPaste = true },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("导入链接列表（选文本文件）") },
-                            onClick = { showMenu = false; importFileLauncher.launch("text/*") },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("打开 .torrent 种子文件") },
-                            onClick = { showMenu = false; torrentFileLauncher.launch("*/*") },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("备份导出（JSON）") },
-                            onClick = {
-                                showMenu = false
-                                val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.getDefault()).format(Date())
-                                backupExportLauncher.launch("blankdown-backup-$stamp.json")
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("备份恢复（选 JSON）") },
-                            onClick = { showMenu = false; backupImportLauncher.launch("*/*") },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("清理已完成记录") },
-                            onClick = {
-                                showMenu = false
-                                scope.launch {
-                                    val n = withContext(Dispatchers.IO) { CoreApi.clearDone(false) }
-                                    Toast.makeText(
-                                        context,
-                                        if (n >= 0) "已清理 $n 条记录，文件保留" else "清理失败，核心没响应",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                    onRefresh()
-                                }
-                            },
-                        )
-                    }
-                }
-                Spacer(Modifier.width(10.dp))
                 Surface(
                     shape = CircleShape, color = pal.card,
                     modifier = Modifier.size(44.dp).shadow(4.dp, CircleShape),
@@ -456,7 +362,10 @@ fun DownloadScreen(
                     .fillMaxWidth()
                     .shadow(8.dp, RoundedCornerShape(28.dp))
                     .clip(RoundedCornerShape(28.dp))
-                    .background(gradientOf(pal.primary))
+                    .background(
+                        if (UiPrefs.bgType != 0) gradientOf(pal.primary.copy(alpha = 0.82f))
+                        else gradientOf(pal.primary),
+                    )
                     .padding(20.dp),
             ) {
                 Column {
@@ -515,12 +424,36 @@ fun DownloadScreen(
                 }
             }
         }
-        if (scheduled.isNotEmpty()) {
+        val coreScheduled = tasks.filter {
+            it.state == "scheduled" || it.scheduledAtMillis > System.currentTimeMillis()
+        }
+        if (scheduled.isNotEmpty() || coreScheduled.isNotEmpty()) {
             item {
                 Surface(shape = RoundedCornerShape(24.dp), color = pal.card, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("定时下载（${scheduled.size}）", color = pal.text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text(
+                            "定时下载（${scheduled.size + coreScheduled.size}）",
+                            color = pal.text, fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                        )
                         val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+                        // 核心 scheduled_at 为准的定时任务
+                        coreScheduled.forEach { task ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        fmt.format(Date(task.scheduledAtMillis)) + " 开始",
+                                        color = pal.primary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        task.name.ifEmpty { task.url }, color = pal.sub, fontSize = 11.sp,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                TextButton(onClick = { onCancelCoreScheduled(task) }) {
+                                    Text("取消", color = Color(0xFFEF4444))
+                                }
+                            }
+                        }
                         scheduled.forEach { item ->
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(modifier = Modifier.weight(1f)) {
@@ -660,6 +593,8 @@ fun DownloadScreen(
                 Column {
                     MenuLine(pal, "复制链接") {
                         menuTask = null
+                        // 自己复制的链接剪贴板识别不反弹
+                        ClipboardGuard.markSelfCopied(context, mt.url)
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("download link", mt.url))
                         Toast.makeText(context, "链接已复制", Toast.LENGTH_SHORT).show()
@@ -687,6 +622,9 @@ fun DownloadScreen(
                     }
                     if (mt.active) {
                         MenuLine(pal, "暂停") { menuTask = null; onTaskAction(mt.id, "pause") }
+                    }
+                    if (mt.seeding) {
+                        MenuLine(pal, "停止做种") { menuTask = null; onTaskAction(mt.id, "pause") }
                     }
                     if (mt.state == "paused" || mt.state == "error") {
                         MenuLine(pal, "继续") { menuTask = null; onTaskAction(mt.id, "resume") }
@@ -946,7 +884,9 @@ fun buildBackupJson(tasks: List<CoreApi.Task>, settings: CoreApi.Settings): Stri
             .put("bt_seed_time_mins", settings.btSeedTimeMins)
             .put("bt_upload_limit_kbps", settings.btUploadLimitKbps)
             .put("bt_trackers", settings.btTrackers)
-            .put("bt_max_connections", settings.btMaxConnections)
+            .put("segment_mode", settings.segmentMode)
+            .put("fixed_segments", settings.fixedSegments)
+            .put("clipboard_extensions_set", settings.clipboardExtensionsSet)
             .put("categories", cats),
     )
     return root.toString(2)
@@ -998,7 +938,7 @@ fun parseBackupJson(text: String): Pair<List<String>, CoreApi.Settings?>? {
                 resumeOnStart = s.optBoolean("resume_on_start", false),
                 autoCleanDoneDays = s.optLong("auto_clean_done_days", 0),
                 fileExists = s.optString("file_exists", "rename"),
-                userAgent = s.optString("user_agent", "chrome"),
+                userAgent = s.optString("user_agent", "smart"),
                 userAgentCustom = s.optString("user_agent_custom"),
                 followLastDir = s.optBoolean("follow_last_dir", false),
                 silentDownload = s.optBoolean("silent_download", false),
@@ -1013,7 +953,10 @@ fun parseBackupJson(text: String): Pair<List<String>, CoreApi.Settings?>? {
                 btSeedTimeMins = s.optLong("bt_seed_time_mins", 0),
                 btUploadLimitKbps = s.optLong("bt_upload_limit_kbps", 0),
                 btTrackers = s.optString("bt_trackers"),
-                btMaxConnections = s.optInt("bt_max_connections", 0),
+                segmentMode = s.optString("segment_mode", "smart")
+                    .takeIf { it in listOf("smart", "max", "fixed") } ?: "smart",
+                fixedSegments = s.optInt("fixed_segments", 8).coerceIn(1, 128),
+                clipboardExtensionsSet = s.optBoolean("clipboard_extensions_set", false),
                 categories = cats,
             )
         }
@@ -1125,10 +1068,18 @@ fun TaskRow(
                     if (task.speed > 0) {
                         Text("${fmtSpeed(task.speed)} · 剩余 ${fmtEta(task.eta)}", color = pal.sub, fontSize = 12.sp)
                     }
+                    if (task.kind == "http" && task.activeConnections > 0) {
+                        Text(
+                            "连接 ${task.activeConnections}/${task.threadsLimit.takeIf { it > 0 } ?: task.segments}",
+                            color = pal.sub, fontSize = 12.sp,
+                            modifier = Modifier.padding(start = 8.dp),
+                        )
+                    }
                 }
             }
             val shownError = task.error?.takeUnless {
-                task.state == "downloading" && task.speed > 0 && it.contains("正在自动重试")
+                task.state == "done" ||
+                    (task.state == "downloading" && task.speed > 0 && it.contains("正在自动重试"))
             }
             if (!shownError.isNullOrEmpty()) {
                 Text(shownError, color = Color(0xFFEF4444), fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
@@ -1148,6 +1099,33 @@ fun openTaskFile(context: Context, task: CoreApi.Task) {
     val file = File(path)
     if (!file.exists()) {
         Toast.makeText(context, "文件不在了，可能被移动或删了。原路径：$path", Toast.LENGTH_LONG).show()
+        return
+    }
+    // APK 安装：没给「安装未知应用」权限时先引导去开，别让系统安装器直接失败
+    if (file.extension.lowercase() == "apk" &&
+        android.os.Build.VERSION.SDK_INT >= 26 &&
+        !context.packageManager.canRequestPackageInstalls()
+    ) {
+        Toast.makeText(
+            context,
+            "先允许 BlankDown 安装未知应用，打开后回来再点打开文件。",
+            Toast.LENGTH_LONG,
+        ).show()
+        try {
+            context.startActivity(
+                Intent(
+                    android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${context.packageName}"),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        } catch (e: Exception) {
+            try {
+                context.startActivity(
+                    Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            } catch (e2: Exception) { }
+        }
         return
     }
     try {
@@ -1244,7 +1222,9 @@ fun SearchScreen(
     val categories = listOf("全部") + categoryNames.distinct()
     val results = tasks.filter { t ->
         (selectedCategory == "全部" || t.category == selectedCategory) &&
-            (query.isBlank() || t.name.contains(query.trim(), ignoreCase = true))
+            (query.isBlank() ||
+                t.name.contains(query.trim(), ignoreCase = true) ||
+                t.url.contains(query.trim(), ignoreCase = true))
     }.sortedByDescending { it.id }
 
     androidx.activity.compose.BackHandler { onBack() }
@@ -1268,7 +1248,7 @@ fun SearchScreen(
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text("搜文件名，如 mp4、安装包名字", color = pal.sub) },
+                placeholder = { Text("搜文件名或链接，如 mp4、域名", color = pal.sub) },
                 leadingIcon = { Icon(BdIcons.Search, contentDescription = null, tint = pal.sub) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {

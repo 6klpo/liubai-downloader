@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 17890;
-const MIN_SPLIT: u64 = 1024 * 1024; // 剩余超过 1MB 才值得再切
+const MIN_SPLIT: u64 = 192 * 1024; // 智能模式最小段（128–256KB 量级，中等文件也能多段）
+const MIN_SPLIT_MAX: u64 = 96 * 1024; // 极速模式最小段（64–128KB 量级）
 const UA_BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const UA_ALT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0";
 
@@ -20,7 +21,37 @@ fn d_concurrent() -> usize { 3 }
 fn d_timeout() -> u64 { 15 }
 fn d_retry() -> u32 { 5 }
 fn d_rename() -> String { "rename".into() }
-fn d_ua() -> String { "chrome".into() }
+fn d_ua() -> String { "smart".into() } // 新装默认智能适配；旧设置显式存了 chrome 等的保持不变
+fn d_segment_mode() -> String { "smart".into() }
+fn d_fixed_segments() -> usize { 32 }
+fn d_low_battery() -> u64 { 20 }
+/// 剪贴板默认监视扩展名（新装/未设置时预置；用户选“全部”时空数组+clipboard_extensions_set=true）
+pub fn default_clipboard_extensions() -> Vec<String> {
+    ["apk","xapk","zip","rar","7z","tar","gz","mp4","mkv","mov","mp3","flac","pdf","iso","torrent","exe","msi","dmg","epub"]
+        .iter().map(|e| e.to_string()).collect()
+}
+/// 内置公开 Tracker（来源：ngosang/trackerslist 的 trackers_best 公开列表，取长期稳定的 udp/http 一批；
+/// 安卓版不支持 https tracker，故以 udp/http 为主）。设置里可手动改，POST /api/trackers/update 可拉新列表。
+pub fn default_bt_trackers() -> String {
+    [
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://tracker.bittor.pw:1337/announce",
+        "udp://public.popcorn-tracker.org:6969/announce",
+        "udp://tracker.dler.org:6969/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://open.demonii.com:1337/announce",
+        "udp://tracker.openbittorrent.com:6969/announce",
+        "http://tracker.openbittorrent.com:80/announce",
+        "udp://opentracker.i2p.rocks:6969/announce",
+        "udp://tracker.moeking.me:6969/announce",
+        "udp://tracker.0x7c0.com:6969/announce",
+        "udp://tracker.skynetcloud.site:6969/announce",
+        "udp://tracker.dump.cl:6969/announce",
+        "udp://tracker.gmi.gd:6969/announce",
+    ].join("\n")
+}
 fn d_retry_interval() -> u64 { 1 }
 
 /// 自定义分类（参考 FluxDown 自定义分类的思路，代码自写）：
@@ -103,8 +134,8 @@ pub struct Settings {
     pub bt_seed_time_mins: u64, // 做种时长上限（分钟），0=不限
     #[serde(default)]
     pub bt_upload_limit_kbps: u64, // 种子上传限速 KB/s，0=不限
-    #[serde(default)]
-    pub bt_trackers: String, // 额外 Tracker，每行一个（新会话生效）
+    #[serde(default = "default_bt_trackers")]
+    pub bt_trackers: String, // Tracker，每行一个（新会话生效）；字段缺失=预置公开一批，显式清空=不用
     // ---- v0.2.3 第二批（全部带 default，旧设置文件兼容）----
     #[serde(default = "d_retry_interval")]
     pub retry_interval_secs: u64, // 段失败重试基础间隔秒，实际等待=间隔×连续失败次数（封顶60秒），0=立刻重试
@@ -115,7 +146,9 @@ pub struct Settings {
     #[serde(default)]
     pub silent_download: bool, // 免打扰：剪贴板识别到可下链接直接建任务，不弹窗询问
     #[serde(default)]
-    pub clipboard_extensions: Vec<String>, // 剪贴板只监视这些扩展名（空=全部；磁力不受此限）
+    pub clipboard_extensions: Vec<String>, // 剪贴板只监视这些扩展名（磁力不受此限）
+    #[serde(default)]
+    pub clipboard_extensions_set: bool, // false=从未设置（空数组时填预置）；true+空数组=用户选了“全部都提示”
     #[serde(default)]
     pub hash_check: bool, // 直链下完自动算 SHA-256 并在任务详情下发
     #[serde(default)]
@@ -125,6 +158,15 @@ pub struct Settings {
     #[serde(default = "d_true")]
     pub network_auto_retry: bool, // 断网失败的任务网络恢复后自动重试（探活+退避，有上限）
     // 注：bt_max_connections 没加——librqbit 8.1 没有连接数上限接口（PeerConnectionOptions 只有超时），不留假设置。
+    // ---- v0.2.4 新增（全部带 default，旧设置文件兼容）----
+    #[serde(default = "d_segment_mode")]
+    pub segment_mode: String, // smart 智能自适应 / max 极速铺满 / fixed 固定段数
+    #[serde(default = "d_fixed_segments")]
+    pub fixed_segments: usize, // fixed 模式段数 1..=128，默认 32
+    #[serde(default = "d_low_battery")]
+    pub low_battery_percent: u64, // 低电量暂停阈值 %，5..=95，默认 20（安卓层执行，核心只存取）
+    #[serde(default)]
+    pub ua_host_memory: std::collections::HashMap<String, String>, // 智能 UA：host -> 上次成功的浏览器标识 key
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -154,29 +196,48 @@ impl Default for Settings {
             bt_seed_ratio_x100: 0,
             bt_seed_time_mins: 0,
             bt_upload_limit_kbps: 0,
-            bt_trackers: String::new(),
+            bt_trackers: default_bt_trackers(),
             retry_interval_secs: d_retry_interval(),
             follow_last_dir: false,
             last_save_dir: String::new(),
             silent_download: false,
-            clipboard_extensions: Vec::new(),
+            clipboard_extensions: default_clipboard_extensions(),
+            clipboard_extensions_set: false,
             hash_check: false,
             wifi_only: false,
             low_battery_stop: false,
             network_auto_retry: true,
+            segment_mode: d_segment_mode(),
+            fixed_segments: d_fixed_segments(),
+            low_battery_percent: d_low_battery(),
+            ua_host_memory: std::collections::HashMap::new(),
         }
     }
 }
 impl Settings {
     fn normalize(&mut self) {
-        self.threads = self.threads.clamp(1, 32);
+        self.threads = self.threads.clamp(1, 128);
+        if !matches!(self.segment_mode.as_str(), "smart" | "max" | "fixed") {
+            self.segment_mode = d_segment_mode();
+        }
+        self.fixed_segments = self.fixed_segments.clamp(1, 128);
+        self.low_battery_percent = self.low_battery_percent.clamp(5, 95);
+        // UA 站点记忆只留合法 key、host 小写、最多 128 个站点
+        self.ua_host_memory.retain(|host, key| {
+            !host.trim().is_empty() && host.len() <= 255
+                && matches!(key.as_str(), "chrome" | "edge" | "firefox" | "safari" | "blankdown")
+        });
+        if self.ua_host_memory.len() > 128 {
+            let keys: Vec<String> = self.ua_host_memory.keys().take(self.ua_host_memory.len() - 128).cloned().collect();
+            for k in keys { self.ua_host_memory.remove(&k); }
+        }
         self.max_concurrent = self.max_concurrent.clamp(1, 10);
         self.connect_timeout_secs = self.connect_timeout_secs.clamp(3, 120);
         self.retry_count = self.retry_count.min(20);
         if !matches!(self.file_exists.as_str(), "rename" | "overwrite" | "skip") {
             self.file_exists = d_rename();
         }
-        if !matches!(self.user_agent.as_str(), "chrome" | "firefox" | "edge" | "safari" | "blankdown" | "custom") {
+        if !matches!(self.user_agent.as_str(), "smart" | "chrome" | "firefox" | "edge" | "safari" | "blankdown" | "custom") {
             self.user_agent = d_ua();
         }
         self.bt_seed_ratio_x100 = self.bt_seed_ratio_x100.min(100_000);
@@ -189,6 +250,15 @@ impl Settings {
             .filter(|e| !e.is_empty() && e.len() <= 16 && e.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') && ext_seen.insert(e.clone()))
             .take(64)
             .collect();
+        if !self.clipboard_extensions_set {
+            if self.clipboard_extensions.is_empty() {
+                // 新装/旧设置从未设置过：预置常用扩展名（旧版空=全部的语义就此迁移）
+                self.clipboard_extensions = default_clipboard_extensions();
+            } else {
+                // 旧设置已有自定义列表：视为用户设置过，之后清空才代表“全部”
+                self.clipboard_extensions_set = true;
+            }
+        }
         // 分类表清理：名字去空去重、扩展名统一小写去点、最多 32 类
         let mut seen = std::collections::HashSet::new();
         self.categories.retain(|c| {
@@ -196,7 +266,9 @@ impl Settings {
             !n.is_empty() && n.chars().count() <= 20 && seen.insert(n.to_string())
         });
         for c in &mut self.categories {
-            c.name = c.name.trim().to_string();
+            // 分类名要当文件夹名用：去掉路径分隔符，防 ../ 穿越
+            c.name = c.name.trim().replace(['/', '\\'], "_");
+            if c.name == "." || c.name == ".." { c.name = "其他".into(); }
             c.dir = c.dir.trim().to_string();
             let mut ext_seen = std::collections::HashSet::new();
             c.extensions = c.extensions.iter()
@@ -238,9 +310,9 @@ impl Settings {
             PathBuf::from(&self.download_dir)
         }
     }
-    /// 剪贴板扩展名过滤：列表为空全放行；磁力没有扩展名，始终放行。
+    /// 剪贴板扩展名过滤：列表为空=用户选了“全部都提示”，全放行；磁力始终放行。
     fn clipboard_link_allowed(&self, url: &str) -> bool {
-        if self.clipboard_extensions.is_empty() || url.starts_with("magnet:") {
+        if self.clipboard_extensions.is_empty() || url.to_lowercase().starts_with("magnet:") {
             return true;
         }
         let path = url.split(['?', '#']).next().unwrap_or(url);
@@ -248,23 +320,94 @@ impl Settings {
             .map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         !ext.is_empty() && self.clipboard_extensions.iter().any(|e| e == &ext)
     }
-    /// 分类实际落盘目录：dir 是绝对路径就用它，留空用分类名，相对名拼在下载目录下。
+    /// 分类实际落盘目录：dir 是绝对路径就用它（用户显式指定），留空用分类名，
+    /// 相对名拼在下载目录下且剥掉 .. 等穿越成分，绝不跳出下载目录。
     fn category_dir(&self, cat: &Category) -> PathBuf {
         let base = PathBuf::from(&self.download_dir);
         let d = if cat.dir.is_empty() { cat.name.clone() } else { cat.dir.clone() };
         let p = PathBuf::from(&d);
-        if p.is_absolute() { p } else { base.join(p) }
-    }
-    fn ua_string(&self) -> String {
-        match self.user_agent.as_str() {
-            "firefox" => UA_ALT.into(),
-            "edge" => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0".into(),
-            "safari" => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15".into(),
-            "blankdown" => format!("BlankDown/{}", env!("CARGO_PKG_VERSION")),
-            "custom" if !self.user_agent_custom.trim().is_empty() => self.user_agent_custom.trim().to_string(),
-            _ => UA_BROWSER.into(),
+        if p.is_absolute() && !cat.dir.is_empty() {
+            p
+        } else {
+            base.join(safe_relative_path(&d))
         }
     }
+    fn ua_string(&self) -> String {
+        // smart 无 host 上下文时先给 Chrome（完整候选链走 ua_candidates）
+        self.ua_candidates(None).into_iter().next().map(|(_, v)| v).unwrap_or_else(|| UA_BROWSER.into())
+    }
+    /// 浏览器标识候选链（key, UA 串）：smart 依次 chrome→edge→firefox→safari→blankdown，
+    /// 该站点记住的成功项排最前；单选/自定义只给选定的那一个，不偷偷换。
+    fn ua_candidates(&self, host: Option<&str>) -> Vec<(&'static str, String)> {
+        if self.user_agent == "custom" && !self.user_agent_custom.trim().is_empty() {
+            return vec![("custom", self.user_agent_custom.trim().to_string())];
+        }
+        if self.user_agent != "smart" {
+            let key: &'static str = match self.user_agent.as_str() {
+                "firefox" => "firefox",
+                "edge" => "edge",
+                "safari" => "safari",
+                "blankdown" => "blankdown",
+                _ => "chrome",
+            };
+            return vec![(key, ua_preset(key))];
+        }
+        let mut order: Vec<&'static str> = vec!["chrome", "edge", "firefox", "safari", "blankdown"];
+        if let Some(h) = host {
+            if let Some(saved) = self.ua_host_memory.get(&h.to_lowercase()) {
+                if let Some(pos) = order.iter().position(|k| k == saved) {
+                    let k = order.remove(pos);
+                    order.insert(0, k);
+                }
+            }
+        }
+        order.into_iter().map(|k| (k, ua_preset(k))).collect()
+    }
+}
+fn ua_preset(key: &str) -> String {
+    match key {
+        "firefox" => UA_ALT.into(),
+        "edge" => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0".into(),
+        "safari" => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15".into(),
+        "blankdown" => format!("BlankDown/{}", env!("CARGO_PKG_VERSION")),
+        _ => UA_BROWSER.into(),
+    }
+}
+fn host_of(url: &str) -> Option<String> {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+}
+/// 智能 UA 成功后记住站点（持久化进设置，变了才写盘）。
+fn remember_ua_success(url: &str, key: &str) {
+    if key == "custom" {
+        return;
+    }
+    let Some(host) = host_of(url) else { return };
+    let app = app();
+    let mut s = app.settings.lock().unwrap();
+    if s.user_agent != "smart" {
+        return;
+    }
+    if s.ua_host_memory.get(&host).map(|v| v.as_str()) != Some(key) {
+        s.ua_host_memory.insert(host, key.to_string());
+        s.normalize();
+        save_settings(&s);
+    }
+}
+/// 相对路径消毒：只保留普通成分，剥掉 ..、.、根和盘符，防分类目录穿越。
+fn safe_relative_path(d: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in Path::new(d).components() {
+        if let std::path::Component::Normal(c) = comp {
+            let c = c.to_string_lossy();
+            if c != "." && c != ".." {
+                out.push(c.as_ref());
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("其他");
+    }
+    out
 }
 fn home_dir() -> PathBuf {
     std::env::var_os("USERPROFILE")
@@ -392,9 +535,6 @@ fn short_url_tag(url: &str) -> String {
 
 /// 同名处理：同名但链接/大小不同是不同文件，命名带版本号/日期/大小/链接短标区分，
 /// 不无脑加 (1)(2)；只有实在区分不开才退回括号数字。
-fn unique_path(dir: &Path, filename: &str) -> PathBuf {
-    unique_path_for(dir, filename, "", None)
-}
 fn unique_path_for(dir: &Path, filename: &str, url: &str, total: Option<u64>) -> PathBuf {
     let p = dir.join(filename);
     if !p.exists() && !part_path(&p).exists() {
@@ -444,7 +584,8 @@ enum Target {
 fn resolve_target(dir: &Path, filename: &str, url: &str, total: Option<u64>, file_exists: &str) -> Target {
     let p = dir.join(filename);
     match file_exists {
-        "skip" if p.exists() => Target::Skip(p),
+        // 同名跳过要看大小：总大小已知且与已有文件不一致的是另一个文件，改名下，不误跳
+        "skip" if p.exists() && total.map(|t| t == 0 || std::fs::metadata(&p).map(|m| m.len() == t).unwrap_or(false)).unwrap_or(true) => Target::Skip(p),
         "overwrite" => Target::Path(p),
         _ => Target::Path(unique_path_for(dir, filename, url, total)),
     }
@@ -470,6 +611,58 @@ fn sidecar_path(p: &Path) -> PathBuf {
     let mut s = p.as_os_str().to_owned();
     s.push(".liubai.json");
     PathBuf::from(s)
+}
+/// 同名并发任务的临时文件按任务 ID 唯一化，互不踩踏（旧版 .part 仅作兼容探测）。
+fn part_path_for(p: &Path, task_id: u64) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(format!(".part.{task_id}"));
+    PathBuf::from(s)
+}
+fn sidecar_path_for(p: &Path, task_id: u64) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(format!(".liubai.{task_id}.json"));
+    PathBuf::from(s)
+}
+/// 完成改名：rename 策略绝不覆盖已有文件（hard_link 原子占位，撞名自动换唯一名）；
+/// overwrite 才先删后改。返回最终落盘路径。
+fn finalize_part(part: &Path, desired: &Path, url: &str, total: Option<u64>, file_exists: &str) -> Result<PathBuf, String> {
+    if file_exists == "overwrite" {
+        if desired != part && desired.exists() {
+            let _ = std::fs::remove_file(desired);
+        }
+        std::fs::rename(part, desired).map_err(|e| e.to_string())?;
+        return Ok(desired.to_path_buf());
+    }
+    let dir = desired.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let name = rough_name_of(desired);
+    let mut candidate = desired.to_path_buf();
+    for _ in 0..100 {
+        match std::fs::hard_link(part, &candidate) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(part);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                candidate = unique_path_for(&dir, &name, url, total);
+                if candidate == desired {
+                    // unique_path_for 也没避开（极端情况）：加任务无关的随机后缀兜底
+                    let stem = Path::new(&name).file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+                    let ext = Path::new(&name).extension().map(|x| format!(".{}", x.to_string_lossy())).unwrap_or_default();
+                    candidate = dir.join(format!("{stem}-{}{ext}", short_url_tag(&format!("{url}{}", now_unix()))));
+                }
+            }
+            Err(_) => {
+                // hard_link 不可用（跨文件系统等）：目标不存在才 rename，存在绝不覆盖
+                if candidate.exists() {
+                    candidate = unique_path_for(&dir, &name, url, total);
+                    continue;
+                }
+                std::fs::rename(part, &candidate).map_err(|e| e.to_string())?;
+                return Ok(candidate);
+            }
+        }
+    }
+    Err("同名文件太多，改名失败".into())
 }
 
 // ---------- 任务模型 ----------
@@ -511,6 +704,7 @@ impl Segment {
 }
 
 pub struct HttpTask {
+    id: u64,
     url: String,
     headers: Vec<(String, String)>, // Cookie/Referer 等（浏览器接管时带入）
     name: Mutex<String>,
@@ -539,9 +733,29 @@ pub struct HttpTask {
     limiter: RateLimiter,          // 单任务限速的时间片预约
     auto_retry_count: AtomicU32,   // 断网自动重试已用次数（有数据进展/手动继续清零）
     next_retry_at: AtomicU64,      // 下次自动探活重试时刻，0=未排
+    expected_sha256: Mutex<Option<String>>, // 用户给的预期哈希，下完对照下发 hash_ok
+    active_connections: AtomicUsize, // 当前真正连着在下的连接数（详情页真实值）
+    allowed_workers: AtomicUsize,    // 智能模式当前放行的 worker 数（分批增减）
+    segment_mode: Mutex<String>,     // 本次运行采用的分段模式快照
+    threads_limit: AtomicUsize,      // 本次运行的连接上限快照
+    category: Mutex<String>,         // 建任务时定的分类，设置改了不串类
+    part_override: Mutex<Option<PathBuf>>,    // 恢复旧版 .part 时沿用旧临时文件
+    sidecar_override: Mutex<Option<PathBuf>>,
+}
+impl HttpTask {
+    fn part_file(&self, path: &Path) -> PathBuf {
+        self.part_override.lock().unwrap().clone().unwrap_or_else(|| part_path_for(path, self.id))
+    }
+    fn sidecar_file(&self, path: &Path) -> PathBuf {
+        self.sidecar_override.lock().unwrap().clone().unwrap_or_else(|| sidecar_path_for(path, self.id))
+    }
+    fn clear_error(&self) {
+        *self.error.lock().unwrap() = None;
+    }
 }
 
 pub struct TorrentTask {
+    id: u64,
     url: String,
     name: Mutex<String>,
     handle: Mutex<Option<Arc<librqbit::ManagedTorrent>>>,
@@ -557,6 +771,8 @@ pub struct TorrentTask {
     scheduled_at: AtomicU64,
     auto_retry_count: AtomicU32,
     next_retry_at: AtomicU64,
+    path: Mutex<Option<String>>, // 落盘路径（输出目录/种子名），重启恢复也下发
+    category: Mutex<String>,
 }
 
 pub enum TaskKind {
@@ -587,13 +803,16 @@ pub fn app() -> Arc<App> {
     APP.get_or_init(|| {
         let settings = load_settings();
         let (restored, max_id) = load_tasks();
+        // 任务 ID 永不复用：计数单独持久化，删光任务重启也不从头编号
+        let stored_next = std::fs::read_to_string(data_dir().join("liubai-next-id.txt"))
+            .ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
         Arc::new(App {
             settings: Mutex::new(settings),
             tasks: Mutex::new(restored),
-            next_id: AtomicU64::new(max_id + 1),
+            next_id: AtomicU64::new(stored_next.max(max_id + 1).max(1)),
             clipboard_pending: Mutex::new(None),
             clipboard_seen: Mutex::new(String::new()),
-            clipboard_dismissed: Mutex::new(std::collections::HashSet::new()),
+            clipboard_dismissed: Mutex::new(load_dismissed()),
             clipboard_notice: Mutex::new(None),
             clipboard_gen: AtomicU64::new(0),
             torrent_session: Mutex::new(None),
@@ -607,14 +826,151 @@ pub fn app() -> Arc<App> {
     .clone()
 }
 
+/// 原子写文件：唯一临时文件写完再 rename，旧文件先留 .bak，崩溃/断电不丢整表。
+fn atomic_write(path: &Path, text: &str) -> std::io::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let uniq = format!(".tmp.{}-{n}", std::process::id());
+    let mut tmp_os = path.as_os_str().to_owned();
+    tmp_os.push(&uniq);
+    let tmp = PathBuf::from(tmp_os);
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        let _ = f.sync_all();
+    }
+    if path.exists() {
+        let mut bak_os = path.as_os_str().to_owned();
+        bak_os.push(".bak");
+        let bak = PathBuf::from(bak_os);
+        let mut bak_tmp_os = bak.as_os_str().to_owned();
+        bak_tmp_os.push(&uniq);
+        let bak_tmp = PathBuf::from(bak_tmp_os);
+        if std::fs::copy(path, &bak_tmp).is_ok() {
+            let _ = std::fs::rename(&bak_tmp, &bak);
+        }
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+/// 读文件，主文件损坏/缺失时回落 .bak。
+fn read_with_bak(path: &Path) -> Option<String> {
+    if let Ok(t) = std::fs::read_to_string(path) {
+        if !t.trim().is_empty() {
+            return Some(t);
+        }
+    }
+    let mut bak_os = path.as_os_str().to_owned();
+    bak_os.push(".bak");
+    std::fs::read_to_string(PathBuf::from(bak_os)).ok()
+}
+fn parse_with_bak<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    if let Ok(t) = std::fs::read_to_string(path) {
+        if let Ok(v) = serde_json::from_str(&t) {
+            return Some(v);
+        }
+    }
+    let mut bak_os = path.as_os_str().to_owned();
+    bak_os.push(".bak");
+    std::fs::read_to_string(PathBuf::from(bak_os)).ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+}
+/// 分配新任务 ID 并立刻持久化计数，ID 永不复用。
+fn alloc_task_id() -> u64 {
+    let app = app();
+    let id = app.next_id.fetch_add(1, Ordering::SeqCst);
+    let _ = atomic_write(&data_dir().join("liubai-next-id.txt"), &(id + 1).to_string());
+    id
+}
+fn dismissed_path() -> PathBuf { data_dir().join("liubai-clipboard-dismissed.json") }
+fn load_dismissed() -> std::collections::HashSet<String> {
+    parse_with_bak::<Vec<String>>(&dismissed_path())
+        .map(|v| v.into_iter().collect()).unwrap_or_default()
+}
+fn remember_dismissed(link: &str) {
+    let app = app();
+    let mut set = app.clipboard_dismissed.lock().unwrap();
+    if set.insert(link.to_string()) {
+        // 只留最近一批，防无限膨胀（HashSet 无序，超限随机清一半可接受）
+        if set.len() > 500 {
+            let keep: Vec<String> = set.iter().take(250).cloned().collect();
+            *set = keep.into_iter().collect();
+            set.insert(link.to_string());
+        }
+        if let Ok(t) = serde_json::to_string(&set.iter().collect::<Vec<_>>()) {
+            let _ = atomic_write(&dismissed_path(), &t);
+        }
+    }
+}
+// ---------- 本机接口鉴权 token ----------
+// 核心启动生成随机 token 写 data_dir/core-token.txt（0600），安卓侧读同一文件，
+// 请求带 header X-BlankDown-Token 或 ?token=。桌面 ui 同源打开时走 ?token= 兼容。
+fn core_token() -> String {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let token = random_hex_32();
+        let dir = data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("core-token.txt");
+        // 直接写不走 atomic_write，避免 .bak 里留旧 token
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path) {
+                let _ = f.write_all(token.as_bytes());
+            }
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::write(&path, &token);
+        }
+        token
+    }).clone()
+}
+fn random_hex_32() -> String {
+    let mut buf = [0u8; 32];
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut buf).is_ok() {
+                return buf.iter().map(|b| format!("{b:02x}")).collect();
+            }
+        }
+    }
+    // 兜底：时间+进程+地址混合哈希（非 unix 或 urandom 不可用时）
+    let mut seed = format!("{}-{}-{:p}", now_unix(), std::process::id(), &buf);
+    let mut out = String::new();
+    for _ in 0..4 {
+        let mut h = Sha256::new();
+        h.update(seed.as_bytes());
+        let digest = h.finalize();
+        out.push_str(&digest[..8].iter().map(|b| format!("{b:02x}")).collect::<String>());
+        seed = out.clone();
+    }
+    out
+}
+fn token_matches(given: &str) -> bool {
+    let expected = core_token();
+    if given.len() != expected.len() {
+        return false;
+    }
+    // 常量时间比较
+    given.bytes().zip(expected.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
 fn settings_path() -> PathBuf {
     data_dir().join("liubai-settings.json")
 }
 fn load_settings() -> Settings {
-    let mut s: Settings = std::fs::read_to_string(settings_path())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+    let mut s: Settings = parse_with_bak(&settings_path()).unwrap_or_default();
     s.normalize();
     if s.download_dir.is_empty() {
         s.download_dir = default_download_dir().to_string_lossy().into_owned();
@@ -624,7 +980,7 @@ fn load_settings() -> Settings {
 fn current_settings() -> Settings { app().settings.lock().unwrap().clone() }
 fn save_settings(s: &Settings) {
     if let Ok(t) = serde_json::to_string_pretty(s) {
-        let _ = std::fs::write(settings_path(), t);
+        let _ = atomic_write(&settings_path(), &t);
     }
 }
 
@@ -665,6 +1021,13 @@ struct SavedTask {
     hash_sha256: Option<String>,
     #[serde(default)]
     auto_retry_count: u32,
+    // ---- v0.2.4 ----
+    #[serde(default)]
+    expected_sha256: Option<String>,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    part_path: Option<String>, // 直链临时文件实际路径（同名并发唯一化后靠它恢复）
 }
 fn tasks_path() -> PathBuf { data_dir().join("liubai-tasks.json") }
 
@@ -690,6 +1053,9 @@ fn snapshot_saved_tasks() -> Vec<SavedTask> {
             scheduled_at: t.scheduled_at.load(Ordering::SeqCst),
             hash_sha256: t.hash_sha256.lock().unwrap().clone(),
             auto_retry_count: t.auto_retry_count.load(Ordering::SeqCst),
+            expected_sha256: t.expected_sha256.lock().unwrap().clone(),
+            category: t.category.lock().unwrap().clone(),
+            part_path: t.path.lock().unwrap().as_ref().map(|p| t.part_file(p).to_string_lossy().into_owned()),
         },
         TaskKind::Torrent(t) => {
             let (mut dl, mut tot) = (t.cached_downloaded.load(Ordering::SeqCst), t.cached_total.load(Ordering::SeqCst));
@@ -701,7 +1067,8 @@ fn snapshot_saved_tasks() -> Vec<SavedTask> {
             }
             SavedTask {
                 id: e.id, kind: "torrent".into(), url: t.url.clone(), headers: Vec::new(),
-                name: t.name.lock().unwrap().clone(), path: None,
+                name: t.name.lock().unwrap().clone(),
+                path: t.path.lock().unwrap().clone(),
                 total: tot, downloaded: dl,
                 state: *t.state.lock().unwrap(),
                 error: t.error.lock().unwrap().clone(),
@@ -713,6 +1080,9 @@ fn snapshot_saved_tasks() -> Vec<SavedTask> {
                 scheduled_at: t.scheduled_at.load(Ordering::SeqCst),
                 hash_sha256: None,
                 auto_retry_count: t.auto_retry_count.load(Ordering::SeqCst),
+                expected_sha256: None,
+                category: t.category.lock().unwrap().clone(),
+                part_path: None,
             }
         }
     }).collect()
@@ -721,16 +1091,12 @@ fn snapshot_saved_tasks() -> Vec<SavedTask> {
 fn save_tasks() {
     let saved = snapshot_saved_tasks();
     if let Ok(text) = serde_json::to_string(&saved) {
-        let tmp = data_dir().join("liubai-tasks.json.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, tasks_path());
-        }
+        let _ = atomic_write(&tasks_path(), &text);
     }
 }
 
 fn load_tasks() -> (Vec<Arc<TaskEntry>>, u64) {
-    let list: Vec<SavedTask> = std::fs::read_to_string(tasks_path())
-        .ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let list: Vec<SavedTask> = parse_with_bak(&tasks_path()).unwrap_or_default();
     let max_id = list.iter().map(|t| t.id).max().unwrap_or(0);
     (list.into_iter().map(|st| entry_from_saved(st, None)).collect(), max_id)
 }
@@ -748,9 +1114,12 @@ fn entry_from_saved(st: SavedTask, id_override: Option<u64>) -> Arc<TaskEntry> {
             TaskState::Scheduled if st.scheduled_at > 0 => TaskState::Scheduled,
             _ => TaskState::Paused,
         };
+        // 已完成任务的旧红字启动恢复时清掉
+        let error = if state == TaskState::Done { None } else { st.error };
         Arc::new(TaskEntry { id, kind: TaskKind::Torrent(Arc::new(TorrentTask {
+            id,
             url: st.url, name: Mutex::new(st.name), handle: Mutex::new(None),
-            state: Mutex::new(state), error: Mutex::new(st.error),
+            state: Mutex::new(state), error: Mutex::new(error),
             cached_downloaded: AtomicU64::new(st.downloaded),
             cached_total: AtomicU64::new(st.total),
             clock: ActiveClock::new(st.active_ms),
@@ -761,6 +1130,8 @@ fn entry_from_saved(st: SavedTask, id_override: Option<u64>) -> Arc<TaskEntry> {
             scheduled_at: AtomicU64::new(st.scheduled_at),
             auto_retry_count: AtomicU32::new(st.auto_retry_count),
             next_retry_at: AtomicU64::new(0),
+            path: Mutex::new(st.path.clone()),
+            category: Mutex::new(st.category.clone()),
         })) })
     } else {
         let path = st.path.as_ref().map(PathBuf::from);
@@ -771,6 +1142,8 @@ fn entry_from_saved(st: SavedTask, id_override: Option<u64>) -> Arc<TaskEntry> {
                 if path.as_ref().map(|p| !p.exists()).unwrap_or(true) {
                     state = TaskState::Error;
                     error = Some("文件不在了，可能被移动或删了。点继续可重新下载。".into());
+                } else {
+                    error = None; // 已完成旧红字清掉
                 }
             }
             TaskState::Error => {}
@@ -786,6 +1159,7 @@ fn entry_from_saved(st: SavedTask, id_override: Option<u64>) -> Arc<TaskEntry> {
             else { segs.iter().map(|x| x.done.load(Ordering::SeqCst)).sum() };
         let range_mode = segs.len() > 1 || (st.total > 0 && segs.len() == 1 && segs[0].end.load(Ordering::SeqCst) != u64::MAX);
         Arc::new(TaskEntry { id, kind: TaskKind::Http(Arc::new(HttpTask {
+            id,
             url: st.url, headers: st.headers,
             name: Mutex::new(st.name), path: Mutex::new(path),
             total: AtomicU64::new(st.total),
@@ -810,6 +1184,14 @@ fn entry_from_saved(st: SavedTask, id_override: Option<u64>) -> Arc<TaskEntry> {
             limiter: RateLimiter::new(),
             auto_retry_count: AtomicU32::new(st.auto_retry_count),
             next_retry_at: AtomicU64::new(0),
+            expected_sha256: Mutex::new(st.expected_sha256.clone()),
+            active_connections: AtomicUsize::new(0),
+            allowed_workers: AtomicUsize::new(1),
+            segment_mode: Mutex::new(d_segment_mode()),
+            threads_limit: AtomicUsize::new(d_threads()),
+            category: Mutex::new(st.category.clone()),
+            part_override: Mutex::new(st.part_path.as_ref().map(PathBuf::from)),
+            sidecar_override: Mutex::new(None),
         })) })
     }
 }
@@ -824,6 +1206,23 @@ pub struct Probe {
     pub final_url: String,
 }
 
+/// 有效代理：手动设置优先；留空读系统代理环境变量（HTTPS_PROXY 等，大小写都认）。
+fn effective_proxy(manual: &str) -> (String, &'static str) {
+    let manual = manual.trim();
+    if !manual.is_empty() {
+        return (manual.to_string(), "manual");
+    }
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"] {
+        if let Ok(v) = std::env::var(key) {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                let v = if v.contains("://") { v } else { format!("http://{v}") };
+                return (v, "system_env");
+            }
+        }
+    }
+    (String::new(), "none")
+}
 fn agent() -> ureq::Agent {
     // 用系统证书库（企业/校园网代理的证书也能认），安卓上用内置 Mozilla 根证书
     #[cfg(not(target_os = "android"))]
@@ -832,9 +1231,10 @@ fn agent() -> ureq::Agent {
         .build();
     #[cfg(target_os = "android")]
     let tls = ureq::tls::TlsConfig::builder().build();
-    // 按（代理， 超时）缓存 Agent：连接池复用，设置改了自动换新 Agent 生效
+    // 按（有效代理， 超时）缓存 Agent：连接池复用，设置改了自动换新 Agent 生效
     let cs = current_settings();
-    let (proxy_url, timeout) = (cs.proxy_url.trim().to_string(), cs.connect_timeout_secs);
+    let (proxy_url, _source) = effective_proxy(&cs.proxy_url);
+    let timeout = cs.connect_timeout_secs;
     static AGENT: OnceLock<Mutex<Option<(String, u64, ureq::Agent)>>> = OnceLock::new();
     let cache = AGENT.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().unwrap();
@@ -853,7 +1253,6 @@ fn agent() -> ureq::Agent {
             builder = builder.proxy(Some(proxy));
         }
     }
-    // 代理留空：不覆盖，ureq 默认跟随系统环境变量
     let ag: ureq::Agent = builder.build().into();
     *guard = Some((proxy_url, timeout, ag.clone()));
     ag
@@ -940,48 +1339,82 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// 解析 Content-Range: bytes start-end/total（total 可为 *）。
+fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
+    let v = v.trim().strip_prefix("bytes ")?;
+    let (range, total) = v.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    Some((
+        start.trim().parse().ok()?,
+        end.trim().parse().ok()?,
+        if total.trim() == "*" { None } else { Some(total.trim().parse().ok()?) },
+    ))
+}
+
 /// 探测：先 HEAD（不消耗一次性链接），不行再 Range 0-0。
-/// 返回 Err(友好报错) 表示下不了。
+/// 智能 UA 依次试候选链，成功记住站点；单选只试选定的。
 pub fn probe(url: &str, extra_headers: &[(String, String)]) -> Result<Probe, String> {
+    probe_mode(url, extra_headers, false)
+}
+/// 只用 HEAD 探测（剪贴板用，不消耗一次性链接）；HEAD 不给结论时返回 Err 由调用方决定。
+pub fn probe_head_only(url: &str, extra_headers: &[(String, String)]) -> Result<Probe, String> {
+    probe_mode(url, extra_headers, true)
+}
+fn probe_mode(url: &str, extra_headers: &[(String, String)], head_only: bool) -> Result<Probe, String> {
+    let settings = current_settings();
+    let candidates = settings.ua_candidates(host_of(url).as_deref());
     let mut last_err = String::new();
-    let primary_ua = current_settings().ua_string();
-    let alt_ua = if primary_ua == UA_ALT { UA_BROWSER.to_string() } else { UA_ALT.to_string() };
-    for (attempt, ua) in [primary_ua.as_str(), alt_ua.as_str()].iter().enumerate() {
-        match probe_once(url, extra_headers, ua) {
-            Ok(p) => return Ok(p),
+    for (i, (key, ua)) in candidates.iter().enumerate() {
+        match probe_once(url, extra_headers, ua, head_only) {
+            Ok(p) => {
+                remember_ua_success(url, key);
+                return Ok(p);
+            }
             Err(e) => {
+                // 只有像被 UA 拦的（401/403/405/406/429）才换下一个标识试，
+                // 网络不通换 UA 也没用，不浪费时间挨个试
+                let ua_blocked = ["401", "403", "405", "406", "429"].iter().any(|c| e.contains(c));
                 last_err = e;
-                if attempt == 0 {
-                    std::thread::sleep(Duration::from_millis(600));
+                if !ua_blocked || i + 1 >= candidates.len() {
+                    break;
                 }
+                std::thread::sleep(Duration::from_millis(300));
             }
         }
     }
     Err(last_err)
 }
 
-fn probe_once(url: &str, extra: &[(String, String)], ua: &str) -> Result<Probe, String> {
+fn probe_once(url: &str, extra: &[(String, String)], ua: &str, head_only: bool) -> Result<Probe, String> {
     let ag = agent();
     // 1) HEAD
     let mut req = ag.head(url).header("User-Agent", ua).header("Accept-Encoding", "identity");
     for (k, v) in extra {
         req = req.header(k.as_str(), v.as_str());
     }
-    if let Ok(resp) = req.call() {
-        let status = resp.status().as_u16();
-        if status < 400 {
-            let h = resp.headers();
-            let total = h.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
-            let range_ok = h
-                .get("accept-ranges")
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.to_lowercase().contains("bytes"))
-                .unwrap_or(false);
-            let ct = h.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-            let filename = filename_from(url, h);
-            let final_url = url.to_string();
-            if total.is_some() {
-                return Ok(Probe { total, range_ok, filename, content_type: ct, status, final_url });
+    match req.call() {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            if status < 400 {
+                let h = resp.headers();
+                let total = h.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+                let range_ok = h
+                    .get("accept-ranges")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.to_lowercase().contains("bytes"))
+                    .unwrap_or(false);
+                let ct = h.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                let filename = filename_from(url, h);
+                if total.is_some() || head_only {
+                    return Ok(Probe { total, range_ok, filename, content_type: ct, status, final_url: url.to_string() });
+                }
+            } else if head_only {
+                return Err(format!("服务器返回 {status}，链接可能已失效或需要登录。"));
+            }
+        }
+        Err(e) => {
+            if head_only {
+                return Err(friendly_http_error(&e));
             }
         }
     }
@@ -997,12 +1430,13 @@ fn probe_once(url: &str, extra: &[(String, String)], ua: &str) -> Result<Probe, 
     let filename = filename_from(url, &h);
     let final_url = url.to_string();
     if status == 206 {
-        let total = h
-            .get("content-range")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.rsplit('/').next().and_then(|t| t.parse().ok()));
+        // 校验 Content-Range 真的是从 0 开始，假 206 不当支持分段
+        let cr = h.get("content-range").and_then(|v| v.to_str().ok()).and_then(parse_content_range);
         let _ = resp.body_mut().read_to_vec();
-        return Ok(Probe { total, range_ok: true, filename, content_type: ct, status, final_url });
+        return match cr {
+            Some((0, _, total)) => Ok(Probe { total, range_ok: true, filename, content_type: ct, status, final_url }),
+            _ => Ok(Probe { total: None, range_ok: false, filename, content_type: ct, status, final_url }),
+        };
     }
     if status == 200 {
         let total = h.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
@@ -1013,7 +1447,26 @@ fn probe_once(url: &str, extra: &[(String, String)], ua: &str) -> Result<Probe, 
 }
 
 fn friendly_http_error(e: &ureq::Error) -> String {
-    let s = e.to_string();
+    // 日志/报错脱敏：链接可能带一次性 token，不原样带出
+    let raw = e.to_string();
+    let mut s = String::with_capacity(raw.len());
+    let mut rest = raw.as_str();
+    loop {
+        let pos = ["http://", "https://", "magnet:?"].iter().filter_map(|p| rest.find(p)).min();
+        match pos {
+            Some(i) => {
+                s.push_str(&rest[..i]);
+                s.push_str("[链接]");
+                let after = &rest[i..];
+                let end = after.find(|c: char| c.is_whitespace() || c == '"' || c == '\'').unwrap_or(after.len());
+                rest = &after[end..];
+            }
+            None => {
+                s.push_str(rest);
+                break;
+            }
+        }
+    }
     if s.contains("403") {
         "服务器拒绝访问（403），可能需要登录或链接已过期。可以先在浏览器里登录，再复制链接手动添加。".into()
     } else if s.contains("404") {
@@ -1049,18 +1502,61 @@ pub fn judge_takeover(url: &str, extra: &[(String, String)]) -> (bool, String) {
 }
 
 // ---------- 直链下载引擎：动态分段 + work stealing（借鉴 IDM） ----------
-fn initial_segments(total: u64, threads: usize) -> usize {
-    if total <= 1024 * 1024 {
-        1
-    } else if total <= 8 * 1024 * 1024 {
-        3.min(threads)
-    } else if total <= 32 * 1024 * 1024 {
-        4.min(threads)
-    } else {
-        // 大文件先按线程数切，之后靠 work stealing 动态增长段数
-        threads
+/// 初始段数：smart 按大小温和切（之后自适应放行连接+动态切分），
+/// max 铺满 min(线程, 大小/最小段)，fixed 按用户段数切。
+fn initial_segments(total: u64, threads: usize, mode: &str, fixed_segments: usize) -> usize {
+    let threads = threads.clamp(1, 128);
+    let n = match mode {
+        "max" => threads.min((total / MIN_SPLIT_MAX).max(1) as usize),
+        "fixed" => fixed_segments.clamp(1, 128).min(total.max(1) as usize),
+        _ => {
+            let want = if total <= 256 * 1024 {
+                1
+            } else if total <= 2 * 1024 * 1024 {
+                2
+            } else if total <= 8 * 1024 * 1024 {
+                4
+            } else if total <= 32 * 1024 * 1024 {
+                8
+            } else {
+                threads
+            };
+            want.min(threads).min((total / MIN_SPLIT).max(1) as usize)
+        }
+    };
+    n.max(1)
+}
+/// 已下 done 字节的初始单段切成 n 段：返回 (第一段新 end, 其余段的 [start,end) 列表)，总段数恰好 n。
+fn plan_segment_bounds(total: u64, done: u64, n: usize) -> (u64, Vec<(u64, u64)>) {
+    if n <= 1 || done >= total {
+        return (total, Vec::new());
     }
-    .max(1)
+    let chunk = (total - done).div_ceil(n as u64).max(1);
+    let first_end = (done + chunk).min(total);
+    let mut rest = Vec::new();
+    let remaining = total - first_end;
+    let parts = (n - 1) as u64;
+    if remaining > 0 && parts > 0 {
+        let c = remaining.div_ceil(parts).max(1);
+        let mut start = first_end;
+        while start < total && (rest.len() as u64) < parts {
+            let end = (start + c).min(total);
+            rest.push((start, end));
+            start = end;
+        }
+        // 舍入导致段数不足时把最后一段再对半切补齐（fixed 模式段数要准）
+        while rest.len() + 1 < n {
+            let Some(&(ls, le)) = rest.last() else { break };
+            if le - ls < 2 {
+                break;
+            }
+            let mid = ls + (le - ls) / 2;
+            let last = rest.len() - 1;
+            rest[last] = (ls, mid);
+            rest.push((mid, le));
+        }
+    }
+    (first_end, rest)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1082,7 +1578,7 @@ fn save_sidecar(task: &HttpTask) {
             .collect();
         let sc = Sidecar { url: task.url.clone(), total: task.total.load(Ordering::SeqCst), segments: segs };
         if let Ok(t) = serde_json::to_string(&sc) {
-            let _ = std::fs::write(sidecar_path(&path), t);
+            let _ = atomic_write(&task.sidecar_file(&path), &t);
         }
     }
 }
@@ -1093,6 +1589,12 @@ pub struct AddOptions {
     pub save_dir: Option<String>,
     pub speed_limit_kbps: u64,
     pub scheduled_at: u64,
+    pub expected_sha256: Option<String>, // 预期 SHA-256（64 位十六进制），下完对照
+}
+/// 校验并规范化预期哈希：必须是 64 位十六进制，统一小写。
+fn normalize_expected_hash(s: &str) -> Option<String> {
+    let s = s.trim().to_lowercase();
+    (s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())).then_some(s)
 }
 impl AddOptions {
     fn is_scheduled(&self) -> bool {
@@ -1105,10 +1607,14 @@ pub fn add_http(url: String, headers: Vec<(String, String)>) -> u64 {
 }
 pub fn add_http_opts(url: String, headers: Vec<(String, String)>, opts: AddOptions) -> u64 {
     let app = app();
-    let id = app.next_id.fetch_add(1, Ordering::SeqCst);
+    let id = alloc_task_id();
     let scheduled = opts.is_scheduled();
+    let settings = current_settings();
+    let name = filename_from(&url, &ureq::http::HeaderMap::new());
+    let category = settings.match_category(&name).name;
     let task = Arc::new(HttpTask {
-        name: Mutex::new(filename_from(&url, &ureq::http::HeaderMap::new())),
+        id,
+        name: Mutex::new(name),
         url,
         headers,
         path: Mutex::new(None),
@@ -1136,6 +1642,14 @@ pub fn add_http_opts(url: String, headers: Vec<(String, String)>, opts: AddOptio
         limiter: RateLimiter::new(),
         auto_retry_count: AtomicU32::new(0),
         next_retry_at: AtomicU64::new(0),
+        expected_sha256: Mutex::new(opts.expected_sha256.as_deref().and_then(normalize_expected_hash)),
+        active_connections: AtomicUsize::new(0),
+        allowed_workers: AtomicUsize::new(1),
+        segment_mode: Mutex::new(settings.segment_mode.clone()),
+        threads_limit: AtomicUsize::new(settings.threads),
+        category: Mutex::new(category),
+        part_override: Mutex::new(None),
+        sidecar_override: Mutex::new(None),
     });
     app.tasks.lock().unwrap().push(Arc::new(TaskEntry { id, kind: TaskKind::Http(task.clone()) }));
     save_tasks();
@@ -1149,6 +1663,11 @@ pub fn add_http_opts(url: String, headers: Vec<(String, String)>, opts: AddOptio
 /// 校验链接、真重复（同链接正在下或已下完文件还在）拒绝，其余照常建。
 pub fn add_link(link: &str, headers: Vec<(String, String)>, opts: AddOptions) -> Result<u64, String> {
     let link = link.trim();
+    if let Some(h) = &opts.expected_sha256 {
+        if normalize_expected_hash(h).is_none() {
+            return Err("预期 SHA-256 格式不对（要 64 位十六进制），没有创建任务。".into());
+        }
+    }
     if !valid_download_link(link) {
         return Err("这不是有效的下载链接（要 http/https 直链或带哈希的磁力链接），没有创建任务。".into());
     }
@@ -1179,10 +1698,14 @@ pub fn add_link(link: &str, headers: Vec<(String, String)>, opts: AddOptions) ->
     })
 }
 
-fn active_http_count() -> usize {
-    app().tasks.lock().unwrap().iter().filter(|e| match &e.kind {
+/// 正在占同时任务名额的任务数：直链运行中 + 种子探测/下载中（做种不占）。
+fn active_download_count() -> usize {
+    active_download_count_excluding(0)
+}
+fn active_download_count_excluding(exclude_id: u64) -> usize {
+    app().tasks.lock().unwrap().iter().filter(|e| e.id != exclude_id).filter(|e| match &e.kind {
         TaskKind::Http(t) => t.running.load(Ordering::SeqCst),
-        _ => false,
+        TaskKind::Torrent(t) => matches!(*t.state.lock().unwrap(), TaskState::Probing | TaskState::Downloading),
     }).count()
 }
 
@@ -1190,15 +1713,14 @@ fn spawn_http(task: Arc<HttpTask>) {
     if task.running.load(Ordering::SeqCst) {
         return;
     }
-    // 定时任务没到点不启动（手动继续会先清 scheduled_at 再进来）
     if *task.state.lock().unwrap() == TaskState::Scheduled && task.scheduled_at.load(Ordering::SeqCst) > now_unix() {
         return;
     }
-    // 同时下载任务数上限：超出的排队等，前面的下完自动接上
+    // 同时下载任务数上限（直链+种子合计）：超出的排队等
     let limit = current_settings().max_concurrent;
-    if active_http_count() >= limit {
+    if active_download_count() >= limit {
         task.paused.store(false, Ordering::SeqCst);
-        task.clock.stop(); // 排队不算用时
+        task.clock.stop();
         *task.state.lock().unwrap() = TaskState::Queued;
         save_tasks();
         return;
@@ -1208,10 +1730,10 @@ fn spawn_http(task: Arc<HttpTask>) {
     }
     task.paused.store(false, Ordering::SeqCst);
     task.failed.store(false, Ordering::SeqCst);
-    task.clock.start(); // 真正开始下才走表
+    task.clock.start();
     std::thread::spawn(move || {
         run_http(&task);
-        task.clock.stop(); // 暂停/完成/失败都在这里结算
+        task.clock.stop();
         task.running.store(false, Ordering::SeqCst);
         save_tasks();
         promote_queued();
@@ -1220,27 +1742,32 @@ fn spawn_http(task: Arc<HttpTask>) {
 
 fn promote_queued() {
     let limit = current_settings().max_concurrent;
-    let queued: Vec<Arc<HttpTask>> = app().tasks.lock().unwrap().iter().filter_map(|e| match &e.kind {
-        TaskKind::Http(t) if *t.state.lock().unwrap() == TaskState::Queued => Some(t.clone()),
-        _ => None,
-    }).collect();
-    for t in queued {
-        if active_http_count() >= limit { break; }
-        spawn_http(t);
+    let queued: Vec<Arc<TaskEntry>> = app().tasks.lock().unwrap().iter()
+        .filter(|e| match &e.kind {
+            TaskKind::Http(t) => *t.state.lock().unwrap() == TaskState::Queued,
+            TaskKind::Torrent(t) => *t.state.lock().unwrap() == TaskState::Queued,
+        }).cloned().collect();
+    for entry in queued {
+        if active_download_count() >= limit { break; }
+        match &entry.kind {
+            TaskKind::Http(t) => spawn_http(t.clone()),
+            TaskKind::Torrent(t) => start_torrent(t.clone()),
+        }
     }
 }
 
 fn run_http(task: &Arc<HttpTask>) {
     let app = app();
     let settings = app.settings.lock().unwrap().clone();
-    // 已有路径说明是暂停后恢复，跳过探测
+    // 本次运行的分段模式/连接上限快照（详情页下发真实值）
+    *task.segment_mode.lock().unwrap() = settings.segment_mode.clone();
+    task.threads_limit.store(settings.threads, Ordering::SeqCst);
+    let initial_allowed = if settings.segment_mode == "smart" { settings.threads.min(2) } else { settings.threads };
+    task.allowed_workers.store(initial_allowed.max(1), Ordering::SeqCst);
     let resumed = task.path.lock().unwrap().is_some()
         && (!task.segments.lock().unwrap().is_empty() || task.downloaded.load(Ordering::SeqCst) > 0);
     if !resumed {
-        // 核心体验：点下载立刻开始下。先用链接里的粗略文件名建任务、单段流式开下，
-        // 探测在后台同时跑，准确文件名/大小/是否支持分段逐步补全到界面。
         let rough_name = task.name.lock().unwrap().clone();
-        // 保存目录：任务指定 > 跟随上次位置 > 分类目录 > 下载目录
         let explicit = task.save_dir.lock().unwrap().clone();
         let dir = settings.resolve_save_dir(&rough_name, explicit.as_deref());
         if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -1248,28 +1775,45 @@ fn run_http(task: &Arc<HttpTask>) {
             *task.state.lock().unwrap() = TaskState::Error;
             return;
         }
-        remember_last_save_dir(&dir);
-        // 有断点续传记录时走旧路：先探测核对大小再续，避免乐观开下冲掉已有进度
+        // 跟随上次位置只记用户明确选的目录，分类目录不污染
+        if let Some(d) = explicit.as_deref().map(|d| d.trim()).filter(|d| !d.is_empty()) {
+            remember_last_save_dir(Path::new(d));
+        }
         let candidate = dir.join(&rough_name);
-        if sidecar_path(&candidate).exists() && part_path(&candidate).exists() {
+        let has_sidecar = sidecar_path(&candidate).exists() || sidecar_path_for(&candidate, task.id).exists();
+        let has_part = part_path(&candidate).exists() || part_path_for(&candidate, task.id).exists();
+        if has_sidecar && has_part {
             if !resume_from_sidecar(task, &settings, &dir) {
                 return;
             }
-        } else if let Target::Skip(existing) = resolve_target(&dir, &rough_name, &task.url, None, &settings.file_exists) {
-            // 文件已存在且设置为跳过：直接标完成，不重复下
-            let len = std::fs::metadata(&existing).map(|m| m.len()).unwrap_or(0);
-            task.total.store(len, Ordering::SeqCst);
-            task.downloaded.store(len, Ordering::SeqCst);
-            *task.path.lock().unwrap() = Some(existing.clone());
-            *task.notice.lock().unwrap() = Some("文件已存在，按设置跳过下载。".into());
-            task.finished_at.store(now_unix(), Ordering::SeqCst);
-            *task.state.lock().unwrap() = TaskState::Done;
-            maybe_hash_check(task, &existing);
-            return;
         } else {
-            let path = match resolve_target(&dir, &rough_name, &task.url, None, &settings.file_exists) {
-                Target::Path(p) => p,
-                Target::Skip(p) => p, // 上面已处理 skip，这里不会到
+            // 同名跳过先探测比大小：大小一致才跳过，不一致/探不到改名下
+            let mut forced_path: Option<PathBuf> = None;
+            if settings.file_exists == "skip" && candidate.exists() {
+                let existing_len = std::fs::metadata(&candidate).map(|m| m.len()).unwrap_or(0);
+                match probe(&task.url, &task.headers) {
+                    Ok(p) if p.total == Some(existing_len) => {
+                        task.total.store(existing_len, Ordering::SeqCst);
+                        task.downloaded.store(existing_len, Ordering::SeqCst);
+                        *task.path.lock().unwrap() = Some(candidate.clone());
+                        *task.notice.lock().unwrap() = Some("文件已存在且大小一致，按设置跳过下载。".into());
+                        task.finished_at.store(now_unix(), Ordering::SeqCst);
+                        task.clear_error();
+                        *task.state.lock().unwrap() = TaskState::Done;
+                        save_tasks();
+                        maybe_hash_check(task, &candidate);
+                        return;
+                    }
+                    Ok(p) => forced_path = Some(unique_path_for(&dir, &rough_name, &task.url, p.total)),
+                    Err(_) => forced_path = Some(unique_path_for(&dir, &rough_name, &task.url, None)),
+                }
+            }
+            let path = match forced_path {
+                Some(p) => p,
+                None => match resolve_target(&dir, &rough_name, &task.url, None, &settings.file_exists) {
+                    Target::Path(p) => p,
+                    Target::Skip(p) => p,
+                },
             };
             *task.path.lock().unwrap() = Some(path.clone());
             *task.segments.lock().unwrap() = vec![Arc::new(Segment {
@@ -1279,19 +1823,22 @@ fn run_http(task: &Arc<HttpTask>) {
                 active: AtomicBool::new(false),
             })];
             task.segments_created.store(1, Ordering::SeqCst);
-            let _ = std::fs::File::create(part_path(&path));
-            // 后台探测补全：准确文件名、总大小、Range 支持；确认可分段就动态切分加速
+            let _ = std::fs::File::create(task.part_file(&path));
             let t2 = task.clone();
-            let threads = settings.threads;
-            std::thread::spawn(move || enrich_from_probe(&t2, threads));
+            let settings2 = settings.clone();
+            std::thread::spawn(move || enrich_from_probe(&t2, settings2));
         }
     }
     *task.state.lock().unwrap() = TaskState::Downloading;
-    *task.error.lock().unwrap() = None;
+    task.clear_error();
     let path = task.path.lock().unwrap().clone().unwrap();
-    let part = part_path(&path);
+    // 旧版 .part 兼容：任务专属临时文件不在但旧的在，沿用旧的续传
+    if task.part_override.lock().unwrap().is_none()
+        && !part_path_for(&path, task.id).exists() && part_path(&path).exists() {
+        *task.part_override.lock().unwrap() = Some(part_path(&path));
+    }
+    let part = task.part_file(&path);
     if resumed && !part.exists() {
-        // 临时文件没了（被清掉）：进度作废，从头下但保留任务记录
         for sg in task.segments.lock().unwrap().iter() { sg.done.store(0, Ordering::SeqCst); }
         task.downloaded.store(0, Ordering::SeqCst);
         let _ = std::fs::File::create(&part);
@@ -1309,7 +1856,6 @@ fn run_http(task: &Arc<HttpTask>) {
         })];
     }
 
-    // sidecar 定期保存（断电/关程序也能续）
     let saver_stop = Arc::new(AtomicBool::new(false));
     let saver_task = task.clone();
     let saver_stop2 = saver_stop.clone();
@@ -1322,29 +1868,72 @@ fn run_http(task: &Arc<HttpTask>) {
         }
     });
 
-    // 先起 1 个 worker 立刻开下；探测确认可分段后由 enrich 线程补起其余 worker
-    let mut handles = Vec::new();
-    {
-        let task = task.clone();
-        let part = part.clone();
-        handles.push(std::thread::spawn(move || http_worker(&task, &part)));
-    }
-    // 等探测结论（最多等 worker 结束）：若已切分段模式，补齐 worker 数
+    // worker 槽位管理：max 铺满、fixed 按段数、smart 分批放行（涨速才加、不涨/报错回收）
+    let cap = settings.threads.clamp(1, 128);
+    let mut slots: Vec<Option<std::thread::JoinHandle<()>>> = (0..cap).map(|_| None).collect();
+    let mut allowed = initial_allowed.max(1);
+    let mut sample_at = Instant::now();
+    let mut sample_bytes = task.downloaded.load(Ordering::SeqCst);
+    let mut prev_speed: Option<f64> = None;
     loop {
-        std::thread::sleep(Duration::from_millis(150));
-        if task.range_mode.load(Ordering::SeqCst) && handles.len() < settings.threads {
-            while handles.len() < settings.threads {
+        // 智能自适应：每 ~800ms 看总速度变化决定放行/回收
+        if settings.segment_mode == "smart" && task.range_mode.load(Ordering::SeqCst)
+            && sample_at.elapsed() >= Duration::from_millis(800) {
+            let now = Instant::now();
+            let bytes = task.downloaded.load(Ordering::SeqCst);
+            let dt = now.duration_since(sample_at).as_secs_f64();
+            let speed = bytes.saturating_sub(sample_bytes) as f64 / dt.max(0.001);
+            let seg_cap = cap.min(task.segments.lock().unwrap().len().max(1));
+            let retrying = task.error.lock().unwrap().as_deref()
+                .map(|e| e.contains("正在自动重试")).unwrap_or(false);
+            if retrying {
+                allowed = allowed.saturating_sub(1).max(1); // 报错回收
+            } else if speed > 0.0 && prev_speed.map(|p| speed > p * 1.05).unwrap_or(true) {
+                allowed = (allowed + (allowed / 2).max(1)).min(seg_cap.max(1)); // 涨速才加，分批放行
+            } else if prev_speed.map(|p| speed < p * 0.90).unwrap_or(false) && allowed > 2 {
+                allowed -= 1; // 不涨/掉速回收一个
+            }
+            if speed > 0.0 {
+                prev_speed = Some(speed);
+            }
+            task.allowed_workers.store(allowed, Ordering::SeqCst);
+            sample_at = now;
+            sample_bytes = bytes;
+        }
+        let total_segs = task.segments.lock().unwrap().len().max(1);
+        let desired = if !task.range_mode.load(Ordering::SeqCst) {
+            1
+        } else {
+            match settings.segment_mode.as_str() {
+                "max" => cap.min(total_segs),
+                "fixed" => cap.min(settings.fixed_segments).min(total_segs),
+                _ => allowed.min(cap).min(total_segs),
+            }.max(1)
+        };
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if idx >= desired {
+                break;
+            }
+            let need = slot.as_ref().map(|h| h.is_finished()).unwrap_or(true);
+            if need {
+                if let Some(h) = slot.take() {
+                    let _ = h.join();
+                }
                 let task = task.clone();
                 let part = part.clone();
-                handles.push(std::thread::spawn(move || http_worker(&task, &part)));
+                *slot = Some(std::thread::spawn(move || http_worker(&task, &part, idx)));
             }
         }
-        if handles.iter().all(|h| h.is_finished()) {
+        let alive = slots.iter().any(|h| h.as_ref().map(|h| !h.is_finished()).unwrap_or(false));
+        if !alive {
             break;
         }
+        std::thread::sleep(Duration::from_millis(150));
     }
-    for h in handles {
-        let _ = h.join();
+    for slot in slots.iter_mut() {
+        if let Some(h) = slot.take() {
+            let _ = h.join();
+        }
     }
     saver_stop.store(true, Ordering::SeqCst);
     let _ = saver.join();
@@ -1361,15 +1950,16 @@ fn run_http(task: &Arc<HttpTask>) {
     }
     let total = task.total.load(Ordering::SeqCst);
     let downloaded = task.downloaded.load(Ordering::SeqCst);
-    if total == 0 || downloaded >= total {
-        // 完成：按探测补全的准确文件名改名（与粗略名不同时）
+    let all_segments_done = task.segments.lock().unwrap().iter().all(|s| s.remaining() == 0);
+    // 未知总大小时只有干净收尾（段 end 被设为已下量）才算完成，中断不误判
+    let complete = !task.failed.load(Ordering::SeqCst)
+        && ((total > 0 && downloaded >= total) || (total == 0 && all_segments_done));
+    if complete {
         let settings_now = current_settings();
         let mut final_path = path.clone();
         let mut skip_existing: Option<PathBuf> = None;
         if let Some(fname) = task.final_name.lock().unwrap().clone() {
             if fname != rough_name_of(&path) {
-                // 准确文件名出来后重新匹配分类，类别变了文件进对应目录；
-                // 任务指定目录/跟随上次位置时不挪窝，就留在当前目录改名
                 let explicit = task.save_dir.lock().unwrap().clone();
                 let dir = if explicit.is_some() || settings_now.follow_last_dir {
                     path.parent().map(|p| p.to_path_buf()).unwrap_or_default()
@@ -1385,37 +1975,38 @@ fn run_http(task: &Arc<HttpTask>) {
                     Target::Path(p) => final_path = p,
                     Target::Skip(p) => skip_existing = Some(p),
                 }
-                *task.name.lock().unwrap() = fname;
+                *task.name.lock().unwrap() = fname.clone();
+                *task.category.lock().unwrap() = settings_now.match_category(&fname).name;
             }
         }
         if let Some(existing) = skip_existing {
-            // 准确名对应的文件已存在且设置跳过：保留已有文件，删掉刚下的临时文件
             let _ = std::fs::remove_file(&part);
-            let _ = std::fs::remove_file(sidecar_path(&path));
+            let _ = std::fs::remove_file(task.sidecar_file(&path));
             let len = std::fs::metadata(&existing).map(|m| m.len()).unwrap_or(0);
             task.total.store(len, Ordering::SeqCst);
             task.downloaded.store(len, Ordering::SeqCst);
             *task.path.lock().unwrap() = Some(existing.clone());
-            *task.notice.lock().unwrap() = Some("文件已存在，按设置跳过下载。".into());
+            *task.notice.lock().unwrap() = Some("文件已存在且大小一致，按设置跳过下载。".into());
             task.finished_at.store(now_unix(), Ordering::SeqCst);
+            task.clear_error();
             *task.state.lock().unwrap() = TaskState::Done;
+            save_tasks();
             maybe_hash_check(task, &existing);
             return;
         }
-        // overwrite：目标已存在先删（Windows 上 rename 不能覆盖已有文件）
-        if settings_now.file_exists == "overwrite" && final_path != part && final_path.exists() {
-            let _ = std::fs::remove_file(&final_path);
-        }
-        match std::fs::rename(&part, &final_path) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(sidecar_path(&path));
-                *task.path.lock().unwrap() = Some(final_path.clone());
-                if let Some(parent) = final_path.parent() {
-                    remember_last_save_dir(parent);
+        match finalize_part(&part, &final_path, &task.url,
+            if total > 0 { Some(total) } else { None }, &settings_now.file_exists) {
+            Ok(actual) => {
+                let _ = std::fs::remove_file(task.sidecar_file(&path));
+                *task.path.lock().unwrap() = Some(actual.clone());
+                if let Some(d) = task.save_dir.lock().unwrap().clone() {
+                    remember_last_save_dir(Path::new(d.trim()));
                 }
                 task.finished_at.store(now_unix(), Ordering::SeqCst);
+                task.clear_error(); // 完成标 Done 前清红字再存盘
                 *task.state.lock().unwrap() = TaskState::Done;
-                maybe_hash_check(task, &final_path);
+                save_tasks();
+                maybe_hash_check(task, &actual);
             }
             Err(e) => {
                 *task.error.lock().unwrap() = Some(format!("下载完了但改名失败：{e}，文件在 {}", part.display()));
@@ -1434,11 +2025,11 @@ fn rough_name_of(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// 后台探测补全：不阻塞已开始的下载。确认支持 Range 时把剩余部分动态切段。
-fn enrich_from_probe(task: &Arc<HttpTask>, threads: usize) {
+/// 后台探测补全：不阻塞已开始的下载。确认支持 Range 时按分段模式切段。
+fn enrich_from_probe(task: &Arc<HttpTask>, settings: Settings) {
     let p = match probe(&task.url, &task.headers) {
         Ok(p) => p,
-        Err(_) => return, // 探测失败不打扰正在下的任务，单段下完即可
+        Err(_) => return,
     };
     if task.cancelled.load(Ordering::SeqCst) {
         return;
@@ -1451,41 +2042,37 @@ fn enrich_from_probe(task: &Arc<HttpTask>, threads: usize) {
         task.total.store(total, Ordering::SeqCst);
     }
     match (p.total, p.range_ok) {
-        (Some(total), true) if total > MIN_SPLIT => {
-            // 把初始单段的剩余部分切成多段，worker 随即并行加速
-            let mut segs = task.segments.lock().unwrap();
-            if segs.len() == 1 && segs[0].start == 0 {
-                let done = segs[0].done.load(Ordering::SeqCst);
-                if done < total {
-                    let n = initial_segments(total, threads).max(2);
-                    let seg_size = total.div_ceil(n as u64);
-                    let first_end = (done + seg_size).min(total);
-                    segs[0].end.store(first_end, Ordering::SeqCst);
-                    let mut start = first_end;
-                    while start < total {
-                        let end = (start + seg_size).min(total);
-                        segs.push(Arc::new(Segment {
-                            start,
-                            end: AtomicU64::new(end),
-                            done: AtomicU64::new(0),
-                            active: AtomicBool::new(false),
-                        }));
-                        start = end;
-                    }
-                    task.segments_created.store(segs.len(), Ordering::SeqCst);
-                    drop(segs);
-                    // 预分配到总大小（已写部分不受影响）
-                    if let Some(path) = task.path.lock().unwrap().clone() {
-                        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(part_path(&path)) {
-                            let _ = f.set_len(total);
+        (Some(total), true) => {
+            let n = initial_segments(total, settings.threads, &settings.segment_mode, settings.fixed_segments);
+            if n > 1 {
+                let mut segs = task.segments.lock().unwrap();
+                if segs.len() == 1 && segs[0].start == 0 {
+                    let done = segs[0].done.load(Ordering::SeqCst);
+                    if done < total {
+                        let (first_end, rest) = plan_segment_bounds(total, done, n);
+                        segs[0].end.store(first_end, Ordering::SeqCst);
+                        for (start, end) in rest {
+                            segs.push(Arc::new(Segment {
+                                start,
+                                end: AtomicU64::new(end),
+                                done: AtomicU64::new(0),
+                                active: AtomicBool::new(false),
+                            }));
                         }
+                        task.segments_created.store(segs.len(), Ordering::SeqCst);
+                        drop(segs);
+                        if let Some(path) = task.path.lock().unwrap().clone() {
+                            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(task.part_file(&path)) {
+                                let _ = f.set_len(total);
+                            }
+                        }
+                        task.range_mode.store(true, Ordering::SeqCst);
                     }
-                    task.range_mode.store(true, Ordering::SeqCst);
                 }
             }
         }
         _ => {
-            if task.total.load(Ordering::SeqCst) > 0 || !p.range_ok {
+            if !p.range_ok {
                 *task.notice.lock().unwrap() = Some(
                     "这个服务器不支持多段/断点续传（常见于网盘直链限速），只能单段下，慢是服务器限制，不是下载器的问题。".into(),
                 );
@@ -1507,9 +2094,14 @@ fn resume_from_sidecar(task: &Arc<HttpTask>, settings: &Settings, dir: &Path) ->
     *task.name.lock().unwrap() = p.filename.clone();
     *task.final_name.lock().unwrap() = Some(p.filename.clone());
     let candidate = dir.join(&p.filename);
-    if let (Some(total), Ok(text)) = (p.total, std::fs::read_to_string(sidecar_path(&candidate))) {
+    let sidecar_file = [sidecar_path_for(&candidate, task.id), sidecar_path(&candidate)]
+        .into_iter().find(|f| f.exists());
+    let part_file = [part_path_for(&candidate, task.id), part_path(&candidate)]
+        .into_iter().find(|f| f.exists());
+    if let (Some(total), Some(sidecar_file), Some(part_file)) = (p.total, sidecar_file.clone(), part_file.clone()) {
+        if let Some(text) = read_with_bak(&sidecar_file) {
         if let Ok(sc) = serde_json::from_str::<Sidecar>(&text) {
-            if sc.url == task.url && sc.total == total && part_path(&candidate).exists() {
+            if sc.url == task.url && sc.total == total {
                 task.total.store(total, Ordering::SeqCst);
                 let segs: Vec<Arc<Segment>> = sc
                     .segments
@@ -1520,9 +2112,12 @@ fn resume_from_sidecar(task: &Arc<HttpTask>, settings: &Settings, dir: &Path) ->
                 task.segments_created.store(segs.len(), Ordering::SeqCst);
                 *task.segments.lock().unwrap() = segs;
                 *task.path.lock().unwrap() = Some(candidate);
+                *task.part_override.lock().unwrap() = Some(part_file);
+                *task.sidecar_override.lock().unwrap() = Some(sidecar_file);
                 task.range_mode.store(true, Ordering::SeqCst);
                 return true;
             }
+        }
         }
     }
     // 记录对不上：当新任务乐观开下（文件已存在三档照样生效）
@@ -1533,9 +2128,11 @@ fn resume_from_sidecar(task: &Arc<HttpTask>, settings: &Settings, dir: &Path) ->
             task.total.store(len, Ordering::SeqCst);
             task.downloaded.store(len, Ordering::SeqCst);
             *task.path.lock().unwrap() = Some(existing.clone());
-            *task.notice.lock().unwrap() = Some("文件已存在，按设置跳过下载。".into());
+            *task.notice.lock().unwrap() = Some("文件已存在且大小一致，按设置跳过下载。".into());
             task.finished_at.store(now_unix(), Ordering::SeqCst);
+            task.clear_error();
             *task.state.lock().unwrap() = TaskState::Done;
+            save_tasks();
             maybe_hash_check(task, &existing);
             return false;
         }
@@ -1551,16 +2148,17 @@ fn resume_from_sidecar(task: &Arc<HttpTask>, settings: &Settings, dir: &Path) ->
         active: AtomicBool::new(false),
     })];
     task.segments_created.store(1, Ordering::SeqCst);
-    let _ = std::fs::File::create(part_path(&path));
-    if p.range_ok && p.total.map(|t| t > MIN_SPLIT).unwrap_or(false) {
+    let _ = std::fs::File::create(task.part_file(&path));
+    if p.range_ok && p.total.is_some() {
         let t2 = task.clone();
-        let threads = settings.threads;
-        std::thread::spawn(move || enrich_from_probe(&t2, threads));
+        let settings2 = settings.clone();
+        std::thread::spawn(move || enrich_from_probe(&t2, settings2));
     }
     true
 }
 
-/// 找一段来下：先找没人下的；没有就把剩余最大的一段切一半（work stealing）。
+/// 找一段来下：先找没人下的；smart/max 没有就把剩余最大的一段切一半（work stealing），
+/// fixed 模式段数固定不切。最小段：smart 192KB、max 96KB。
 fn claim_segment(task: &HttpTask) -> Option<Arc<Segment>> {
     let mut segs = task.segments.lock().unwrap();
     for s in segs.iter() {
@@ -1569,12 +2167,16 @@ fn claim_segment(task: &HttpTask) -> Option<Arc<Segment>> {
             return Some(s.clone());
         }
     }
-    // 动态切分：剩余最大且超过阈值的一段，从中间切开
+    let mode = task.segment_mode.lock().unwrap().clone();
+    if mode == "fixed" || segs.len() >= 1024 {
+        return None;
+    }
+    let min_split = if mode == "max" { MIN_SPLIT_MAX } else { MIN_SPLIT };
     let mut best: Option<Arc<Segment>> = None;
-    let mut best_rem = MIN_SPLIT;
+    let mut best_rem = min_split;
     for s in segs.iter() {
         let rem = s.remaining();
-        if rem > best_rem {
+        if rem > best_rem && s.end.load(Ordering::SeqCst) != u64::MAX {
             best_rem = rem;
             best = Some(s.clone());
         }
@@ -1599,11 +2201,12 @@ fn claim_segment(task: &HttpTask) -> Option<Arc<Segment>> {
     None
 }
 
-fn http_worker(task: &Arc<HttpTask>, part: &Path) {
+fn http_worker(task: &Arc<HttpTask>, part: &Path, index: usize) {
     let file = match std::fs::OpenOptions::new().write(true).open(part) {
         Ok(f) => f,
         Err(e) => {
             *task.error.lock().unwrap() = Some(format!("打不开临时文件：{e}"));
+            task.failed.store(true, Ordering::SeqCst);
             return;
         }
     };
@@ -1611,10 +2214,15 @@ fn http_worker(task: &Arc<HttpTask>, part: &Path) {
         if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst) || task.failed.load(Ordering::SeqCst) {
             return;
         }
+        // 智能模式回收：超出当前放行数的 worker 下完手头段后退出
+        if task.segment_mode.lock().unwrap().as_str() == "smart"
+            && task.range_mode.load(Ordering::SeqCst)
+            && index >= task.allowed_workers.load(Ordering::SeqCst).max(1) {
+            return;
+        }
         let seg = match claim_segment(task) {
             Some(s) => s,
             None => {
-                // 没段可下：要么全下完了，要么都在别人手里且太小不值得切
                 let all_done = task.segments.lock().unwrap().iter().all(|s| s.remaining() == 0);
                 if all_done {
                     return;
@@ -1627,7 +2235,7 @@ fn http_worker(task: &Arc<HttpTask>, part: &Path) {
         seg.active.store(false, Ordering::SeqCst);
         if !ok {
             task.failed.store(true, Ordering::SeqCst);
-            return; // 出错已记录，整任务停下等用户继续（自动重试在段内做过）
+            return;
         }
     }
 }
@@ -1643,22 +2251,52 @@ fn retry_sleep(attempt: u32) {
     }
 }
 
-/// 只要还在真正下进数据，之前的“连接中断重试中”就是过期提示，立刻清掉，
-/// 不要一边下得好好的还挂着红字吓人。
+/// 只要还在真正下进数据，之前的重试红字就是过期提示，立刻清掉。
+/// 断网自动重试计数不在这里清零（防反复断网无限重试），手动继续/完成才清。
 fn note_progress(task: &HttpTask) {
     *task.last_progress.lock().unwrap() = Instant::now();
-    task.auto_retry_count.store(0, Ordering::SeqCst);
-    task.next_retry_at.store(0, Ordering::SeqCst);
-    let mut err = task.error.lock().unwrap();
-    if err.as_deref().map(|e| e.contains("正在自动重试")).unwrap_or(false) {
-        *err = None;
+    task.clear_error();
+}
+
+struct ConnGuard<'a>(&'a HttpTask);
+impl<'a> ConnGuard<'a> {
+    fn new(task: &'a HttpTask) -> Self {
+        task.active_connections.fetch_add(1, Ordering::SeqCst);
+        ConnGuard(task)
+    }
+}
+impl Drop for ConnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active_connections.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment) -> bool {
-    let range_mode = task.range_mode.load(Ordering::SeqCst);
-    let max_retry = current_settings().retry_count;
-    let mut attempt = 0;
+    let _conn = ConnGuard::new(task);
+    let settings = current_settings();
+    let max_retry = settings.retry_count;
+    // 重试总上限：有进展只清连续失败计数，总失败数不清，防滴水式反复断连无限重试
+    let max_total_failures = if max_retry == 0 { 0 } else { max_retry.saturating_mul(4).max(max_retry + 4) };
+    let idle_timeout = Duration::from_secs((settings.connect_timeout_secs.saturating_mul(3)).clamp(30, 180));
+    let candidates = settings.ua_candidates(host_of(&task.url).as_deref());
+    let mut attempt: u32 = 0;        // 连续失败（决定退避间隔）
+    let mut total_failures: u32 = 0; // 总失败（决定总上限）
+    let mut ua_idx: usize = 0;
+    // 返回 Some(true)=段完成，Some(false)=彻底失败，None=已记录重试提示、继续下一轮
+    macro_rules! fail_or_retry {
+        ($msg:expr) => {{
+            attempt += 1;
+            total_failures += 1;
+            ua_idx += 1;
+            if attempt > max_retry || total_failures > max_total_failures {
+                *task.error.lock().unwrap() = Some($msg);
+                return false;
+            }
+            *task.error.lock().unwrap() = Some(format!("{}，正在自动重试…", $msg));
+            retry_sleep(attempt);
+            continue;
+        }};
+    }
     loop {
         if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst) {
             return true;
@@ -1666,105 +2304,209 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment) -
         let pos = seg.start + seg.done.load(Ordering::SeqCst);
         let end = seg.end.load(Ordering::SeqCst);
         if pos >= end {
+            task.clear_error(); // 单段下满清红字
             return true;
         }
-        let primary_ua = current_settings().ua_string();
-        let ua_owned;
-        let ua: &str = if attempt % 2 == 0 {
-            &primary_ua
-        } else if primary_ua == UA_ALT {
-            UA_BROWSER
-        } else {
-            ua_owned = UA_ALT.to_string();
-            &ua_owned
-        };
+        let range_mode = task.range_mode.load(Ordering::SeqCst);
+        let range_requested = range_mode || pos > 0;
+        let (ua_key, ua) = &candidates[ua_idx.min(candidates.len() - 1)];
         let ag = agent();
-        let mut req = ag.get(&task.url).header("User-Agent", ua).header("Accept-Encoding", "identity");
-        if range_mode {
-            req = req.header("Range", format!("bytes={}-{}", pos, end - 1));
-        } else if pos > 0 {
-            req = req.header("Range", format!("bytes={}-", pos));
+        let mut req = ag.get(&task.url).header("User-Agent", ua.as_str()).header("Accept-Encoding", "identity");
+        if range_requested {
+            if end == u64::MAX {
+                req = req.header("Range", format!("bytes={pos}-"));
+            } else {
+                req = req.header("Range", format!("bytes={}-{}", pos, end - 1));
+            }
         }
         for (k, v) in &task.headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        match req.call() {
-            Ok(mut resp) => {
-                let status = resp.status().as_u16();
-                if range_mode && status == 200 {
-                    // 服务器中途不认 Range 了，降级报错提示手动处理
-                    *task.error.lock().unwrap() = Some("服务器不支持分段下载（返回整文件），已停止避免下坏。点继续将重试，或复制链接在浏览器里下。".into());
-                    return false;
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(e) => {
+                fail_or_retry!(friendly_http_error(&e));
+            }
+        };
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let content_length: Option<u64> = headers.get("content-length")
+            .and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+        if status >= 400 {
+            if status == 416 && task.total.load(Ordering::SeqCst) > 0 && pos >= task.total.load(Ordering::SeqCst) {
+                task.clear_error();
+                return true;
+            }
+            fail_or_retry!(format!("服务器返回 {status}，重试仍失败。链接可能过期，可复制链接手动重新添加"));
+        }
+        // Range 响应校验：206 必须对得上请求的起点/终点/总大小；200 整文件则跳过已下部分只取本段
+        let mut skip_bytes: u64 = 0;
+        if status == 206 {
+            let cr = headers.get("content-range").and_then(|v| v.to_str().ok()).and_then(parse_content_range);
+            let total = task.total.load(Ordering::SeqCst);
+            let valid = match cr {
+                Some((cr_start, cr_end, cr_total)) => {
+                    cr_start == pos
+                        && cr_end >= pos
+                        && (end == u64::MAX || cr_end < end)
+                        && (total == 0 || cr_total.map(|t| t == total).unwrap_or(true))
+                        && content_length.map(|cl| cl == cr_end - cr_start + 1).unwrap_or(true)
                 }
-                if status >= 400 {
-                    attempt += 1;
-                    if attempt > max_retry {
-                        *task.error.lock().unwrap() = Some(format!("服务器返回 {status}，重试 {max_retry} 次仍失败。链接可能过期，可复制链接手动重新添加。"));
-                        return false;
+                None => false,
+            };
+            if !valid {
+                fail_or_retry!("服务器返回的分段范围对不上（Content-Range 校验失败）".to_string());
+            }
+        } else if status == 200 {
+            if range_requested && pos > 0 {
+                // 服务器忽略 Range 返回整文件：跳过已下字节取本段，绝不把整文件写进段中间
+                if content_length.map(|cl| cl <= pos).unwrap_or(false) {
+                    fail_or_retry!("服务器忽略分段请求且返回内容比已下部分还短".to_string());
+                }
+                skip_bytes = pos;
+                *task.notice.lock().unwrap() = Some(
+                    "这个服务器不认分段请求（返回整文件），已自动跳过已下部分继续，不会下坏。".into());
+            }
+            if end != u64::MAX {
+                if let Some(cl) = content_length {
+                    if skip_bytes == 0 && cl < end - pos {
+                        fail_or_retry!("服务器返回内容比本段还短，文件可能已变化".to_string());
                     }
-                    retry_sleep(attempt);
-                    continue;
                 }
-                let mut reader = resp.body_mut().as_reader();
-                let mut buf = vec![0u8; 64 * 1024];
-                loop {
-                    if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst) {
-                        return true;
+            }
+        } else {
+            fail_or_retry!(format!("服务器返回 {status}，不是预期的文件响应"));
+        }
+        if task.total.load(Ordering::SeqCst) == 0 {
+            if status == 206 {
+                if let Some((_, _, Some(t))) = headers.get("content-range")
+                    .and_then(|v| v.to_str().ok()).and_then(parse_content_range) {
+                    task.total.store(t, Ordering::SeqCst);
+                }
+            } else if status == 200 && pos == 0 {
+                if let Some(cl) = content_length {
+                    if cl > 0 {
+                        task.total.store(cl, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+        remember_ua_success(&task.url, ua_key);
+        // 读 body 放到线程+通道，主线程带空闲超时收：长时间没数据判定假死并重试
+        let mut reader = resp.into_body().into_reader();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(4);
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(Vec::new()));
+                        return;
+                    }
+                    Ok(n) => {
+                        if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        return;
+                    }
+                }
+            }
+        });
+        let mut received: u64 = 0; // 本响应实际写进文件的字节（不含跳过部分）
+        let mut skipped: u64 = 0;
+        let mut clean_eof = false;
+        let mut read_error: Option<String> = None;
+        let mut last_data = Instant::now();
+        loop {
+            if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst) {
+                return true;
+            }
+            let cur_pos = seg.start + seg.done.load(Ordering::SeqCst);
+            let cur_end = seg.end.load(Ordering::SeqCst);
+            if cur_pos >= cur_end {
+                task.clear_error();
+                return true;
+            }
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(Ok(chunk)) if chunk.is_empty() => {
+                    clean_eof = true;
+                    break;
+                }
+                Ok(Ok(chunk)) => {
+                    last_data = Instant::now();
+                    let mut data: &[u8] = &chunk;
+                    if skipped < skip_bytes {
+                        let skip_now = ((skip_bytes - skipped) as usize).min(data.len());
+                        skipped += skip_now as u64;
+                        data = &data[skip_now..];
+                        if data.is_empty() {
+                            continue;
+                        }
                     }
                     let cur_pos = seg.start + seg.done.load(Ordering::SeqCst);
                     let cur_end = seg.end.load(Ordering::SeqCst);
                     if cur_pos >= cur_end {
+                        task.clear_error();
                         return true;
                     }
-                    let want = ((cur_end - cur_pos) as usize).min(buf.len());
-                    match reader.read(&mut buf[..want]) {
-                        Ok(0) => break, // 连接结束，外层判断是否下完
-                        Ok(n) => {
-                            let n = n.min((seg.end.load(Ordering::SeqCst).saturating_sub(cur_pos)) as usize);
-                            if n == 0 { return true; }
-                            if write_at(file, &buf[..n], cur_pos).is_err() {
-                                *task.error.lock().unwrap() = Some("写文件失败，磁盘可能满了。".into());
-                                return false;
-                            }
-                            seg.done.fetch_add(n as u64, Ordering::SeqCst);
-                            task.downloaded.fetch_add(n as u64, Ordering::SeqCst);
-                            rate_limit_task(task, n as u64);
-                            attempt = 0; // 有进展就不算连续失败，之前的断连不累积
-                            note_progress(task);
-                            if !range_mode && task.total.load(Ordering::SeqCst) == 0 {
-                                // 不知道总大小时 total 跟着涨，进度显示已下量
-                            }
-                        }
-                        Err(e) => { *task.error.lock().unwrap() = Some(format!("连接中断（{e}），正在自动重试…")); break; }
+                    let want = ((cur_end - cur_pos) as usize).min(data.len());
+                    if write_at(file, &data[..want], cur_pos).is_err() {
+                        *task.error.lock().unwrap() = Some("写文件失败，磁盘可能满了。".into());
+                        return false;
                     }
-                }
-                if seg.remaining() == 0 {
-                    return true;
-                }
-                if !range_mode {
-                    // 单段模式连接结束即视为下完（总大小未知时）
-                    if task.total.load(Ordering::SeqCst) == 0 {
-                        task.total.store(task.downloaded.load(Ordering::SeqCst), Ordering::SeqCst);
-                        seg.end.store(task.downloaded.load(Ordering::SeqCst), Ordering::SeqCst);
+                    seg.done.fetch_add(want as u64, Ordering::SeqCst);
+                    task.downloaded.fetch_add(want as u64, Ordering::SeqCst);
+                    received += want as u64;
+                    attempt = 0; // 有进展清连续失败，总失败不清
+                    note_progress(task); // 收到数据清红字
+                    rate_limit_task(task, want as u64);
+                    if seg.remaining() == 0 {
+                        task.clear_error();
                         return true;
                     }
                 }
-                attempt += 1;
-                if attempt > max_retry {
-                    *task.error.lock().unwrap() = Some(format!("连接多次中断，已自动重试 {max_retry} 次。点继续可以断点续传。"));
-                    return false;
+                Ok(Err(e)) => {
+                    read_error = Some(e);
+                    break;
                 }
-                retry_sleep(attempt);
-            }
-            Err(e) => {
-                attempt += 1;
-                if attempt > max_retry {
-                    *task.error.lock().unwrap() = Some(friendly_http_error(&e));
-                    return false;
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if last_data.elapsed() > idle_timeout {
+                        read_error = Some(format!("{} 秒没收到数据，连接可能假死了", idle_timeout.as_secs()));
+                        break;
+                    }
                 }
-                retry_sleep(attempt);
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    read_error = Some("连接被关闭".into());
+                    break;
+                }
             }
         }
+        if seg.remaining() == 0 {
+            task.clear_error();
+            return true;
+        }
+        // 未知总大小的单段：只有干净收尾且字节数对得上 Content-Length 才算下完
+        if !range_mode && task.total.load(Ordering::SeqCst) == 0 {
+            let length_ok = content_length.map(|cl| skipped + received >= cl || cl == 0).unwrap_or(true);
+            if clean_eof && read_error.is_none() && length_ok {
+                let downloaded = task.downloaded.load(Ordering::SeqCst);
+                task.total.store(downloaded, Ordering::SeqCst);
+                seg.end.store(downloaded, Ordering::SeqCst);
+                task.clear_error();
+                return true;
+            }
+        }
+        let reason = if let Some(e) = read_error {
+            format!("连接中断（{e}）")
+        } else if content_length.map(|cl| skipped + received < cl).unwrap_or(false) {
+            "连接提前结束，收到的数据比服务器声明的少".to_string()
+        } else {
+            "连接提前结束，本段还没下完".to_string()
+        };
+        fail_or_retry!(format!("{reason}，已自动重试多次。点继续可以断点续传"));
     }
 }
 
@@ -1889,9 +2631,9 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     }
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
-/// hash_check 开时下完自动算哈希（后台线程，不拖完成状态）；算完存任务并落盘，详情下发。
+/// hash_check 开或给了预期哈希时下完自动算（后台线程）；算完对照预期，详情下发 hash_ok。
 fn maybe_hash_check(task: &Arc<HttpTask>, path: &Path) {
-    if !current_settings().hash_check {
+    if !current_settings().hash_check && task.expected_sha256.lock().unwrap().is_none() {
         return;
     }
     compute_hash_async(task.clone(), path.to_path_buf());
@@ -1899,6 +2641,13 @@ fn maybe_hash_check(task: &Arc<HttpTask>, path: &Path) {
 fn compute_hash_async(task: Arc<HttpTask>, path: PathBuf) {
     std::thread::spawn(move || {
         if let Ok(hex) = sha256_file(&path) {
+            let expected = task.expected_sha256.lock().unwrap().clone();
+            if let Some(exp) = expected {
+                if exp != hex {
+                    *task.notice.lock().unwrap() = Some(
+                        "SHA-256 与预期不一致，文件可能下坏或链接内容变了，建议重新下载。".into());
+                }
+            }
             *task.hash_sha256.lock().unwrap() = Some(hex);
             save_tasks();
         }
@@ -1911,7 +2660,7 @@ pub fn add_torrent(url: String) -> u64 {
 }
 pub fn add_torrent_opts(url: String, opts: AddOptions) -> u64 {
     let app = app();
-    let id = app.next_id.fetch_add(1, Ordering::SeqCst);
+    let id = alloc_task_id();
     let scheduled = opts.is_scheduled();
     let (state, error) = if !current_settings().bt_enabled {
         (TaskState::Error, Some("种子/磁力功能已在设置里关闭，去「种子与磁力」打开后再添加。".into()))
@@ -1921,6 +2670,7 @@ pub fn add_torrent_opts(url: String, opts: AddOptions) -> u64 {
         (TaskState::Probing, None)
     };
     let task = Arc::new(TorrentTask {
+        id,
         url: url.clone(),
         name: Mutex::new(magnet_name(&url).unwrap_or_else(|| "种子任务".into())),
         handle: Mutex::new(None),
@@ -1936,6 +2686,9 @@ pub fn add_torrent_opts(url: String, opts: AddOptions) -> u64 {
         scheduled_at: AtomicU64::new(if scheduled { opts.scheduled_at } else { 0 }),
         auto_retry_count: AtomicU32::new(0),
         next_retry_at: AtomicU64::new(0),
+        path: Mutex::new(None),
+        category: Mutex::new(current_settings().match_category(
+            &magnet_name(&url).unwrap_or_default()).name),
     });
     app.tasks.lock().unwrap().push(Arc::new(TaskEntry { id, kind: TaskKind::Torrent(task.clone()) }));
     save_tasks();
@@ -1947,6 +2700,16 @@ pub fn add_torrent_opts(url: String, opts: AddOptions) -> u64 {
 
 fn start_torrent(task: Arc<TorrentTask>) {
     let app = app();
+    // 种子吃同时任务数：名额满了排队（已下完重新入引擎做种不占名额）
+    let already_done = task.cached_total.load(Ordering::SeqCst) > 0
+        && task.cached_downloaded.load(Ordering::SeqCst) >= task.cached_total.load(Ordering::SeqCst);
+    if !already_done
+        && active_download_count_excluding(task.id) >= current_settings().max_concurrent {
+        task.clock.stop();
+        *task.state.lock().unwrap() = TaskState::Queued;
+        save_tasks();
+        return;
+    }
     if !current_settings().bt_enabled {
         task.clock.stop();
         *task.error.lock().unwrap() = Some("种子/磁力功能已在设置里关闭，去「种子与磁力」打开后再继续。".into());
@@ -2035,10 +2798,10 @@ fn start_torrent(task: Arc<TorrentTask>) {
                 None => None,
             }
         } else { None };
-        match &output_folder {
-            Some(d) => remember_last_save_dir(Path::new(d)),
-            None => remember_last_save_dir(Path::new(&settings.download_dir)),
+        if let Some(d) = explicit.as_deref().map(|d| d.trim()).filter(|d| !d.is_empty()) {
+            remember_last_save_dir(Path::new(d)); // 只记用户明确选的目录
         }
+        let output_base = output_folder.clone().unwrap_or_else(|| settings.download_dir.clone());
         // overwrite 必须 true：librqbit 靠它允许在已有文件上校验续下，
         // file_exists 的 rename/skip 对种子不适用（引擎自己校验已有分片），不做假生效。
         // 单任务限速经 ratelimits 入引擎生效（librqbit 运行时无改单种子限速的接口，
@@ -2056,7 +2819,10 @@ fn start_torrent(task: Arc<TorrentTask>) {
             Ok(resp) => {
                 if let Some(handle) = resp.into_handle() {
                     if let Some(n) = handle.name() {
-                        *task.name.lock().unwrap() = n;
+                        *task.name.lock().unwrap() = n.clone();
+                        *task.path.lock().unwrap() = Some(
+                            Path::new(&output_base).join(sanitize_filename(&n)).to_string_lossy().into_owned());
+                        *task.category.lock().unwrap() = current_settings().match_category(&n).name;
                     }
                     *task.handle.lock().unwrap() = Some(handle);
                     *task.state.lock().unwrap() = TaskState::Downloading;
@@ -2090,10 +2856,6 @@ fn seed_policy_tick() {
         let Some(h) = handle else { continue };
         let stats = h.stats();
         if !stats.finished {
-            if stats.progress_bytes > 0 {
-                t.auto_retry_count.store(0, Ordering::SeqCst);
-                t.next_retry_at.store(0, Ordering::SeqCst);
-            }
             continue;
         }
         // 刚下完：结算用时、记完成时刻
@@ -2102,8 +2864,10 @@ fn seed_policy_tick() {
             if t.finished_at.load(Ordering::SeqCst) == 0 {
                 t.finished_at.store(now_unix(), Ordering::SeqCst);
             }
+            *t.error.lock().unwrap() = None; // 完成清红字
             *t.state.lock().unwrap() = TaskState::Done;
             save_tasks();
+            promote_queued(); // 做种不占下载名额，排队的接上
         }
         if t.seed_stopped.load(Ordering::SeqCst) {
             continue;
@@ -2125,6 +2889,53 @@ fn seed_policy_tick() {
     }
 }
 
+/// 全局限速直链+种子合计：直链走全局限速器，种子会话限速 = 全局 - 直链当前速度（最低 1KB/s 保活）。
+fn global_limit_tick() {
+    let settings = current_settings();
+    let Some(session) = app().torrent_session.lock().unwrap().clone() else { return };
+    if settings.speed_limit_kbps == 0 {
+        session.ratelimits.set_download_bps(None);
+        return;
+    }
+    static SAMPLE: OnceLock<Mutex<(Instant, u64)>> = OnceLock::new();
+    let sample = SAMPLE.get_or_init(|| Mutex::new((Instant::now(), 0)));
+    let http_downloaded: u64 = app().tasks.lock().unwrap().iter().map(|e| match &e.kind {
+        TaskKind::Http(t) => t.downloaded.load(Ordering::SeqCst),
+        _ => 0,
+    }).sum();
+    let http_bps = {
+        let mut g = sample.lock().unwrap();
+        let dt = g.0.elapsed().as_secs_f64();
+        let bps = if dt >= 0.5 {
+            (http_downloaded.saturating_sub(g.1) as f64 / dt) as u64
+        } else {
+            0
+        };
+        if dt >= 0.5 {
+            *g = (Instant::now(), http_downloaded);
+        }
+        bps
+    };
+    let global_bps = settings.speed_limit_kbps.saturating_mul(1024);
+    let torrent_bps = global_bps.saturating_sub(http_bps).max(1024);
+    session.ratelimits.set_download_bps(std::num::NonZeroU32::new(torrent_bps.min(u32::MAX as u64) as u32));
+}
+
+/// 停掉种子引擎里的任务（清理已完成/自动清理时用，文件保留）。
+fn stop_torrent_engine(t: &TorrentTask) {
+    let app = app();
+    let session_opt = app.torrent_session.lock().unwrap().clone();
+                        let handle_opt = t.handle.lock().unwrap().clone();
+                        if let (Some(session), Some(handle)) = (session_opt, handle_opt) {
+        let tid = handle.id();
+        app.runtime.spawn(async move {
+            let _ = session.delete(tid.into(), false).await;
+        });
+    }
+    *t.handle.lock().unwrap() = None;
+    t.seed_stopped.store(true, Ordering::SeqCst);
+}
+
 /// 已完成记录自动清理：超过保留天数的 done 记录删掉（文件保留）。
 fn auto_clean_done() {
     let days = current_settings().auto_clean_done_days;
@@ -2133,6 +2944,15 @@ fn auto_clean_done() {
     }
     let cutoff = now_unix().saturating_sub(days * 86400);
     let app = app();
+    let expired: Vec<Arc<TorrentTask>> = app.tasks.lock().unwrap().iter().filter_map(|e| match &e.kind {
+        TaskKind::Torrent(t) if *t.state.lock().unwrap() == TaskState::Done
+            && t.finished_at.load(Ordering::SeqCst) > 0
+            && t.finished_at.load(Ordering::SeqCst) < cutoff => Some(t.clone()),
+        _ => None,
+    }).collect();
+    for t in &expired {
+        stop_torrent_engine(t); // 清理记录前先停做种
+    }
     let before = app.tasks.lock().unwrap().len();
     app.tasks.lock().unwrap().retain(|e| {
         let (state, finished_at) = match &e.kind {
@@ -2263,10 +3083,107 @@ fn network_retry_tick() {
     }
 }
 
+const MAX_TORRENT_BYTES: u64 = 16 * 1024 * 1024; // 远程 .torrent 大小上限 16MB
 fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     let ag = agent();
-    let mut resp = ag.get(url).header("User-Agent", current_settings().ua_string().as_str()).call().map_err(|e| friendly_http_error(&e))?;
-    resp.body_mut().read_to_vec().map_err(|e| e.to_string())
+    let settings = current_settings();
+    let candidates = settings.ua_candidates(host_of(url).as_deref());
+    let mut last_err = String::new();
+    for (key, ua) in &candidates {
+        match fetch_bytes_once(&ag, url, ua) {
+            Ok(bytes) => {
+                remember_ua_success(url, key);
+                validate_bencode(&bytes)?;
+                return Ok(bytes);
+            }
+            Err(e) => {
+                let ua_blocked = ["401", "403", "405", "406", "429"].iter().any(|c| e.contains(c));
+                last_err = e;
+                if !ua_blocked {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+fn fetch_bytes_once(ag: &ureq::Agent, url: &str, ua: &str) -> Result<Vec<u8>, String> {
+    let resp = ag.get(url).header("User-Agent", ua).call().map_err(|e| friendly_http_error(&e))?;
+    if let Some(cl) = resp.headers().get("content-length")
+        .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
+        if cl > MAX_TORRENT_BYTES {
+            return Err(format!("种子文件太大（{}MB），超过 16MB 上限，不像正常 .torrent。", cl / 1024 / 1024));
+        }
+    }
+    let mut reader = resp.into_body().into_reader();
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if out.len() as u64 + n as u64 > MAX_TORRENT_BYTES {
+            return Err("种子文件超过 16MB 上限，不像正常 .torrent。".into());
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+/// bencode 结构校验：深度上限 64、防深嵌套打爆解析器；必须是单个完整字典。
+fn validate_bencode(data: &[u8]) -> Result<(), String> {
+    fn parse(data: &[u8], pos: &mut usize, depth: usize) -> Result<(), String> {
+        if depth > 64 {
+            return Err("种子文件嵌套太深，格式可疑。".into());
+        }
+        let Some(&b) = data.get(*pos) else { return Err("种子文件不完整。".into()) };
+        match b {
+            b'i' => {
+                let end = data[*pos..].iter().position(|&c| c == b'e')
+                    .ok_or("种子文件格式不对（整数没结尾）。")? + *pos;
+                let num = std::str::from_utf8(&data[*pos + 1..end]).map_err(|_| "种子文件格式不对。")?;
+                num.parse::<i64>().map_err(|_| "种子文件格式不对（整数）。")?;
+                *pos = end + 1;
+                Ok(())
+            }
+            b'l' | b'd' => {
+                *pos += 1;
+                loop {
+                    match data.get(*pos) {
+                        Some(b'e') => {
+                            *pos += 1;
+                            return Ok(());
+                        }
+                        Some(_) => parse(data, pos, depth + 1)?,
+                        None => return Err("种子文件不完整。".into()),
+                    }
+                }
+            }
+            b'0'..=b'9' => {
+                let colon = data[*pos..].iter().position(|&c| c == b':')
+                    .ok_or("种子文件格式不对（字符串）。")? + *pos;
+                let len: usize = std::str::from_utf8(&data[*pos..colon])
+                    .map_err(|_| "种子文件格式不对。")?
+                    .parse().map_err(|_| "种子文件格式不对（字符串长度）。")?;
+                let start = colon + 1;
+                if start.checked_add(len).map(|e| e > data.len()).unwrap_or(true) {
+                    return Err("种子文件不完整（字符串越界）。".into());
+                }
+                *pos = start + len;
+                Ok(())
+            }
+            _ => Err("种子文件格式不对（不是 bencode）。".into()),
+        }
+    }
+    if data.first() != Some(&b'd') {
+        return Err("这不是有效的 .torrent 文件（顶层不是字典）。".into());
+    }
+    let mut pos = 0;
+    parse(data, &mut pos, 0)?;
+    if pos != data.len() {
+        return Err("种子文件后面有多余数据，格式可疑。".into());
+    }
+    Ok(())
 }
 
 fn magnet_name(url: &str) -> Option<String> {
@@ -2279,25 +3196,31 @@ fn magnet_name(url: &str) -> Option<String> {
 }
 
 pub fn is_torrent_link(url: &str) -> bool {
-    url.starts_with("magnet:") || url.to_lowercase().split(['?', '#']).next().map(|p| p.ends_with(".torrent")).unwrap_or(false)
+    let lower = url.to_lowercase();
+    lower.starts_with("magnet:")
+        || lower.split(['?', '#']).next().map(|p| p.ends_with(".torrent")).unwrap_or(false)
 }
-/// 严格校验下载链接：null/空/乱填一律不算，免得建出 download.bin 空任务。
+/// 严格校验下载链接：协议大小写不敏感，磁力认 v1 btih 和 v2 btmh。
 pub fn valid_download_link(text: &str) -> bool {
     let t = text.trim();
     if t.len() < 10 || t.len() > 4096 || t.contains(char::is_whitespace) || t.eq_ignore_ascii_case("null") {
         return false;
     }
-    if let Some(rest) = t.strip_prefix("magnet:?") {
-        // 磁力必须带 info-hash，否则下不了
+    let lower = t.to_lowercase();
+    if let Some(rest) = lower.strip_prefix("magnet:?") {
         return rest.split('&').any(|kv| {
-            kv.strip_prefix("xt=urn:btih:").map(|h| h.len() >= 32 && h.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or(false)
+            kv.strip_prefix("xt=urn:btih:")
+                .map(|h| h.len() >= 32 && h.chars().all(|c| c.is_ascii_alphanumeric()))
+                .unwrap_or(false)
+                || kv.strip_prefix("xt=urn:btmh:")
+                    .map(|h| h.len() >= 32 && h.chars().all(|c| c.is_ascii_alphanumeric()))
+                    .unwrap_or(false)
         });
     }
-    let rest = match t.strip_prefix("https://").or_else(|| t.strip_prefix("http://")) {
+    let rest = match lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://")) {
         Some(r) => r,
         None => return false,
     };
-    // 主机名：取 / ? # 前一段，去掉端口和用户信息，必须像域名或 IP
     let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = hostport.rsplit('@').next().unwrap_or("").split(':').next().unwrap_or("");
     if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
@@ -2306,10 +3229,13 @@ pub fn valid_download_link(text: &str) -> bool {
     if host == "localhost" {
         return true;
     }
+    // IPv6 字面量 [::1] 形式
+    if hostport.starts_with('[') && hostport.contains(']') {
+        return true;
+    }
     if !host.contains('.') || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
         return false;
     }
-    // IP 地址（四段数字）也算合法主机
     if host.split('.').count() == 4 && host.split('.').all(|o| !o.is_empty() && o.chars().all(|c| c.is_ascii_digit())) {
         return true;
     }
@@ -2343,12 +3269,11 @@ fn silent_add_clipboard(link: &str) {
         *app.clipboard_notice.lock().unwrap() = Some(
             "剪贴板里是种子/磁力链接，但种子功能已在设置里关闭，没有自动添加。".into(),
         );
-        app.clipboard_dismissed.lock().unwrap().insert(link.to_string());
+        remember_dismissed(link);
         return;
     }
-    // 建成或真重复都记住，避免每秒重复尝试；不弹窗、不留 pending
     let _ = add_link(link, Vec::new(), AddOptions::default());
-    app.clipboard_dismissed.lock().unwrap().insert(link.to_string());
+    remember_dismissed(link);
     *app.clipboard_pending.lock().unwrap() = None;
 }
 
@@ -2357,18 +3282,28 @@ pub fn report_clipboard(text: &str) {
     if !app.settings.lock().unwrap().clipboard_watch {
         return;
     }
-    let t = text.trim().to_string();
-    // 只处理像链接尝试的内容，普通复制文本不打扰
-    let looks_attempt = t.starts_with("http://") || t.starts_with("https://")
-        || t.starts_with("magnet:") || t.contains("://");
+    // 带标题的分享文本（“文件名 https://…”）先把链接抠出来
+    let raw = text.trim().to_string();
+    let t = parse_import_links(&raw).into_iter().next().unwrap_or(raw);
+    let lower = t.to_lowercase();
+    let looks_attempt = lower.starts_with("http://") || lower.starts_with("https://")
+        || lower.starts_with("magnet:") || t.contains("://");
     if !looks_attempt {
         return;
     }
-    // 只认最新一条：新内容进来，旧的待提示/原因/在途探测全部作废
     let gen = app.clipboard_gen.fetch_add(1, Ordering::SeqCst) + 1;
     *app.clipboard_pending.lock().unwrap() = None;
     *app.clipboard_notice.lock().unwrap() = None;
     if app.clipboard_dismissed.lock().unwrap().contains(&t) {
+        *app.clipboard_seen.lock().unwrap() = t;
+        return;
+    }
+    // 复制自己任务的链接不反弹提示
+    let own = app.tasks.lock().unwrap().iter().any(|e| match &e.kind {
+        TaskKind::Http(x) => x.url == t,
+        TaskKind::Torrent(x) => x.url == t,
+    });
+    if own {
         *app.clipboard_seen.lock().unwrap() = t;
         return;
     }
@@ -2380,9 +3315,9 @@ pub fn report_clipboard(text: &str) {
         *seen = t.clone();
     }
     if !valid_download_link(&t) {
-        let reason = if t.starts_with("magnet:") {
+        let reason = if lower.starts_with("magnet:") {
             "剪贴板里的磁力链接格式不对：缺少有效的 info-hash（xt=urn:btih:…），下不了。复制完整的磁力链接再试。"
-        } else if !(t.starts_with("http://") || t.starts_with("https://")) {
+        } else if !(lower.starts_with("http://") || lower.starts_with("https://")) {
             "剪贴板里的链接协议不支持：只支持 http/https 直链和磁力链接。"
         } else {
             "剪贴板里的链接格式不对：主机名不像有效域名/IP，可能复制时少了一截。下不了，重新复制完整链接再试。"
@@ -2390,12 +3325,10 @@ pub fn report_clipboard(text: &str) {
         *app.clipboard_notice.lock().unwrap() = Some(reason.to_string());
         return;
     }
-    // 自定义监视扩展名：不在列表里的直链直接忽略，不探测不打扰（磁力不受限）
     if !current_settings().clipboard_link_allowed(&t) {
         return;
     }
-    if t.starts_with("magnet:?") {
-        // 磁力没法预先探测有没有人做种，格式对就提示添加；免打扰则直接建任务
+    if lower.starts_with("magnet:?") {
         if current_settings().silent_download {
             silent_add_clipboard(&t);
         } else {
@@ -2403,12 +3336,12 @@ pub fn report_clipboard(text: &str) {
         }
         return;
     }
-    // http 直链：先探测能不能下，能下才提示添加，不能下把具体原因告诉用户
+    // http 直链只用 HEAD 探测，不消耗一次性链接；HEAD 不给结论就直接提示让用户决定
     std::thread::spawn(move || {
-        let result = probe(&t, &[]);
+        let result = probe_head_only(&t, &[]);
         let app = crate::app();
         if app.clipboard_gen.load(Ordering::SeqCst) != gen {
-            return; // 已有更新的剪贴板内容，这条作废
+            return;
         }
         match result {
             Ok(p) if p.content_type.contains("text/html") => {
@@ -2416,14 +3349,16 @@ pub fn report_clipboard(text: &str) {
                     "剪贴板里的链接打开是网页、不是文件，下不了。需要文件直链，或在浏览器里找到真正的下载链接再复制。".into(),
                 );
             }
-            Ok(p) if p.total.is_none() && !p.range_ok => {
-                *app.clipboard_notice.lock().unwrap() = Some(
-                    "剪贴板里的链接服务器不给文件大小也不支持断点续传（可能是流媒体/直播流），下不了。".into(),
-                );
-            }
             Ok(_) => {
                 if current_settings().silent_download {
-                    // 免打扰：探测确认能下就直接建任务，不弹窗
+                    silent_add_clipboard(&t);
+                } else {
+                    *app.clipboard_pending.lock().unwrap() = Some(t);
+                }
+            }
+            Err(e) if e.contains("405") || e.contains("501") => {
+                // 服务器不支持 HEAD 探测，不消耗链接直接提示用户决定
+                if current_settings().silent_download {
                     silent_add_clipboard(&t);
                 } else {
                     *app.clipboard_pending.lock().unwrap() = Some(t);
@@ -2440,20 +3375,28 @@ pub fn report_clipboard(text: &str) {
 /// 解析多行链接列表：每行一条，容忍行首序号/符号和链接前后夹文字，
 /// 空行和 # 注释行跳过；只提取 http/https/magnet 链接本身。
 fn parse_import_links(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let start = ["https://", "http://", "magnet:?"].iter()
-            .filter_map(|p| line.find(p)).min();
-        if let Some(s) = start {
-            let rest = &line[s..];
-            let end = rest.find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '<' || c == '>')
+        let lower = line.to_lowercase();
+        let mut starts: Vec<usize> = Vec::new();
+        for pat in ["https://", "http://", "magnet:?"] {
+            let mut from = 0;
+            while let Some(pos) = lower[from..].find(pat) {
+                starts.push(from + pos);
+                from += pos + pat.len();
+            }
+        }
+        starts.sort_unstable();
+        for start in starts {
+            let rest = &line[start..];
+            let end = rest.find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '<' || c == '>' || c == '|' )
                 .unwrap_or(rest.len());
-            let link = rest[..end].trim_end_matches(['。', '，', ',', ';', '；']);
-            if !link.is_empty() {
+            let link = rest[..end].trim_end_matches(['。', '，', ',', ';', '；', '.', '!', '?', '）', ')', ']', '}', '、']);
+            if !link.is_empty() && !out.iter().any(|x| x == link) {
                 out.push(link.to_string());
             }
         }
@@ -2463,12 +3406,24 @@ fn parse_import_links(text: &str) -> Vec<String> {
 
 /// 备份文件格式：{app, version, exported_at, settings, tasks}。
 fn make_backup(settings: &Settings, tasks: &[SavedTask]) -> serde_json::Value {
+    // 备份脱敏：代理密码、任务请求头（Cookie 等）不进备份文件
+    let mut settings = settings.clone();
+    if let Some(at) = settings.proxy_url.rfind('@') {
+        if let Some(scheme_end) = settings.proxy_url.find("://") {
+            settings.proxy_url = format!("{}***{}", &settings.proxy_url[..scheme_end + 3], &settings.proxy_url[at..]);
+        }
+    }
+    let tasks: Vec<SavedTask> = tasks.iter().map(|t| {
+        let mut t = t.clone();
+        t.headers = Vec::new();
+        t
+    }).collect();
     serde_json::json!({
         "app": "BlankDown",
         "version": 1,
         "exported_at": now_unix(),
-        "settings": serde_json::to_value(settings).unwrap_or(serde_json::json!({})),
-        "tasks": serde_json::to_value(tasks).unwrap_or(serde_json::json!([])),
+        "settings": serde_json::to_value(&settings).unwrap_or(serde_json::json!({})),
+        "tasks": serde_json::to_value(&tasks).unwrap_or(serde_json::json!([])),
     })
 }
 fn parse_backup(v: &serde_json::Value) -> Result<(Option<Settings>, Vec<SavedTask>), String> {
@@ -2507,6 +3462,9 @@ fn import_backup(v: &serde_json::Value, replace: bool) -> Result<(usize, usize),
         if !s.last_save_dir.trim().is_empty() && std::fs::create_dir_all(s.last_save_dir.trim()).is_err() {
             s.last_save_dir = String::new();
         }
+        if s.proxy_url.contains("***") {
+            s.proxy_url = current.proxy_url.clone(); // 备份里代理密码已脱敏，保留本机现值
+        }
         s.normalize();
         save_settings(&s);
         *app.settings.lock().unwrap() = s;
@@ -2522,7 +3480,9 @@ fn import_backup(v: &serde_json::Value, replace: bool) -> Result<(usize, usize),
                 }
                 TaskKind::Torrent(t) => {
                     t.clock.stop();
-                    if let (Some(session), Some(handle)) = (app.torrent_session.lock().unwrap().clone(), t.handle.lock().unwrap().clone()) {
+                    let session_opt = app.torrent_session.lock().unwrap().clone();
+                        let handle_opt = t.handle.lock().unwrap().clone();
+                        if let (Some(session), Some(handle)) = (session_opt, handle_opt) {
                         let tid = handle.id();
                         app.runtime.spawn(async move {
                             let _ = session.delete(tid.into(), false).await;
@@ -2542,7 +3502,8 @@ fn import_backup(v: &serde_json::Value, replace: bool) -> Result<(usize, usize),
             skipped += 1;
             continue;
         }
-        let id = app.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = alloc_task_id();
+        // 状态/进度/目录/限速/定时/预期哈希全保留；下载中的恢复为暂停，不立刻全部重下
         app.tasks.lock().unwrap().push(entry_from_saved(st, Some(id)));
         imported += 1;
     }
@@ -2567,19 +3528,34 @@ fn pause_task_inner(id: u64) {
                 if *t.state.lock().unwrap() == TaskState::Done {
                     return;
                 }
-                t.clock.stop(); // 暂停立刻停表，之后多久都不计
+                t.clock.stop();
                 t.paused.store(true, Ordering::SeqCst);
                 if !t.running.load(Ordering::SeqCst) {
                     *t.state.lock().unwrap() = TaskState::Paused;
                 }
             }
             TaskKind::Torrent(t) => {
-                if *t.state.lock().unwrap() == TaskState::Done {
+                let state = *t.state.lock().unwrap();
+                if state == TaskState::Done {
+                    // 已完成但在做种：暂停=停做种，状态保持已完成
+                    if !t.seed_stopped.load(Ordering::SeqCst) {
+                        t.seed_stopped.store(true, Ordering::SeqCst);
+                        let app = app();
+                        let session_opt = app.torrent_session.lock().unwrap().clone();
+                        let handle_opt = t.handle.lock().unwrap().clone();
+                        if let (Some(session), Some(handle)) = (session_opt, handle_opt) {
+                            app.runtime.spawn(async move {
+                                let _ = session.pause(&handle).await;
+                            });
+                        }
+                    }
                     return;
                 }
                 t.clock.stop();
                 let app = app();
-                if let (Some(session), Some(handle)) = (app.torrent_session.lock().unwrap().clone(), t.handle.lock().unwrap().clone()) {
+                let session_opt = app.torrent_session.lock().unwrap().clone();
+                        let handle_opt = t.handle.lock().unwrap().clone();
+                        if let (Some(session), Some(handle)) = (session_opt, handle_opt) {
                     app.runtime.spawn(async move {
                         let _ = session.pause(&handle).await;
                     });
@@ -2611,7 +3587,26 @@ fn resume_task_inner(id: u64, manual: bool) {
             }
             TaskKind::Torrent(t) => {
                 let state = *t.state.lock().unwrap();
-                if matches!(state, TaskState::Done | TaskState::Downloading | TaskState::Probing) {
+                if matches!(state, TaskState::Downloading | TaskState::Probing) {
+                    return;
+                }
+                if state == TaskState::Done {
+                    // 恢复做种：有 handle 直接 unpause；重启后没 handle 重新入引擎校验后做种
+                    if t.handle.lock().unwrap().is_none() {
+                        t.seed_stopped.store(false, Ordering::SeqCst);
+                        start_torrent(t.clone());
+                    } else if t.seed_stopped.load(Ordering::SeqCst) {
+                        t.seed_stopped.store(false, Ordering::SeqCst);
+                        let app = app();
+                        let session_opt = app.torrent_session.lock().unwrap().clone();
+                        let handle_opt = t.handle.lock().unwrap().clone();
+                        if let (Some(session), Some(handle)) = (session_opt, handle_opt) {
+                            app.runtime.spawn(async move {
+                                let _ = session.unpause(&handle).await;
+                            });
+                        }
+                    }
+                    save_tasks();
                     return;
                 }
                 if manual {
@@ -2623,7 +3618,9 @@ fn resume_task_inner(id: u64, manual: bool) {
                     start_torrent(t.clone()); // 重启恢复的种子重新入引擎
                 } else {
                     let app = app();
-                    if let (Some(session), Some(handle)) = (app.torrent_session.lock().unwrap().clone(), t.handle.lock().unwrap().clone()) {
+                    let session_opt = app.torrent_session.lock().unwrap().clone();
+                        let handle_opt = t.handle.lock().unwrap().clone();
+                        if let (Some(session), Some(handle)) = (session_opt, handle_opt) {
                         app.runtime.spawn(async move {
                             let _ = session.unpause(&handle).await;
                         });
@@ -2639,12 +3636,15 @@ fn resume_task_inner(id: u64, manual: bool) {
 /// 全部暂停：下载中/探测中/排队/定时的都停（定时任务暂停后不再自动开始，手动继续才下）。
 fn pause_all_tasks() -> usize {
     let ids: Vec<u64> = app().tasks.lock().unwrap().iter().filter_map(|e| {
-        let state = match &e.kind {
-            TaskKind::Http(t) => *t.state.lock().unwrap(),
-            TaskKind::Torrent(t) => *t.state.lock().unwrap(),
+        let active = match &e.kind {
+            TaskKind::Http(t) => matches!(*t.state.lock().unwrap(),
+                TaskState::Downloading | TaskState::Probing | TaskState::Queued | TaskState::Scheduled),
+            TaskKind::Torrent(t) => matches!(*t.state.lock().unwrap(),
+                TaskState::Downloading | TaskState::Probing | TaskState::Queued | TaskState::Scheduled)
+                || (*t.state.lock().unwrap() == TaskState::Done && !t.seed_stopped.load(Ordering::SeqCst)
+                    && t.handle.lock().unwrap().is_some()),
         };
-        matches!(state, TaskState::Downloading | TaskState::Probing | TaskState::Queued | TaskState::Scheduled)
-            .then_some(e.id)
+        active.then_some(e.id)
     }).collect();
     for id in &ids {
         pause_task_inner(*id);
@@ -2691,9 +3691,19 @@ fn schedule_task(id: u64, at: u64) -> bool {
             *t.state.lock().unwrap() = TaskState::Scheduled;
         }
         TaskKind::Torrent(t) => {
+            // 先把定时写好落盘，再停引擎；停失败任务也还是定时状态，不会丢
             t.scheduled_at.store(at, Ordering::SeqCst);
-            pause_task_inner(id); // 先停引擎再标定时（pause 会把状态写成 Paused，下面覆盖）
+            t.clock.stop();
             *t.state.lock().unwrap() = TaskState::Scheduled;
+            save_tasks();
+            let app = app();
+            let session_opt = app.torrent_session.lock().unwrap().clone();
+                        let handle_opt = t.handle.lock().unwrap().clone();
+                        if let (Some(session), Some(handle)) = (session_opt, handle_opt) {
+                app.runtime.spawn(async move {
+                    let _ = session.pause(&handle).await;
+                });
+            }
         }
     }
     save_tasks();
@@ -2770,15 +3780,17 @@ fn delete_task_opts(id: u64, delete_file: bool) {
                 t.paused.store(true, Ordering::SeqCst);
                 if let Some(path) = t.path.lock().unwrap().clone() {
                     if *t.state.lock().unwrap() != TaskState::Done {
-                        let _ = std::fs::remove_file(part_path(&path));
-                        let _ = std::fs::remove_file(sidecar_path(&path));
+                        let _ = std::fs::remove_file(t.part_file(&path));
+                        let _ = std::fs::remove_file(t.sidecar_file(&path));
                     } else if delete_file {
                         let _ = std::fs::remove_file(&path);
                     }
                 }
             }
             TaskKind::Torrent(t) => {
-                if let (Some(session), Some(handle)) = (app.torrent_session.lock().unwrap().clone(), t.handle.lock().unwrap().clone()) {
+                let session_opt = app.torrent_session.lock().unwrap().clone();
+                        let handle_opt = t.handle.lock().unwrap().clone();
+                        if let (Some(session), Some(handle)) = (session_opt, handle_opt) {
                     let tid = handle.id();
                     app.runtime.spawn(async move {
                         let _ = session.delete(tid.into(), delete_file).await;
@@ -2800,12 +3812,28 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
             // 下载中且最近 3 秒有数据进来：重试红字是过期的，不下发给界面
             let recent_progress = t.last_progress.lock().unwrap().elapsed() < Duration::from_secs(3);
             let shown_error = {
-                let err = t.error.lock().unwrap().clone();
-                match err {
-                    Some(e) if state == TaskState::Downloading && recent_progress && e.contains("正在自动重试") => None,
-                    other => other,
+                if state == TaskState::Done {
+                    None // 已完成绝不显示红字（兜底层）
+                } else {
+                    let err = t.error.lock().unwrap().clone();
+                    match err {
+                        Some(_e) if state == TaskState::Downloading && recent_progress => None,
+                        other => other,
+                    }
                 }
             };
+            let (active_segments, total_segments) = {
+                let segs = t.segments.lock().unwrap();
+                (segs.iter().filter(|sg| sg.active.load(Ordering::SeqCst) && sg.remaining() > 0).count(),
+                 segs.len())
+            };
+            let expected_sha256 = t.expected_sha256.lock().unwrap().clone();
+            let hash_sha256 = t.hash_sha256.lock().unwrap().clone();
+            let hash_ok: serde_json::Value = match (&expected_sha256, &hash_sha256) {
+                (Some(exp), Some(actual)) => serde_json::json!(exp == actual),
+                _ => serde_json::Value::Null,
+            };
+            let stored_category = t.category.lock().unwrap().clone();
             let speed = {
                 let mut s = t.speed_sample.lock().unwrap();
                 let now = Instant::now();
@@ -2836,12 +3864,29 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
                 "notice": t.notice.lock().unwrap().clone(),
                 "path": t.path.lock().unwrap().as_ref().map(|p| p.to_string_lossy().into_owned()),
                 "elapsed_sec": t.clock.elapsed_secs(),
-                "category": current_settings().match_category(&t.name.lock().unwrap()).name,
+                "category": if stored_category.is_empty() {
+                    current_settings().match_category(&t.name.lock().unwrap()).name
+                } else { stored_category },
                 "finished_at": t.finished_at.load(Ordering::SeqCst),
                 "save_dir": t.save_dir.lock().unwrap().clone(),
                 "speed_limit_kbps": t.speed_limit_kbps.load(Ordering::SeqCst),
                 "scheduled_at": t.scheduled_at.load(Ordering::SeqCst),
-                "hash_sha256": t.hash_sha256.lock().unwrap().clone(),
+                "hash_sha256": hash_sha256,
+                "expected_sha256": expected_sha256,
+                "hash_ok": hash_ok,
+                "active_connections": t.active_connections.load(Ordering::SeqCst),
+                "active_segments": active_segments,
+                "total_segments": total_segments,
+                "segment_mode": if matches!(state, TaskState::Downloading | TaskState::Probing) {
+                    t.segment_mode.lock().unwrap().clone()
+                } else {
+                    current_settings().segment_mode
+                },
+                "threads_limit": if matches!(state, TaskState::Downloading | TaskState::Probing) {
+                    t.threads_limit.load(Ordering::SeqCst)
+                } else {
+                    current_settings().threads
+                },
                 "auto_retry_count": t.auto_retry_count.load(Ordering::SeqCst),
                 "next_retry_at": t.next_retry_at.load(Ordering::SeqCst),
             })
@@ -2850,6 +3895,7 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
             let handle = t.handle.lock().unwrap().clone();
             let (mut downloaded, mut total, mut speed, mut up_speed, mut uploaded, mut finished) =
                 (t.cached_downloaded.load(Ordering::SeqCst), t.cached_total.load(Ordering::SeqCst), 0f64, 0f64, 0u64, false);
+            let mut active_peers = 0usize;
             let mut state = *t.state.lock().unwrap();
             if let Some(h) = &handle {
                 if let Some(n) = h.name() {
@@ -2863,6 +3909,7 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
                 if let Some(live) = &stats.live {
                     speed = live.download_speed.mbps * 1024.0 * 1024.0;
                     up_speed = live.upload_speed.mbps * 1024.0 * 1024.0;
+                    active_peers = live.snapshot.peer_stats.live;
                 }
                 if finished && state == TaskState::Downloading {
                     t.clock.stop();
@@ -2870,9 +3917,14 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
                         t.finished_at.store(now_unix(), Ordering::SeqCst);
                     }
                     state = TaskState::Done;
+                    *t.error.lock().unwrap() = None;
                     *t.state.lock().unwrap() = TaskState::Done;
                 }
             }
+            let torrent_category = {
+                let c = t.category.lock().unwrap().clone();
+                if c.is_empty() { current_settings().match_category(&t.name.lock().unwrap()).name } else { c }
+            };
             serde_json::json!({
                 "id": entry.id, "kind": "torrent", "url": t.url,
                 "name": t.name.lock().unwrap().clone(),
@@ -2882,20 +3934,28 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
                 "eta": if speed > 0.0 && total > downloaded { ((total - downloaded) as f64 / speed) as u64 } else { 0 },
                 "url": t.url,
                 "uploaded": uploaded,
-                "error": t.error.lock().unwrap().clone(),
+                "error": if state == TaskState::Done { None } else { t.error.lock().unwrap().clone() },
+                "path": t.path.lock().unwrap().clone(),
                 "notice": if finished && !t.seed_stopped.load(Ordering::SeqCst) {
                     Some("下完了，正在做种（上传分享）。不想做种可以暂停或删除任务。".to_string())
                 } else if finished {
                     Some("下完了，已按做种设置停止做种。".to_string())
                 } else { None },
                 "elapsed_sec": t.clock.elapsed_secs(),
-                "category": current_settings().match_category(&t.name.lock().unwrap()).name,
+                "category": torrent_category,
                 "finished_at": t.finished_at.load(Ordering::SeqCst),
                 "seeding": finished && !t.seed_stopped.load(Ordering::SeqCst),
                 "save_dir": t.save_dir.lock().unwrap().clone(),
                 "speed_limit_kbps": t.speed_limit_kbps.load(Ordering::SeqCst),
                 "scheduled_at": t.scheduled_at.load(Ordering::SeqCst),
                 "hash_sha256": serde_json::Value::Null,
+                "expected_sha256": serde_json::Value::Null,
+                "hash_ok": serde_json::Value::Null,
+                "active_connections": active_peers,
+                "active_segments": 0,
+                "total_segments": 0,
+                "segment_mode": current_settings().segment_mode,
+                "threads_limit": current_settings().threads,
                 "auto_retry_count": t.auto_retry_count.load(Ordering::SeqCst),
                 "next_retry_at": t.next_retry_at.load(Ordering::SeqCst),
             })
@@ -2906,11 +3966,34 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
 // ---------- 本地网页界面服务 ----------
 const UI_HTML: &str = include_str!("../ui/ui.html");
 
+thread_local! {
+    static CURRENT_ORIGIN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+/// CORS 只允许无 Origin（非浏览器客户端）或 localhost 来源；允许时回显该 Origin，绝不用 *。
+fn allowed_origin(origin: Option<&str>) -> Option<String> {
+    let origin = origin?;
+    let rest = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"))?;
+    let host = rest.split(['/', ':']).next().unwrap_or("");
+    if matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+        Some(origin.to_string())
+    } else {
+        None
+    }
+}
 fn json_response(v: serde_json::Value) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
     let body = serde_json::to_vec(&v).unwrap_or_default();
-    tiny_http::Response::from_data(body)
-        .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap())
-        .with_header(tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap())
+    let mut resp = tiny_http::Response::from_data(body)
+        .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap());
+    let origin = CURRENT_ORIGIN.with(|o| o.borrow().clone());
+    if let Some(origin) = origin {
+        if let Ok(h) = tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], origin.as_bytes()) {
+            resp = resp.with_header(h);
+        }
+    }
+    resp
+}
+fn json_status(v: serde_json::Value, status: u16) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    json_response(v).with_status_code(status)
 }
 
 fn read_body(req: &mut tiny_http::Request) -> serde_json::Value {
@@ -2934,7 +4017,78 @@ fn parse_add_options(body: &serde_json::Value) -> AddOptions {
         save_dir: body["save_dir"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         speed_limit_kbps: body["speed_limit_kbps"].as_u64().unwrap_or(0),
         scheduled_at: body["scheduled_at"].as_u64().unwrap_or(0),
+        expected_sha256: body["expected_sha256"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
     }
+}
+/// 从公开列表拉 Tracker 更新（ngosang/trackerslist best 列表，GitHub 原始文件+jsDelivr 镜像兜底）。
+/// 成功替换并返回条数；失败保留旧列表并报错。
+fn update_trackers() -> Result<usize, String> {
+    let urls = [
+        "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt",
+        "https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt",
+    ];
+    let ag = agent();
+    let mut last_err = String::new();
+    for url in urls {
+        let resp = match ag.get(url).header("User-Agent", ua_preset("chrome").as_str()).call() {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = friendly_http_error(&e);
+                continue;
+            }
+        };
+        if resp.status().as_u16() >= 400 {
+            last_err = format!("Tracker 列表服务器返回 {}", resp.status().as_u16());
+            continue;
+        }
+        let mut reader = resp.into_body().into_reader();
+        let mut text = String::new();
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut too_big = false;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if text.len() + n > 512 * 1024 {
+                        too_big = true;
+                        break;
+                    }
+                    text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+                Err(e) => {
+                    last_err = format!("读取 Tracker 列表失败：{e}");
+                    text.clear();
+                    break;
+                }
+            }
+        }
+        if too_big {
+            last_err = "Tracker 列表太大，不像正常列表。".into();
+            continue;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let trackers: Vec<String> = text.lines().map(|l| l.trim().to_string())
+            .filter(|l| {
+                (l.starts_with("udp://") || l.starts_with("http://") || l.starts_with("https://")
+                    || l.starts_with("ws://") || l.starts_with("wss://"))
+                    && l.len() <= 256 && seen.insert(l.clone())
+            })
+            .take(200)
+            .collect();
+        if trackers.len() < 5 {
+            last_err = "拉到的 Tracker 列表内容不对（条数太少）。".into();
+            continue;
+        }
+        let count = trackers.len();
+        let app = app();
+        {
+            let mut s = app.settings.lock().unwrap();
+            s.bt_trackers = trackers.join("\n");
+            save_settings(&s);
+        }
+        return Ok(count);
+    }
+    Err(format!("更新 Tracker 失败，已保留原来的列表：{last_err}"))
 }
 
 fn handle_request(mut req: tiny_http::Request) {
@@ -2942,14 +4096,45 @@ fn handle_request(mut req: tiny_http::Request) {
     let url = req.url().to_string();
     let method = req.method().as_str().to_string();
     let path = url.split('?').next().unwrap_or("/").to_string();
+    let origin_header = req.headers().iter()
+        .find(|h| h.field.to_string().eq_ignore_ascii_case("origin"))
+        .map(|h| h.value.as_str().to_string());
+    let cors_origin = allowed_origin(origin_header.as_deref());
+    CURRENT_ORIGIN.with(|o| *o.borrow_mut() = cors_origin.clone());
     if method == "OPTIONS" {
-        let _ = req.respond(
-            tiny_http::Response::empty(204)
-                .with_header(tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap())
-                .with_header(tiny_http::Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET,POST,OPTIONS"[..]).unwrap())
-                .with_header(tiny_http::Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type"[..]).unwrap()),
-        );
+        // 预检不带 token，只验 Origin：无 Origin 或 localhost 才放行
+        if origin_header.is_some() && cors_origin.is_none() {
+            let _ = req.respond(tiny_http::Response::empty(403));
+            return;
+        }
+        let mut resp = tiny_http::Response::empty(204)
+            .with_header(tiny_http::Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET,POST,OPTIONS"[..]).unwrap())
+            .with_header(tiny_http::Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type, X-BlankDown-Token"[..]).unwrap());
+        if let Some(origin) = &cors_origin {
+            if let Ok(h) = tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], origin.as_bytes()) {
+                resp = resp.with_header(h);
+            }
+        }
+        let _ = req.respond(resp);
         return;
+    }
+    // 所有 /api 必须带 token（header X-BlankDown-Token 或 ?token=），且 Origin 必须是本机
+    if path.starts_with("/api") {
+        if origin_header.is_some() && cors_origin.is_none() {
+            let _ = req.respond(json_status(serde_json::json!({"ok": false, "error": "来源不允许"}), 403));
+            return;
+        }
+        let header_token = req.headers().iter()
+            .find(|h| h.field.to_string().eq_ignore_ascii_case("x-blankdown-token"))
+            .map(|h| h.value.as_str().to_string());
+        let query_token = url.split('?').nth(1).and_then(|q| {
+            q.split('&').find_map(|kv| kv.strip_prefix("token=")).map(|v| percent_decode(v))
+        });
+        let given = header_token.or(query_token).unwrap_or_default();
+        if !token_matches(&given) {
+            let _ = req.respond(json_status(serde_json::json!({"ok": false, "error": "未授权：缺少或错误的 token"}), 401));
+            return;
+        }
     }
     match (method.as_str(), path.as_str()) {
         ("GET", "/") => {
@@ -3050,13 +4235,31 @@ fn handle_request(mut req: tiny_http::Request) {
         }
         ("GET", "/api/settings") => {
             let s = app.settings.lock().unwrap().clone();
-            let _ = req.respond(json_response(serde_json::to_value(s).unwrap()));
+            let mut v = serde_json::to_value(&s).unwrap();
+            // 代理留空时说明实际走哪：manual 手动 / system_env 系统环境变量 / none 直连（不下发代理密码）
+            let (_effective, source) = effective_proxy(&s.proxy_url);
+            v["proxy_effective_source"] = serde_json::json!(source);
+            let _ = req.respond(json_response(v));
+        }
+        ("POST", "/api/trackers/update") => {
+            match update_trackers() {
+                Ok(count) => {
+                    let trackers = current_settings().bt_trackers;
+                    let _ = req.respond(json_response(serde_json::json!({
+                        "ok": true, "count": count, "bt_trackers": trackers,
+                    })));
+                }
+                Err(e) => {
+                    let _ = req.respond(json_response(serde_json::json!({"ok": false, "error": e})));
+                }
+            }
         }
         ("POST", "/api/settings") => {
             let body = read_body(&mut req);
             let mut err: Option<String> = None;
             {
-                let mut s = app.settings.lock().unwrap();
+                // 先改副本，全部校验通过才提交落盘，防部分保存/竞态
+                let mut s = app.settings.lock().unwrap().clone();
                 if let Some(v) = body["threads"].as_u64() { s.threads = v as usize; }
                 if let Some(v) = body["classify"].as_bool() { s.classify = v; }
                 if let Some(v) = body["clipboard_watch"].as_bool() { s.clipboard_watch = v; }
@@ -3079,7 +4282,15 @@ fn handle_request(mut req: tiny_http::Request) {
                 if let Some(v) = body["bt_seed_ratio_x100"].as_u64() { s.bt_seed_ratio_x100 = v; }
                 if let Some(v) = body["bt_seed_time_mins"].as_u64() { s.bt_seed_time_mins = v; }
                 if let Some(v) = body["bt_upload_limit_kbps"].as_u64() { s.bt_upload_limit_kbps = v; }
-                if let Some(v) = body["bt_trackers"].as_str() { s.bt_trackers = v.chars().take(8000).collect(); }
+                if let Some(v) = body["bt_trackers"].as_str() { s.bt_trackers = v.chars().take(65536).collect(); }
+                if let Some(v) = body["segment_mode"].as_str() { s.segment_mode = v.to_string(); }
+                if let Some(v) = body["fixed_segments"].as_u64() { s.fixed_segments = v as usize; }
+                if let Some(v) = body["low_battery_percent"].as_u64() { s.low_battery_percent = v; }
+                if let Some(obj) = body["ua_host_memory"].as_object() {
+                    s.ua_host_memory = obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|v| (k.to_lowercase(), v.to_string())))
+                        .collect();
+                }
                 if let Some(v) = body["retry_interval_secs"].as_u64() { s.retry_interval_secs = v; }
                 if let Some(v) = body["follow_last_dir"].as_bool() { s.follow_last_dir = v; }
                 if let Some(v) = body["last_save_dir"].as_str() { s.last_save_dir = v.trim().to_string(); }
@@ -3089,10 +4300,17 @@ fn handle_request(mut req: tiny_http::Request) {
                 if let Some(v) = body["low_battery_stop"].as_bool() { s.low_battery_stop = v; }
                 if let Some(v) = body["network_auto_retry"].as_bool() { s.network_auto_retry = v; }
                 // clipboard_extensions 接受数组或逗号分隔字符串
-                if let Some(arr) = body["clipboard_extensions"].as_array() {
-                    s.clipboard_extensions = arr.iter().filter_map(|e| e.as_str().map(|x| x.to_string())).collect();
-                } else if let Some(v) = body["clipboard_extensions"].as_str() {
-                    s.clipboard_extensions = v.split([',', '，', ' ', ';']).map(|x| x.to_string()).collect();
+                if let Some(v) = body["clipboard_extensions_set"].as_bool() {
+                    s.clipboard_extensions_set = v;
+                }
+                if body.get("clipboard_extensions").is_some() {
+                    // 界面明确提交了列表（含空=全部），标记为已设置
+                    s.clipboard_extensions_set = true;
+                    if let Some(arr) = body["clipboard_extensions"].as_array() {
+                        s.clipboard_extensions = arr.iter().filter_map(|e| e.as_str().map(|x| x.to_string())).collect();
+                    } else if let Some(v) = body["clipboard_extensions"].as_str() {
+                        s.clipboard_extensions = v.split([',', '，', ' ', ';']).map(|x| x.to_string()).collect();
+                    }
                 }
                 if let Some(arr) = body["categories"].as_array() {
                     let mut cats: Vec<Category> = Vec::new();
@@ -3137,7 +4355,10 @@ fn handle_request(mut req: tiny_http::Request) {
                     }
                 }
                 s.normalize();
-                save_settings(&s);
+                if err.is_none() {
+                    save_settings(&s);
+                    *app.settings.lock().unwrap() = s;
+                }
             }
             // 种子上传/全局下载限速运行时改（会话已建时）
             if let Some(session) = app.torrent_session.lock().unwrap().clone() {
@@ -3156,6 +4377,15 @@ fn handle_request(mut req: tiny_http::Request) {
             // 只清记录，文件保留；body {"include_error":true} 连失败记录一起清
             let body = read_body(&mut req);
             let include_error = body["include_error"].as_bool().unwrap_or(false);
+            // 清理已完成种子先停做种，再删记录
+            let seeding: Vec<Arc<TorrentTask>> = app.tasks.lock().unwrap().iter().filter_map(|e| match &e.kind {
+                TaskKind::Torrent(t) if *t.state.lock().unwrap() == TaskState::Done
+                    || (include_error && *t.state.lock().unwrap() == TaskState::Error) => Some(t.clone()),
+                _ => None,
+            }).collect();
+            for t in &seeding {
+                stop_torrent_engine(t);
+            }
             let before = app.tasks.lock().unwrap().len();
             app.tasks.lock().unwrap().retain(|e| {
                 let state = match &e.kind {
@@ -3191,12 +4421,12 @@ fn handle_request(mut req: tiny_http::Request) {
         ("POST", "/api/clipboard/dismiss") => {
             // 忽略/添加后记住这条内容，剪贴板里还是它时不再反复弹
             if let Some(p) = app.clipboard_pending.lock().unwrap().take() {
-                app.clipboard_dismissed.lock().unwrap().insert(p);
+                remember_dismissed(&p);
             }
             *app.clipboard_notice.lock().unwrap() = None;
             let seen = app.clipboard_seen.lock().unwrap().clone();
             if !seen.is_empty() {
-                app.clipboard_dismissed.lock().unwrap().insert(seen);
+                remember_dismissed(&seen);
             }
             let _ = req.respond(json_response(serde_json::json!({"ok": true})));
         }
@@ -3250,7 +4480,13 @@ fn handle_request(mut req: tiny_http::Request) {
 
 /// 启动服务（阻塞）。桌面和安卓共用。
 pub fn run_server() {
+    // 重复 nativeStart（Activity 重建）不重复起服务、不漂移端口
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = core_token(); // 启动生成 token 写 core-token.txt，安卓侧读同一文件
     let app = app();
     let _ = std::fs::create_dir_all(&app.settings.lock().unwrap().download_dir);
     #[cfg(not(target_os = "android"))]
@@ -3263,15 +4499,19 @@ pub fn run_server() {
         auto_clean_done();
         scheduled_tick(); // 定时下载到点启动
         network_retry_tick(); // 断网失败探活自动重试
+        global_limit_tick(); // 全局限速直链+种子合计
     });
     // 启动时自动继续未完成（设置开启时）：只续已暂停的，失败的不自动重试
     if current_settings().resume_on_start {
+        let seed_enabled = current_settings().bt_seed_enabled;
         let ids: Vec<u64> = app.tasks.lock().unwrap().iter().filter_map(|e| {
-            let state = match &e.kind {
-                TaskKind::Http(t) => *t.state.lock().unwrap(),
-                TaskKind::Torrent(t) => *t.state.lock().unwrap(),
+            let resume = match &e.kind {
+                TaskKind::Http(t) => *t.state.lock().unwrap() == TaskState::Paused,
+                // 已完成种子重启后继续做种（设置允许时）
+                TaskKind::Torrent(t) => *t.state.lock().unwrap() == TaskState::Paused
+                    || (*t.state.lock().unwrap() == TaskState::Done && seed_enabled),
             };
-            if state == TaskState::Paused { Some(e.id) } else { None }
+            if resume { Some(e.id) } else { None }
         }).collect();
         for id in ids {
             resume_task(id);
@@ -3297,7 +4537,8 @@ pub fn run_server() {
 }
 
 pub fn open_browser() {
-    let url = format!("http://127.0.0.1:{PORT}");
+    // 桌面 ui 同源带 token 打开，ui 侧从 ?token= 取了带到 /api 请求上
+    let url = format!("http://127.0.0.1:{PORT}/?token={}", core_token());
     #[cfg(windows)]
     let _ = std::process::Command::new("cmd").args(["/c", "start", "", &url]).spawn();
     #[cfg(target_os = "linux")]
@@ -3409,7 +4650,15 @@ mod tests {
         assert!(!s.follow_last_dir && !s.silent_download && !s.hash_check);
         assert!(!s.wifi_only && !s.low_battery_stop);
         assert!(s.network_auto_retry);
-        assert!(s.clipboard_extensions.is_empty() && s.last_save_dir.is_empty());
+        // 旧设置没设过剪贴板扩展名：预置常用一批；UA 默认智能；Tracker 预置
+        assert_eq!(s.clipboard_extensions, default_clipboard_extensions());
+        assert!(!s.clipboard_extensions_set);
+        assert_eq!(s.user_agent, "smart");
+        assert!(s.bt_trackers.contains("tracker.opentrackr.org"));
+        assert_eq!(s.segment_mode, "smart");
+        assert_eq!(s.fixed_segments, 32);
+        assert_eq!(s.low_battery_percent, 20);
+        assert!(s.last_save_dir.is_empty());
     }
 
     #[test]
@@ -3548,8 +4797,16 @@ mod tests {
     #[test]
     fn clipboard_extensions_filter() {
         let mut s = Settings::default();
-        // 空列表全放行
+        // 预置列表：apk/zip 放行，冷门扩展名不放行
+        assert!(s.clipboard_link_allowed("https://example.com/a.apk"));
+        assert!(!s.clipboard_link_allowed("https://example.com/a.xyz"));
+        // 用户选“全部都提示”：空列表+已设置标记，全放行
+        s.clipboard_extensions = Vec::new();
+        s.clipboard_extensions_set = true;
+        s.normalize();
+        assert!(s.clipboard_extensions.is_empty());
         assert!(s.clipboard_link_allowed("https://example.com/a.zip"));
+        assert!(s.clipboard_link_allowed("https://example.com/a.xyz"));
         s.clipboard_extensions = vec!["zip".into(), "mp4".into()];
         s.normalize();
         assert!(s.clipboard_link_allowed("https://example.com/a.zip"));
@@ -3587,6 +4844,8 @@ mod tests {
             active_ms: 3000, finished_at: 0, save_dir: Some("/tmp/x".into()),
             speed_limit_kbps: 512, scheduled_at: 9999999999,
             hash_sha256: None, auto_retry_count: 2,
+            expected_sha256: Some("a".repeat(64)), category: "压缩包".into(),
+            part_path: Some("/tmp/x/a.zip.part.7".into()),
         }];
         let backup = make_backup(&s, &tasks);
         let (settings, parsed) = parse_backup(&backup).unwrap();
@@ -3686,5 +4945,202 @@ mod tests {
         assert!(limiter.reserve(64 * 1024, 64) < Duration::from_millis(100));
         let wait = limiter.reserve(64 * 1024, 64);
         assert!(wait > Duration::from_millis(500) && wait <= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn segment_modes_initial_and_plan() {
+        let mb = 1024 * 1024;
+        // smart：中等文件也能多段，小文件单段
+        assert_eq!(initial_segments(100 * 1024, 8, "smart", 32), 1);
+        assert_eq!(initial_segments(4 * mb, 8, "smart", 32), 4);
+        assert_eq!(initial_segments(64 * mb, 8, "smart", 32), 8);
+        assert_eq!(initial_segments(64 * mb, 128, "smart", 32), 128.min(64 * mb / MIN_SPLIT) as usize);
+        // max：铺满 min(线程, 大小/96KB)
+        assert_eq!(initial_segments(4 * mb, 128, "max", 32), (4 * mb / MIN_SPLIT_MAX) as usize);
+        assert_eq!(initial_segments(1024 * mb, 16, "max", 32), 16);
+        // fixed：按用户段数
+        assert_eq!(initial_segments(64 * mb, 8, "fixed", 32), 32);
+        assert_eq!(initial_segments(64 * mb, 8, "fixed", 1), 1);
+        // plan 总段数恰好 n 且首尾相接
+        for (total, done, n) in [(64 * mb, 0, 32), (10 * mb + 123, 999, 7), (mb, 0, 3), (1000, 10, 32)] {
+            let (first_end, rest) = plan_segment_bounds(total, done, n);
+            assert_eq!(rest.len() + 1, n, "total={total} n={n}");
+            let mut prev = first_end;
+            for (start, end) in &rest {
+                assert_eq!(*start, prev);
+                assert!(end > start);
+                prev = *end;
+            }
+            assert_eq!(prev, total);
+        }
+    }
+
+    #[test]
+    fn settings_new_fields_clamp_and_migration() {
+        let mut s: Settings = serde_json::from_str(
+            r#"{"threads":999,"segment_mode":"bogus","fixed_segments":999,"low_battery_percent":1,"user_agent":"chrome","clipboard_extensions":[],"clipboard_extensions_set":true,"bt_trackers":""}"#,
+        ).unwrap();
+        s.normalize();
+        assert_eq!(s.threads, 128);
+        assert_eq!(s.segment_mode, "smart");
+        assert_eq!(s.fixed_segments, 128);
+        assert_eq!(s.low_battery_percent, 5);
+        assert_eq!(s.user_agent, "chrome"); // 旧设置显式 chrome 保持
+        assert!(s.clipboard_extensions.is_empty()); // 用户选全部不被预置覆盖
+        assert!(s.bt_trackers.is_empty()); // 显式清空 tracker 不被预置覆盖
+        let mut s2 = Settings::default();
+        s2.low_battery_percent = 999;
+        s2.fixed_segments = 0;
+        s2.normalize();
+        assert_eq!(s2.low_battery_percent, 95);
+        assert_eq!(s2.fixed_segments, 1);
+    }
+
+    #[test]
+    fn ua_smart_candidates_and_memory() {
+        let mut s = Settings::default();
+        assert_eq!(s.user_agent, "smart");
+        let keys: Vec<_> = s.ua_candidates(Some("example.com")).iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, vec!["chrome", "edge", "firefox", "safari", "blankdown"]);
+        s.ua_host_memory.insert("example.com".into(), "firefox".into());
+        let keys: Vec<_> = s.ua_candidates(Some("EXAMPLE.com")).iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys[0], "firefox"); // 记住的成功项排最前
+        assert_eq!(keys.len(), 5);
+        // 单选只给选定的，不偷偷换
+        s.user_agent = "safari".into();
+        let c = s.ua_candidates(Some("example.com"));
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].0, "safari");
+    }
+
+    #[test]
+    fn category_traversal_blocked() {
+        let mut s = Settings::default();
+        s.download_dir = "/tmp/dl".into();
+        s.categories.insert(0, Category { name: "x".into(), extensions: vec!["bin".into()], dir: "../../etc".into() });
+        s.normalize();
+        assert_eq!(s.category_dir(&s.match_category("a.bin")), PathBuf::from("/tmp/dl/etc"));
+        assert_eq!(safe_relative_path("../.."), PathBuf::from("其他"));
+        assert_eq!(safe_relative_path("a/../b"), PathBuf::from("a/b"));
+    }
+
+    #[test]
+    fn content_range_and_bencode_validation() {
+        assert_eq!(parse_content_range("bytes 100-199/1000"), Some((100, 199, Some(1000))));
+        assert_eq!(parse_content_range("bytes 0-0/*"), Some((0, 0, None)));
+        assert_eq!(parse_content_range("bytes */1000"), None);
+        assert!(validate_bencode(b"d4:infod6:lengthi123eee").is_ok());
+        assert!(validate_bencode(b"not a torrent").is_err());
+        assert!(validate_bencode(b"d4:info").is_err());
+        // 深嵌套 100 层被拦
+        let mut deep = vec![b'd'];
+        for _ in 0..100 { deep.extend_from_slice(b"1:ad"); }
+        deep.extend_from_slice(b"1:ai1e");
+        for _ in 0..101 { deep.push(b'e'); }
+        assert!(validate_bencode(&deep).is_err());
+    }
+
+    #[test]
+    fn link_extraction_uppercase_titled_v2() {
+        assert!(valid_download_link("HTTPS://Example.COM/a.zip"));
+        assert!(valid_download_link("magnet:?xt=urn:btmh:1220abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123"));
+        assert!(valid_download_link("MAGNET:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"));
+        let text = "好东西分享：HTTPS://example.com/A.ZIP 和 http://example.com/b.mp4。\n磁力 magnet:?xt=urn:btmh:1220abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123";
+        let links = parse_import_links(text);
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0], "HTTPS://example.com/A.ZIP");
+        assert_eq!(links[1], "http://example.com/b.mp4");
+        assert!(links[2].starts_with("magnet:?xt=urn:btmh:"));
+    }
+
+    #[test]
+    fn skip_by_size_and_finalize_no_overwrite() {
+        let dir = temp_dir("skip-size");
+        std::fs::write(dir.join("a.zip"), b"12345").unwrap();
+        // 大小不一致不跳过
+        match resolve_target(&dir, "a.zip", "https://example.com/a.zip", Some(999), "skip") {
+            Target::Path(p) => assert_ne!(p, dir.join("a.zip")),
+            Target::Skip(_) => panic!("大小不一致不应跳过"),
+        }
+        match resolve_target(&dir, "a.zip", "https://example.com/a.zip", Some(5), "skip") {
+            Target::Skip(_) => {}
+            Target::Path(_) => panic!("大小一致应跳过"),
+        }
+        // finalize rename 不覆盖已有文件
+        let part = dir.join("b.zip.part.1");
+        std::fs::write(&part, b"new").unwrap();
+        std::fs::write(dir.join("b.zip"), b"old").unwrap();
+        let actual = finalize_part(&part, &dir.join("b.zip"), "https://example.com/b.zip", Some(3), "rename").unwrap();
+        assert_ne!(actual, dir.join("b.zip"));
+        assert_eq!(std::fs::read(dir.join("b.zip")).unwrap(), b"old");
+        assert_eq!(std::fs::read(&actual).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_bak_recovery() {
+        let dir = temp_dir("atomic");
+        let path = dir.join("data.json");
+        atomic_write(&path, "{\"v\":1}").unwrap();
+        atomic_write(&path, "{\"v\":2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"v\":2}");
+        // 主文件损坏回落 .bak
+        std::fs::write(&path, "corrupt").unwrap();
+        let v: serde_json::Value = parse_with_bak(&path).unwrap();
+        assert_eq!(v["v"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cors_origin_and_expected_hash() {
+        assert!(allowed_origin(None).is_none());
+        assert!(allowed_origin(Some("http://127.0.0.1:17890")).is_some());
+        assert!(allowed_origin(Some("http://localhost:3000")).is_some());
+        assert!(allowed_origin(Some("https://evil.example.com")).is_none());
+        assert!(allowed_origin(Some("http://127.0.0.1.evil.com")).is_none());
+        assert_eq!(normalize_expected_hash(&"A".repeat(64)), Some("a".repeat(64)));
+        assert!(normalize_expected_hash("xyz").is_none());
+        assert!(normalize_expected_hash(&"g".repeat(64)).is_none());
+    }
+
+    #[test]
+    fn backup_redacts_secrets_and_preserves_task_fields() {
+        let mut s = Settings::default();
+        s.proxy_url = "http://user:secretpass@127.0.0.1:7890".into();
+        let tasks = vec![SavedTask {
+            id: 9, kind: "torrent".into(),
+            url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+            headers: vec![("Cookie".into(), "session=abc".into())],
+            name: "x".into(), path: Some("/tmp/dl/x".into()),
+            total: 100, downloaded: 100, state: TaskState::Done,
+            error: Some("Peer disconnected".into()), notice: None, segments: Vec::new(),
+            active_ms: 1000, finished_at: 123, save_dir: Some("/tmp/dl".into()),
+            speed_limit_kbps: 64, scheduled_at: 0, hash_sha256: None, auto_retry_count: 0,
+            expected_sha256: None, category: "其他".into(), part_path: None,
+        }];
+        let backup = make_backup(&s, &tasks);
+        let text = backup.to_string();
+        assert!(!text.contains("secretpass"));
+        assert!(!text.contains("session=abc"));
+        let (_settings, parsed) = parse_backup(&backup).unwrap();
+        assert_eq!(parsed[0].path.as_deref(), Some("/tmp/dl/x"));
+        assert_eq!(parsed[0].speed_limit_kbps, 64);
+        // 已完成种子恢复清红字、path 保留
+        let entry = entry_from_saved(parsed.into_iter().next().unwrap(), Some(99));
+        match &entry.kind {
+            TaskKind::Torrent(t) => {
+                assert!(t.error.lock().unwrap().is_none());
+                assert_eq!(t.path.lock().unwrap().as_deref(), Some("/tmp/dl/x"));
+                assert_eq!(*t.state.lock().unwrap(), TaskState::Done);
+            }
+            _ => panic!("应为种子任务"),
+        }
+    }
+
+    #[test]
+    fn part_path_unique_per_task() {
+        let p = Path::new("/tmp/dl/a.zip");
+        assert_ne!(part_path_for(p, 1), part_path_for(p, 2));
+        assert_ne!(sidecar_path_for(p, 1), sidecar_path_for(p, 2));
     }
 }

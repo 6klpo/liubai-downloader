@@ -16,6 +16,7 @@ import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
+import android.os.PowerManager
 import android.os.IBinder
 import android.os.Looper
 import android.widget.Toast
@@ -29,8 +30,12 @@ import java.util.Locale
 /**
  * 下载前台服务（dataSync 类型）：
  * - 下载中常驻通知显示总进度百分比 + 速度，点开回应用；无下载且无待办自动停。
- * - 仅 WiFi / 低电量守护：条件不满足暂停全部活跃任务并提示，恢复后只继续被守护暂停的。
- * - 定时下载：到点把链接加进核心（服务活着时后台也能触发）。
+ * - 完成/失败通知由服务侧轮询核心状态发出，不依赖界面在前台轮询。
+ * - 仅 WiFi / 低电量守护：条件不满足暂停活跃任务，恢复后只继续被守护暂停的；
+ *   用户手动暂停/继续过的任务守护不再覆盖。
+ * - 定时下载以核心 scheduled_at 为准，AlarmManager 到点唤醒本服务拉起核心；
+ *   本地遗留定时条目到点由服务添加。
+ * - 服务被系统重启（START_STICKY）时先把核心拉起来再轮询。
  * 核心本身跑在本进程里，前台服务保活进程，后台下载才不会被系统杀掉。
  */
 class DownloadService : Service() {
@@ -40,6 +45,8 @@ class DownloadService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 服务重启（进程被杀后系统拉起）时核心不在，先拉核心再干活
+        CoreBootstrap.ensureStarted(this)
         ensureChannels(this)
         val notif = buildProgressNotification(this, "BlankDown 正在下载", "准备中…", -1)
         try {
@@ -62,29 +69,69 @@ class DownloadService : Service() {
 
     override fun onDestroy() {
         running = false
+        releaseWakeLock()
         super.onDestroy()
+    }
+
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    /** 保持唤醒真生效：下载中持有 partial wake lock，切后台 CPU 不睡；无活跃任务释放。 */
+    private fun updateWakeLock(keepAwake: Boolean, hasActive: Boolean) {
+        try {
+            if (keepAwake && hasActive) {
+                if (wakeLock?.isHeld != true) {
+                    val pm = getSystemService(PowerManager::class.java)
+                    wakeLock = pm?.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK, "BlankDown:download",
+                    )?.apply { setReferenceCounted(false); acquire(6 * 60 * 60 * 1000L) }
+                }
+            } else {
+                releaseWakeLock()
+            }
+        } catch (e: Exception) {
+            // 拿不到唤醒锁不影响下载本身
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (e: Exception) { }
+        wakeLock = null
     }
 
     private fun loop() {
         UiPrefs.load(this)
+        CoreApi.init(this)
         var idleRounds = 0
         while (running) {
             try {
                 val settings = CoreApi.fetchSettings()
-                val tasks = CoreApi.fetchTasks() ?: emptyList()
+                if (settings != null) ClipboardGuard.syncFromSettings(this, settings)
+                val fetchedTasks = CoreApi.fetchTasks()
+                val tasks = fetchedTasks ?: emptyList()
                 val active = tasks.filter { it.active }
                 val scheduled = ScheduledStore.list(this)
-                val guardPaused = GuardStore.ids(this)
+                // 完成/失败通知：服务侧轮询发出（界面不在前台也不漏），与界面共用去重表
+                // 核心没响应时不碰通知/守护状态表，避免把历史状态误清后补弹
+                if (settings != null && fetchedTasks != null) notifyTransitions(this, tasks, settings)
+                updateWakeLock(settings?.keepAwake == true, active.isNotEmpty())
+                // 定时闹钟跟核心 scheduled_at + 本地遗留条目对齐
+                if (fetchedTasks != null) {
+                    ScheduleAlarm.scheduleNext(
+                        this, tasks.map { it.scheduledAtMillis }.filter { it > 0 },
+                    )
+                }
 
-                // 定时下载到点添加
-                val due = ScheduledStore.takeDue(this)
+                // 定时下载到点添加（核心没响应时不取，免得取走又加不上丢任务）
+                val due = if (fetchedTasks != null) ScheduledStore.takeDue(this) else emptyList()
                 for (item in due) {
                     val err = CoreApi.add(item.url)
                     toast(if (err == null) "定时下载已开始" else "定时下载添加失败：$err")
                     logLine(this, "定时下载触发 ${item.url} -> ${err ?: "ok"}")
                 }
 
-                // 仅 WiFi / 低电量守护
+                // 仅 WiFi / 低电量守护（低电量按设置百分比真生效）
                 var guardReason: String? = null
                 if (settings != null) {
                     if (settings.wifiOnly && !isOnWifi(this)) {
@@ -96,37 +143,53 @@ class DownloadService : Service() {
                         }
                     }
                 }
+                // 守护名单先清理过期项（任务已删/已完成/已失败的不再管）
+                if (fetchedTasks != null) GuardStore.prune(this, tasks)
+                val guardPaused = GuardStore.ids(this)
                 if (guardReason != null) {
-                    val toPause = active.map { it.id }
+                    // 只暂停没被用户手动接管的；用户手动继续过的（override）不再覆盖
+                    val overrides = GuardStore.overrideIds(this)
+                    val toPause = active.map { it.id }.filter { it !in overrides }
                     if (toPause.isNotEmpty()) {
                         toPause.forEach { CoreApi.taskAction(it, "pause") }
                         GuardStore.add(this, toPause)
                         toast(guardReason)
-                        logLine(this, "守护暂停 $toPause：$guardReason")
+                        logLine(this, "守护暂停 ${toPause.size} 个任务：$guardReason")
                     }
-                } else if (guardPaused.isNotEmpty()) {
-                    // 条件恢复：只继续被守护暂停的（用户自己暂停的不动）
-                    val resumable = tasks.filter { it.id in guardPaused && it.state == "paused" }
-                    resumable.forEach { CoreApi.taskAction(it.id, "resume") }
-                    GuardStore.clear(this)
-                    if (resumable.isNotEmpty()) {
-                        toast("网络/电量已恢复，继续下载 ${resumable.size} 个任务")
-                        logLine(this, "守护恢复 ${resumable.map { it.id }}")
+                } else {
+                    // 条件恢复：清手动接管标记；只继续被守护暂停且仍暂停的
+                    GuardStore.clearOverrides(this)
+                    if (guardPaused.isNotEmpty()) {
+                        val resumable = tasks.filter { it.id in guardPaused && it.state == "paused" }
+                        resumable.forEach { CoreApi.taskAction(it.id, "resume") }
+                        GuardStore.clear(this)
+                        if (resumable.isNotEmpty()) {
+                            toast("网络/电量已恢复，继续下载 ${resumable.size} 个任务")
+                            logLine(this, "守护恢复 ${resumable.size} 个任务")
+                        }
                     }
                 }
 
                 val nowActive = if (guardReason != null) emptyList() else active
+                // 定时任务远在未来时不用常驻，AlarmManager 到点唤醒；临近（2 分钟内）才守着
+                val nextDueAt = listOfNotNull(
+                    scheduled.map { it.atMillis }.minOrNull(),
+                    tasks.map { it.scheduledAtMillis }.filter { it > 0 }.minOrNull(),
+                ).minOrNull()
+                val scheduledSoon = nextDueAt != null &&
+                    nextDueAt - System.currentTimeMillis() <= 2 * 60_000L
                 val keepAlive = nowActive.isNotEmpty() || GuardStore.ids(this).isNotEmpty() ||
-                    scheduled.isNotEmpty() || due.isNotEmpty()
-                val notifyOn = settings?.notifyProgress ?: true
-                if (!notifyOn && GuardStore.ids(this).isEmpty() && scheduled.isEmpty()) {
-                    // 用户关了常驻进度且没有守护/定时待办：服务没必要常驻
-                    break
-                }
+                    scheduledSoon || due.isNotEmpty()
+                // 关常驻进度只影响通知长相，不停服务：完成/失败通知与守护还要靠服务轮询
                 if (keepAlive) {
                     idleRounds = 0
                     val nm = getSystemService(NotificationManager::class.java)
-                    nm?.notify(NOTIF_PROGRESS, progressNotification(tasks, guardReason, scheduled))
+                    val showProgress = settings?.notifyProgress ?: true
+                    nm?.notify(
+                        NOTIF_PROGRESS,
+                        if (showProgress) progressNotification(tasks, guardReason, scheduled)
+                        else buildProgressNotification(this, "BlankDown", "下载中（常驻进度已关，系统保活通知）", -1),
+                    )
                 } else {
                     idleRounds++
                     if (idleRounds >= 2) break // 无下载自动停（连看两轮防抖动）
@@ -137,6 +200,7 @@ class DownloadService : Service() {
             try { Thread.sleep(1000) } catch (e: InterruptedException) { break }
         }
         running = false
+        releaseWakeLock()
         try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (e: Exception) { }
         stopSelf()
     }
@@ -226,12 +290,32 @@ class DownloadService : Service() {
             return builder.build()
         }
 
+        /**
+         * 是否在 WiFi/有线网络上。VPN 不误判：VPN 开着时底层 WiFi 网络仍在 allNetworks 里，
+         * 只要任一网络带 WIFI/ETHERNET 传输就算 WiFi；只看得到 VPN 时按是否计费判断，
+         * 不计费（多半是 WiFi 上的 VPN）不暂停。
+         */
         fun isOnWifi(context: Context): Boolean {
             return try {
                 val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
-                val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                var sawVpnOnly = false
+                var vpnNotMetered = false
+                for (network in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(network) ?: continue
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    ) {
+                        return true
+                    }
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        sawVpnOnly = true
+                        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) {
+                            vpnNotMetered = true
+                        }
+                    }
+                }
+                sawVpnOnly && vpnNotMetered
             } catch (e: Exception) {
                 false
             }
@@ -261,32 +345,110 @@ class DownloadService : Service() {
     }
 }
 
-/** 被仅WiFi/低电量守护暂停的任务 id，持久化，进程被杀重启后也能只恢复这些。 */
+/**
+ * 被仅WiFi/低电量守护暂停的任务 id，持久化，进程被杀重启后也能只恢复这些。
+ * overrideIds：守护期间用户手动继续过的任务，守护不再覆盖，直到条件恢复清掉。
+ * 用户手动暂停/继续任何任务时调 manualTouch，把它从守护名单摘掉。
+ */
 object GuardStore {
     private const val KEY = "guard_paused_ids"
+    private const val KEY_OVERRIDE = "guard_override_ids"
 
-    fun ids(context: Context): Set<Long> {
+    private fun read(context: Context, key: String): Set<Long> {
         val raw = context.getSharedPreferences("blankdown", Context.MODE_PRIVATE)
-            .getString(KEY, "") ?: ""
+            .getString(key, "") ?: ""
         return raw.split(',').mapNotNull { it.trim().toLongOrNull() }.toSet()
     }
 
-    fun add(context: Context, newIds: Collection<Long>) = save(context, ids(context) + newIds)
-
-    fun clear(context: Context) = save(context, emptySet())
-
-    private fun save(context: Context, ids: Set<Long>) {
+    private fun write(context: Context, key: String, ids: Set<Long>) {
         context.getSharedPreferences("blankdown", Context.MODE_PRIVATE).edit()
-            .putString(KEY, ids.joinToString(",")).apply()
+            .putString(key, ids.joinToString(",")).apply()
     }
+
+    fun ids(context: Context): Set<Long> = read(context, KEY)
+
+    fun overrideIds(context: Context): Set<Long> = read(context, KEY_OVERRIDE)
+
+    fun add(context: Context, newIds: Collection<Long>) = write(context, KEY, ids(context) + newIds)
+
+    fun clear(context: Context) = write(context, KEY, emptySet())
+
+    fun clearOverrides(context: Context) = write(context, KEY_OVERRIDE, emptySet())
+
+    /** 用户手动操作任务：守护名单摘掉；若守护条件还不满足时手动继续，记 override 防再暂停。 */
+    fun manualTouch(context: Context, id: Long, resumed: Boolean) {
+        write(context, KEY, ids(context) - id)
+        if (resumed) write(context, KEY_OVERRIDE, overrideIds(context) + id)
+    }
+
+    /** 清理过期守护项：任务不存在/已完成/已失败的摘掉，名单不无限积压。 */
+    fun prune(context: Context, tasks: List<CoreApi.Task>) {
+        val alive = tasks.filter { it.state != "done" && it.state != "error" }
+            .map { it.id }.toSet()
+        val cur = ids(context)
+        val next = cur.intersect(alive)
+        if (next != cur) write(context, KEY, next)
+        val curOv = overrideIds(context)
+        val nextOv = curOv.intersect(alive)
+        if (nextOv != curOv) write(context, KEY_OVERRIDE, nextOv)
+    }
+}
+
+/**
+ * 完成/失败通知去重表（持久化）：记录每个任务上次见到的状态，
+ * 服务轮询与界面共用，避免重复弹、也避免历史任务重启后补弹一堆。
+ * 首次运行只播种不通知；之后新出现且已完成/失败的任务照常通知。
+ */
+object NotifyStateStore {
+    private const val KEY = "notify_last_states"
+    private const val KEY_SEEDED = "notify_seeded"
+
+    fun checkTransitions(
+        context: Context,
+        tasks: List<CoreApi.Task>,
+        notifyComplete: Boolean,
+        notifyError: Boolean,
+    ) {
+        val prefs = context.getSharedPreferences("blankdown", Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY, "") ?: ""
+        val prev = raw.split(';').mapNotNull {
+            val parts = it.split(':')
+            if (parts.size == 2) parts[0].toLongOrNull()?.let { id -> id to parts[1] } else null
+        }.toMap()
+        val seeded = prefs.getBoolean(KEY_SEEDED, false)
+        if (seeded) {
+            for (task in tasks) {
+                val before = prev[task.id]
+                when {
+                    task.state == "done" && before != "done" && notifyComplete ->
+                        notifyTaskEvent(context, task, done = true)
+                    task.state == "error" && before != "error" && notifyError ->
+                        notifyTaskEvent(context, task, done = false)
+                }
+            }
+        }
+        val next = tasks.joinToString(";") { "${it.id}:${it.state}" }
+        prefs.edit().putString(KEY, next).putBoolean(KEY_SEEDED, true).apply()
+    }
+}
+
+/** 服务侧轮询调用：按设置开关发完成/失败通知。 */
+fun notifyTransitions(context: Context, tasks: List<CoreApi.Task>, settings: CoreApi.Settings) {
+    NotifyStateStore.checkTransitions(
+        context, tasks, settings.notifyOnComplete, settings.notifyOnError,
+    )
 }
 
 /** 简单运行日志（导出日志分享用），只记安卓层事件，滚动保留最近约 200KB。 */
 fun logLine(context: Context, msg: String) {
     try {
+        // 日志不记完整链接（可能带签名参数），导出分享时不泄漏
+        val safe = msg
+            .replace(Regex("magnet:\\?[^\\s]+"), "[磁力链接已隐藏]")
+            .replace(Regex("https?://[^\\s]+"), "[链接已隐藏]")
         val f = File(context.filesDir, "blankdown.log")
         val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
-        f.appendText("[$time] $msg\n")
+        f.appendText("[$time] $safe\n")
         if (f.length() > 200_000) {
             val tail = f.readText().takeLast(100_000)
             f.writeText(tail)
@@ -297,6 +459,15 @@ fun logLine(context: Context, msg: String) {
 }
 
 /** 完成/失败通知，提示音和震动按本地开关（渠道按组合分开建，改开关立刻生效）。 */
+/**
+ * 任务通知 ID：与常驻进度（1001）分开区间，完成/失败再分开，
+ * 用任务 id 哈希散开，避免 id 截断/相邻任务互相覆盖。
+ */
+fun notificationIdFor(taskId: Long, done: Boolean): Int {
+    val base = 200_000 + ((taskId * 2654435761L) ushr 16 and 0x3FFFF).toInt()
+    return if (done) base else base + 400_000
+}
+
 fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
     UiPrefs.load(context)
     val sound = UiPrefs.notifySound
@@ -330,8 +501,9 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
         }
         val launch = Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val notifId = notificationIdFor(task.id, done)
         val pending = PendingIntent.getActivity(
-            context, task.id.toInt() + if (done) 0 else 500_000, launch,
+            context, notifId, launch,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val builder = NotificationCompat.Builder(context, channelId)
@@ -350,7 +522,7 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
             if (sound) builder.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION))
             if (vibrate) builder.setVibrate(longArrayOf(0, 200, 100, 200))
         }
-        nm.notify(task.id.toInt() + if (done) 0 else 500_000, builder.build())
+        nm.notify(notifId, builder.build())
     } catch (e: Exception) {
         Toast.makeText(
             context,

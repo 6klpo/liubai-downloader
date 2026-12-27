@@ -5,97 +5,123 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>BlankDown</title>
 <style>
-  :root{ --bg:#eef1f6; --card:#ffffff; --text:#161a22; --muted:#8a92a5; --line:#e6eaf1;
-    --blue:#2563eb; --blue2:#38bdf8; --chip:#eef2f9; --nav:rgba(255,255,255,.88); }
-  body.dark{ --bg:#0d1019; --card:rgba(255,255,255,.07); --text:#e8eaf0; --muted:#8b94a9;
-    --line:rgba(255,255,255,.09); --chip:rgba(255,255,255,.09); --nav:rgba(18,22,36,.88); }
+  :root{ --bg:#f3f4f6; --card:#ffffff; --text:#111318; --muted:#8b9099; --line:#e7e9ed;
+    --blue:#1668ff; --blue2:#38bdf8; --chip:#eef1f6; --nav:rgba(255,255,255,.94); --sel:#e3edff; }
+  body.dark{ --bg:#0d1019; --card:#171c2a; --text:#e8eaf0; --muted:#8b94a9;
+    --line:rgba(255,255,255,.09); --chip:rgba(255,255,255,.09); --nav:rgba(18,22,36,.94); --sel:rgba(37,99,235,.25); }
   *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
   body{font-family:"Microsoft YaHei","PingFang SC",system-ui,sans-serif;background:var(--bg);color:var(--text);
-    min-height:100vh;padding-bottom:104px;transition:background .25s}
-  .wrap{max-width:860px;margin:0 auto;padding:20px 16px}
+    min-height:100vh;padding-bottom:116px;transition:background .25s}
+  .wrap{max-width:860px;margin:0 auto;padding:18px 18px 8px}
   .page{display:none}.page.on{display:block}
-  h1{font-size:30px;font-weight:800;letter-spacing:.5px}
-  .headrow{display:flex;align-items:center;gap:12px}
+  h1{font-size:34px;font-weight:800;letter-spacing:1px}
+  .headrow{display:flex;align-items:center;gap:10px}
   .headrow .sp{flex:1}
-  .iconbtn{width:42px;height:42px;border-radius:50%;border:none;background:var(--card);color:var(--text);
-    font-size:19px;cursor:pointer;box-shadow:0 2px 10px rgba(20,30,60,.08)}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:22px;
-    box-shadow:0 4px 18px rgba(20,30,60,.06)}
-  /* 吞吐卡 */
-  .through{margin-top:16px;padding:20px;background:linear-gradient(135deg,#2563eb,#0284c7);color:#fff;border:none}
-  .through .lab{font-size:12px;opacity:.85;letter-spacing:2px}
-  .through .big{font-size:42px;font-weight:800;line-height:1.15}
-  .through .big small{font-size:17px;font-weight:600;opacity:.9}
-  .through .row{display:flex;gap:22px;margin-top:10px;font-size:13px;flex-wrap:wrap;align-items:center}
-  .through .row b{font-size:15px}
-  .through .pause{margin-left:auto;background:rgba(255,255,255,.2);color:#fff;border:none;border-radius:99px;
-    padding:9px 18px;font-size:13.5px;cursor:pointer}
-  /* 状态标签 */
-  .tabs{display:flex;gap:8px;margin:18px 0 10px;overflow-x:auto;padding-bottom:4px;scrollbar-width:none}
+  .iconbtn{width:46px;height:46px;border-radius:50%;border:1px solid var(--line);background:var(--card);color:var(--text);
+    font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center}
+  .iconbtn svg{width:20px;height:20px}
+  .devicepill{display:inline-flex;align-items:center;gap:7px;margin-top:10px;background:var(--card);
+    border:1px solid var(--line);border-radius:99px;padding:7px 14px;font-size:13.5px}
+  .devicepill .gd{width:9px;height:9px;border-radius:50%;background:#10b981}
+  .devicepill .chev{color:var(--muted);font-size:11px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:28px}
+  /* 吞吐卡：白底大圆角，黑字大速度，右上圆形暂停钮 */
+  .through{position:relative;margin-top:18px;padding:22px 24px 20px;border-radius:34px}
+  .through .lab{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:8px}
+  .through .lab:before{content:"";width:8px;height:8px;border-radius:50%;background:#6b7280}
+  .through .big{font-size:58px;font-weight:800;line-height:1.25;letter-spacing:-1px}
+  .through .big small{font-size:19px;font-weight:600;color:var(--muted);letter-spacing:0;margin-left:6px}
+  .through .row{display:flex;gap:12px;margin-top:8px;font-size:13px;color:var(--muted);flex-wrap:wrap;align-items:center}
+  .through .row b{color:var(--text);font-weight:650}
+  .through .row .sep{opacity:.6}
+  .through .pause{position:absolute;top:20px;right:20px;width:56px;height:56px;border-radius:50%;
+    background:var(--card);border:1px solid var(--line);color:var(--text);font-size:17px;cursor:pointer}
+  /* 状态标签：纯文字 + 计数 + 蓝色下划线 */
+  .tabs{display:flex;gap:26px;margin:24px 2px 0;overflow-x:auto;scrollbar-width:none;border-bottom:1px solid var(--line)}
   .tabs::-webkit-scrollbar{display:none}
-  .tab{flex:none;border:none;cursor:pointer;padding:8px 16px;border-radius:99px;background:var(--chip);
-    color:var(--muted);font-size:13.5px}
-  .tab.on{background:var(--blue);color:#fff;font-weight:700}
-  .cats{display:flex;gap:8px;margin:2px 0 14px;overflow-x:auto;padding-bottom:4px;scrollbar-width:none}
+  .tab{flex:none;border:none;cursor:pointer;padding:0 1px 12px;background:none;color:var(--muted);font-size:16px;position:relative}
+  .tab .n{font-size:12px;margin-left:4px;vertical-align:2px}
+  .tab.on{color:var(--text);font-weight:750}
+  .tab.on .n{color:var(--blue)}
+  .tab.on:after{content:"";position:absolute;left:0;right:14px;bottom:-1px;height:3px;border-radius:3px;background:var(--blue)}
+  .cats{display:flex;gap:10px;margin:16px 0 6px;overflow-x:auto;padding-bottom:4px;scrollbar-width:none}
   .cats::-webkit-scrollbar{display:none}
-  .cat{flex:none;border:1px solid var(--line);cursor:pointer;padding:5px 13px;border-radius:99px;
-    background:var(--card);color:var(--muted);font-size:12.5px}
-  .cat.on{color:var(--blue);border-color:var(--blue);font-weight:700}
-  /* 任务列表 */
-  .tasks{display:flex;flex-direction:column;gap:12px}
-  .task{padding:16px;cursor:pointer}
-  .trow{display:flex;gap:13px;align-items:center}
-  .fic{width:48px;height:48px;border-radius:14px;flex:none;display:flex;align-items:center;justify-content:center;font-size:23px}
+  .cat{flex:none;border:1px solid var(--line);cursor:pointer;padding:9px 16px;border-radius:99px;
+    background:var(--card);color:var(--text);font-size:14px;display:inline-flex;align-items:center;gap:8px}
+  .cat .cd{width:9px;height:9px;border-radius:50%}
+  .cat .n{color:var(--muted);font-size:12.5px}
+  .cat.on{border-color:var(--blue);color:var(--blue);font-weight:700}
+  /* 任务列表：无卡片平铺行 + 分隔线 */
+  .histhead{display:flex;justify-content:space-between;color:var(--muted);font-size:13px;margin:20px 2px 4px}
+  .tasks{display:flex;flex-direction:column}
+  .task{padding:16px 2px;cursor:pointer;border-bottom:1px solid var(--line)}
+  .trow{display:flex;gap:14px;align-items:center}
+  .fic{position:relative;width:54px;height:54px;border-radius:17px;flex:none;display:flex;align-items:center;justify-content:center;
+    font-size:24px;background:var(--card);border:1px solid var(--line)}
+  .fic .bd{position:absolute;top:-4px;right:-4px;width:12px;height:12px;border-radius:50%;border:2.5px solid var(--bg)}
   .tmain{flex:1;min-width:0}
-  .tname{font-size:15px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .tmeta{color:var(--muted);font-size:12.5px;margin-top:3px;display:flex;gap:10px;flex-wrap:wrap}
-  .openbtn{flex:none;border:none;cursor:pointer;background:var(--chip);color:var(--blue);
-    padding:8px 16px;border-radius:99px;font-size:13px;font-weight:650}
-  .bar{height:7px;border-radius:99px;background:var(--chip);margin-top:12px;overflow:hidden}
-  .bar>div{height:100%;border-radius:99px;background:linear-gradient(90deg,var(--blue),var(--blue2));transition:width .5s}
-  .bar.done>div{background:linear-gradient(90deg,#22c55e,#14b8a6)} .bar.error>div{background:#ef4444}
+  .tname{font-size:16.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tmeta{color:var(--muted);font-size:13px;margin-top:4px;display:flex;gap:8px;flex-wrap:wrap}
+  .openbtn{flex:none;width:48px;height:48px;border-radius:50%;cursor:pointer;background:none;
+    border:1.6px solid #c9ced8;color:var(--text);font-size:18px;display:flex;align-items:center;justify-content:center}
+  body.dark .openbtn{border-color:rgba(255,255,255,.3)}
+  .bar{height:8px;border-radius:99px;background:#e2e5ea;margin-top:14px;overflow:hidden}
+  body.dark .bar{background:rgba(255,255,255,.12)}
+  .bar>div{height:100%;border-radius:99px;background:var(--blue);transition:width .5s}
+  .bar.done>div{background:#6b7280} .bar.error>div{background:#ef4444}
   .err{color:#ef4444;font-size:12.5px;margin-top:8px;line-height:1.5}
   .notice{color:#d97706;font-size:12.5px;margin-top:8px;line-height:1.5}
-  .empty{text-align:center;color:var(--muted);padding:48px 16px;font-size:14px;line-height:1.9}
-  .clip{display:none;margin-top:14px;padding:14px 16px;align-items:center;gap:10px;font-size:13.5px}
+  .empty{text-align:center;color:var(--muted);padding:52px 16px;font-size:14px;line-height:1.9}
+  .clip{display:none;margin-top:14px;padding:14px 16px;align-items:center;gap:10px;font-size:13.5px;border-radius:22px}
   .clip .link{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--blue)}
   .clip button{border:none;cursor:pointer;border-radius:99px;padding:8px 16px;font-size:13px;background:var(--blue);color:#fff}
   .clip .ghost{background:var(--chip);color:var(--muted)}
+  #taskSearch{display:none;margin-top:14px}
+  #taskSearch input{width:100%;padding:14px 18px;border-radius:20px;border:1px solid var(--line);
+    background:var(--card);color:var(--text);font-size:15px;outline:none}
   /* 详情 */
-  .back{display:inline-flex;gap:6px;color:var(--blue);font-size:15px;cursor:pointer;padding:2px 0 14px;font-weight:600}
-  .dhead{padding:20px}
-  .dname{font-size:18px;font-weight:750;word-break:break-all;line-height:1.4}
-  .dstate{color:var(--muted);font-size:13px;margin-top:5px}
-  .dpct{font-size:46px;font-weight:800;margin-top:12px}
+  .dtop{display:flex;align-items:center;margin-bottom:18px}
+  .dtop .back{width:46px;height:46px;border-radius:50%;background:var(--card);border:1px solid var(--line);
+    display:flex;align-items:center;justify-content:center;font-size:20px;cursor:pointer;color:var(--text)}
+  .dtop .dt{flex:1;text-align:center;font-size:17px;font-weight:700;margin-right:46px}
+  .dhead{padding:4px 2px 0}
+  .dname{font-size:21px;font-weight:750;word-break:break-all;line-height:1.4}
+  .dstate{color:var(--muted);font-size:13.5px;margin-top:8px}
+  .dpctrow{display:flex;align-items:baseline;justify-content:space-between;margin-top:14px}
+  .dpct{font-size:48px;font-weight:800;letter-spacing:-1px}
   .dpct small{font-size:16px;color:var(--muted);font-weight:600}
-  .dacts{display:flex;gap:10px;margin-top:16px}
-  .dacts button{flex:1;border:none;cursor:pointer;padding:12px 0;border-radius:14px;background:var(--chip);
-    color:var(--text);font-size:13.5px;font-weight:650}
-  .dacts button.pri{background:var(--blue);color:#fff}
-  .dtabs{display:flex;gap:6px;margin:16px 0 12px;background:var(--chip);padding:5px;border-radius:16px}
-  .dtabs button{flex:1;border:none;cursor:pointer;padding:10px 0;border-radius:12px;background:none;color:var(--muted);font-size:14px}
-  .dtabs button.on{background:var(--card);color:var(--text);font-weight:750;box-shadow:0 2px 8px rgba(20,30,60,.1)}
-  .panel{padding:18px}
+  .dsize{color:var(--muted);font-size:14px}
+  .dacts{display:flex;gap:12px;margin-top:18px}
+  .dacts button{flex:1;cursor:pointer;padding:15px 0 12px;border-radius:20px;background:var(--card);
+    border:1px solid var(--line);color:var(--text);font-size:13.5px;font-weight:600;
+    display:flex;flex-direction:column;align-items:center;gap:6px}
+  .dacts button .ai{font-size:20px;line-height:1}
+  .dacts button.pri{background:var(--blue);border-color:var(--blue);color:#fff}
+  .dtabs{display:flex;gap:6px;margin:16px 0 14px;background:var(--card);border:1px solid var(--line);padding:5px;border-radius:22px}
+  .dtabs button{flex:1;border:1.6px solid transparent;cursor:pointer;padding:12px 0;border-radius:17px;background:none;color:var(--muted);font-size:15px}
+  .dtabs button.on{background:var(--card);border-color:var(--line);color:var(--text);font-weight:750;box-shadow:0 2px 8px rgba(20,30,60,.07)}
+  .panel{padding:20px 22px;border-radius:30px}
   .ringwrap{display:flex;align-items:center;gap:20px}
   .legend{font-size:13px;line-height:2;color:var(--muted)}
   .dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:8px}
   .grid4{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px}
-  .gcell{background:var(--chip);border-radius:16px;padding:14px}
+  .gcell{background:var(--chip);border-radius:18px;padding:14px}
   .gcell .gl{font-size:12px;color:var(--muted);letter-spacing:1px}
   .gcell .gv{font-size:20px;font-weight:780;margin-top:4px}
   canvas#chart{width:100%;height:130px;display:block}
-  .kv{display:flex;gap:12px;padding:11px 0;border-bottom:1px solid var(--line);font-size:13.5px}
-  .kv:last-child{border-bottom:none}.kv .k{width:88px;flex:none;color:var(--muted)}
-  .kv .v{flex:1;min-width:0;word-break:break-all}
+  .kv{display:flex;gap:12px;padding:15px 0;border-bottom:1px solid var(--line);font-size:14px;align-items:baseline}
+  .kv:last-child{border-bottom:none}.kv .k{width:76px;flex:none;color:var(--muted)}
+  .kv .v{flex:1;min-width:0;word-break:break-all;text-align:right}
   /* 设置 */
-  .searchbox{display:flex;align-items:center;gap:10px;padding:13px 16px;margin-top:16px;color:var(--muted)}
-  .searchbox input{flex:1;border:none;outline:none;background:none;font-size:15px;color:var(--text)}
-  .sect{font-size:12.5px;color:var(--muted);letter-spacing:2px;margin:22px 4px 10px}
-  .menu{overflow:hidden}
-  .mi{display:flex;align-items:center;gap:13px;padding:15px 16px;cursor:pointer;border-bottom:1px solid var(--line);font-size:15px}
+  .searchbox{display:flex;align-items:center;gap:10px;padding:16px 18px;margin-top:20px;color:var(--muted);border-radius:22px}
+  .searchbox input{flex:1;border:none;outline:none;background:none;font-size:15.5px;color:var(--text)}
+  .sect{font-size:13px;color:var(--muted);margin:26px 4px 12px}
+  .menu{overflow:hidden;border-radius:30px}
+  .mi{display:flex;align-items:center;gap:14px;padding:16px 18px;cursor:pointer;border-bottom:1px solid var(--line);font-size:16px}
   .mi:last-child{border-bottom:none}.mi:active{background:var(--chip)}
-  .mi .ic{width:38px;height:38px;border-radius:12px;flex:none;display:flex;align-items:center;justify-content:center;font-size:18px}
-  .mi .grow{flex:1}.mi .desc{color:var(--muted);font-size:12px;margin-top:2px}
+  .mi .ic{width:46px;height:46px;border-radius:15px;flex:none;display:flex;align-items:center;justify-content:center;
+    font-size:19px;background:var(--card);border:1px solid var(--line)}
+  .mi .grow{flex:1}.mi .desc{color:var(--muted);font-size:13px;margin-top:3px}
   .mi .arr{color:var(--muted);font-size:18px}
   .srow{display:flex;align-items:center;gap:12px;padding:11px 0;flex-wrap:wrap;font-size:14px}
   .srow label{width:110px;color:var(--muted)}
@@ -111,23 +137,23 @@
   .slider:before{content:"";position:absolute;width:21px;height:21px;border-radius:50%;left:3px;top:2.5px;background:#fff;box-shadow:0 1px 5px rgba(0,0,0,.25);transition:.2s}
   .switch input:checked+.slider{background:var(--blue)}
   .switch input:checked+.slider:before{transform:translateX(20px)}
-  /* 底部导航 + 新建 */
-  nav{position:fixed;left:0;right:0;bottom:0;z-index:10;display:flex;justify-content:center;
-    padding:8px 14px calc(10px + env(safe-area-inset-bottom))}
-  nav .bar2{display:flex;gap:2px;width:100%;max-width:600px;padding:7px;border-radius:24px;
+  /* 底部导航：白色胶囊 + 独立蓝色圆钮 */
+  nav{position:fixed;left:0;right:0;bottom:0;z-index:10;display:flex;justify-content:center;gap:14px;
+    padding:8px 18px calc(14px + env(safe-area-inset-bottom));align-items:center}
+  nav .bar2{display:flex;gap:2px;flex:1;max-width:520px;padding:6px;border-radius:99px;
     background:var(--nav);border:1px solid var(--line);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
-    box-shadow:0 12px 36px rgba(20,30,60,.16);align-items:center}
-  nav button.navb{flex:1;background:none;border:none;cursor:pointer;padding:7px 0 5px;border-radius:17px;
-    color:var(--muted);font-size:11.5px;display:flex;flex-direction:column;align-items:center;gap:2px}
-  nav button.navb .ni{font-size:20px;line-height:1.1}
-  nav button.navb.on{background:rgba(37,99,235,.13);color:var(--blue);font-weight:750}
-  #fab{flex:none;width:54px;height:54px;border-radius:50%;border:none;cursor:pointer;margin:0 4px;
-    background:linear-gradient(135deg,#2563eb,#0284c7);color:#fff;font-size:30px;line-height:1;
-    box-shadow:0 8px 22px rgba(37,99,235,.45)}
+    box-shadow:0 10px 30px rgba(20,30,60,.10);align-items:center}
+  nav button.navb{flex:1;background:none;border:none;cursor:pointer;padding:8px 0 6px;border-radius:99px;
+    color:var(--text);font-size:11.5px;display:flex;flex-direction:column;align-items:center;gap:2px}
+  nav button.navb .ni{font-size:21px;line-height:1.1}
+  nav button.navb.on{background:var(--sel);color:var(--blue);font-weight:750}
+  #fab{flex:none;width:64px;height:64px;border-radius:50%;border:none;cursor:pointer;
+    background:var(--blue);color:#fff;font-size:32px;line-height:1;font-weight:300;
+    box-shadow:0 10px 26px rgba(22,104,255,.4)}
   /* 新建弹窗 */
   #sheet{position:fixed;inset:0;z-index:20;display:none;background:rgba(10,14,24,.45)}
   #sheet .box{position:absolute;left:50%;top:16%;transform:translateX(-50%);width:min(92vw,520px);
-    background:var(--card);border-radius:24px;padding:22px;box-shadow:0 24px 60px rgba(0,0,0,.3)}
+    background:var(--card);border-radius:28px;padding:22px;box-shadow:0 24px 60px rgba(0,0,0,.3)}
   #sheet h2{font-size:19px;margin-bottom:6px}
   #sheet input{width:100%;padding:14px 16px;font-size:15px;color:var(--text);background:var(--chip);
     border:1px solid var(--line);border-radius:14px;outline:none;margin-top:12px}
@@ -142,15 +168,18 @@
   <!-- 下载页 -->
   <section class="page on" id="page-down">
     <div class="headrow"><h1>下载</h1><span class="sp"></span>
+      <button class="iconbtn" onclick="toggleTaskSearch()" title="搜索任务"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
       <button class="iconbtn" onclick="toggleDark()" title="切换深色">🌙</button></div>
+    <span class="devicepill"><span class="gd"></span>本机<span class="chev">▾</span></span>
+    <div id="taskSearch"><input id="taskSearchInput" placeholder="搜索任务…" oninput="renderList()"></div>
     <div class="card through">
       <div class="lab">实时吞吐</div>
       <div class="big"><span id="thSpeed">0 B</span><small>/s</small></div>
+      <button class="pause" id="pauseAllBtn" onclick="togglePauseAll()" title="全部暂停/恢复">❚❚</button>
       <div class="row">
-        <span>↑ 上传 <b id="thUp">0 B/s</b></span>
-        <span>活跃 <b id="thActive">0</b></span>
+        <span>↑ <b id="thUp">0 B/s</b></span><span class="sep">·</span>
+        <span>活跃 <b id="thActive">0</b></span><span class="sep">·</span>
         <span>剩余 <b id="thEta">—</b></span>
-        <button class="pause" id="pauseAllBtn" onclick="togglePauseAll()">⏸ 全部暂停</button>
       </div>
     </div>
     <div class="card clip" id="clip">
@@ -164,30 +193,29 @@
 
   <!-- 详情页 -->
   <section class="page" id="page-detail">
-    <span class="back" onclick="showPage('down')">‹ 下载</span>
+    <div class="dtop"><span class="back" onclick="showPage('down')">‹</span><span class="dt">详情</span></div>
     <div id="detailBody"></div>
   </section>
 
   <!-- 设置页 -->
   <section class="page" id="page-set">
     <h1>设置</h1>
-    <div class="card searchbox">🔍<input id="setSearch" placeholder="搜索设置" oninput="filterSettings(this.value)"></div>
+    <div class="card searchbox"><input id="setSearch" placeholder="搜索设置…" oninput="filterSettings(this.value)"><span>⌕</span></div>
     <div id="setMenu"></div>
   </section>
 
   <!-- 设置子页 -->
   <section class="page" id="page-setsub">
-    <span class="back" onclick="showPage('set')">‹ 设置</span>
+    <div class="dtop"><span class="back" onclick="showPage('set')">‹</span><span class="dt">设置</span></div>
     <h1 id="subTitle" style="font-size:24px;margin-bottom:14px"></h1>
     <div class="card panel" id="subBody" style="padding:18px"></div>
   </section>
 </div>
 
 <nav><div class="bar2">
-  <button class="navb on" id="nav-down" onclick="showPage('down')"><span class="ni">⬇️</span>下载</button>
-  <button class="navb" id="nav-set" onclick="showPage('set')"><span class="ni">⚙️</span>设置</button>
-  <button id="fab" onclick="openSheet()" title="新建下载">+</button>
-</div></nav>
+  <button class="navb on" id="nav-down" onclick="showPage('down')"><span class="ni">↓</span>下载</button>
+  <button class="navb" id="nav-set" onclick="showPage('set')"><span class="ni">⚙</span>设置</button>
+</div><button id="fab" onclick="openSheet()" title="新建下载">+</button></nav>
 
 <div id="sheet" onclick="if(event.target===this)closeSheet()">
   <div class="box">
@@ -208,14 +236,17 @@ function fmtEta(s){if(!s)return'—';if(s<60)return s+' 秒';if(s<3600)return Ma
 function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function catOf(name){
   const e=(name.split('.').pop()||'').toLowerCase();
-  if(['mp4','mkv','avi','mov','webm','flv','wmv'].includes(e))return['视频','🎬','rgba(239,68,68,.14)'];
-  if(['mp3','flac','wav','aac','ogg','m4a'].includes(e))return['音频','🎵','rgba(168,85,247,.14)'];
-  if(['jpg','jpeg','png','gif','webp','bmp','svg'].includes(e))return['图片','🖼','rgba(34,197,94,.14)'];
-  if(['pdf','doc','docx','xls','xlsx','ppt','pptx','txt','md'].includes(e))return['文档','📄','rgba(245,158,11,.16)'];
-  if(['zip','rar','7z','tar','gz','xz','iso'].includes(e))return['压缩包','🗜','rgba(14,165,233,.15)'];
-  if(['exe','apk','msi','dmg','deb','appimage'].includes(e))return['程序','📦','rgba(37,99,235,.14)'];
-  return['其他','📁','rgba(138,146,165,.16)'];
+  if(['mp4','mkv','avi','mov','webm','flv','wmv'].includes(e))return['视频','🎬','#ef4444'];
+  if(['mp3','flac','wav','aac','ogg','m4a'].includes(e))return['音频','🎵','#a855f7'];
+  if(['jpg','jpeg','png','gif','webp','bmp','svg'].includes(e))return['图片','🖼','#22c55e'];
+  if(['pdf','doc','docx','xls','xlsx','ppt','pptx','txt','md'].includes(e))return['文档','📄','#f59e0b'];
+  if(['zip','rar','7z','tar','gz','xz','iso'].includes(e))return['压缩包','🗜','#b58900'];
+  if(['exe','apk','msi','dmg','deb','appimage'].includes(e))return['程序','📦','#d97706'];
+  return['其他','📁','#8a92a5'];
 }
+const _bdToken=new URLSearchParams(location.search).get('token')||'';
+const _bdFetch=window.fetch.bind(window);
+window.fetch=(u,o={})=>{o.headers=Object.assign({},o.headers,_bdToken?{'X-BlankDown-Token':_bdToken}:{});return _bdFetch(u,o);};
 function showPage(p){
   document.querySelectorAll('.page').forEach(el=>el.classList.remove('on'));
   $('page-'+p).classList.add('on');
@@ -224,8 +255,11 @@ function showPage(p){
   window.scrollTo(0,0);
   if(p==='detail')renderDetail();
 }
-function toggleDark(){document.body.classList.toggle('dark');try{localStorage.setItem('bd-dark',document.body.classList.contains('dark')?'1':'')}catch(e){}}
+function syncShell(){try{if(window.Android&&Android.setDark)Android.setDark(document.body.classList.contains('dark'));}catch(e){}}
+function toggleDark(){document.body.classList.toggle('dark');try{localStorage.setItem('bd-dark',document.body.classList.contains('dark')?'1':'')}catch(e){}syncShell();}
 try{if(localStorage.getItem('bd-dark'))document.body.classList.add('dark');}catch(e){}
+syncShell();
+function toggleTaskSearch(){const el=$('taskSearch');const on=el.style.display!=='block';el.style.display=on?'block':'none';if(on)$('taskSearchInput').focus();else{$('taskSearchInput').value='';renderList();}}
 function openSheet(){$('sheet').style.display='block';setTimeout(()=>$('link').focus(),50);}
 function closeSheet(){$('sheet').style.display='none';}
 async function addTask(){
@@ -260,27 +294,30 @@ function matchState(t,f){
 function renderTabs(){
   $('stateTabs').innerHTML=stateTabsDef.map(([f,label])=>{
     const n=allTasks.filter(t=>matchState(t,f)).length;
-    return '<button class="tab '+(stateFilter===f?'on':'')+'" onclick="stateFilter=\''+f+'\';renderList()">'+label+' '+n+'</button>';
+    return '<button class="tab '+(stateFilter===f?'on':'')+'" onclick="stateFilter=\''+f+'\';renderList()">'+label+'<span class="n">'+n+'</span></button>';
   }).join('');
-  const cats=['全部',...new Set(allTasks.map(t=>catOf(t.name)[0]))];
-  $('catTabs').innerHTML=cats.map(c=>'<button class="cat '+((catFilter===c||(c==='全部'&&catFilter==='all'))?'on':'')
-    +'" onclick="catFilter=\''+(c==='全部'?'all':c)+'\';renderList()">'+c+'</button>').join('');
+  const catNames=[...new Set(allTasks.map(t=>catOf(t.name)[0]))];
+  $('catTabs').innerHTML=catNames.map(c=>{
+    const col=catOf('x.'+({视频:'mp4',音频:'mp3',图片:'jpg',文档:'pdf',压缩包:'zip',程序:'apk'}[c]||'bin'))[2];
+    const n=allTasks.filter(t=>catOf(t.name)[0]===c).length;
+    return '<button class="cat '+(catFilter===c?'on':'')+'" onclick="catFilter=(catFilter===\''+c+'\'?\'all\':\''+c+'\');renderList()"><span class="cd" style="background:'+col+'"></span>'+c+'<span class="n">'+n+'</span></button>';
+  }).join('');
 }
 function taskCard(t){
   const pct=t.total?Math.min(100,t.downloaded/t.total*100):0;
   const [cat,icon,bg]=catOf(t.name);
   const proto=t.kind==='torrent'?'BitTorrent':'HTTP';
-  let meta='<span>'+fmtSize(t.total||t.downloaded)+'</span><span>'+proto+'</span><span>'+cat+'</span>';
+  let meta='<span>'+fmtSize(t.total||t.downloaded)+'</span><span>·</span><span>'+proto+'</span>';
   if(t.state==='downloading')meta+='<span style="color:var(--blue);font-weight:650">'+fmtSize(t.speed)+'/s · '+pct.toFixed(1)+'%</span>';
   else meta+='<span>'+stateName[t.state]+(t.total?' · '+pct.toFixed(0)+'%':' · 大小确认中…')+'</span>';
   if(t.kind==='http'&&t.segments)meta+='<span>'+t.segments+' 段</span>';
   const right=t.state==='done'
-    ?'<button class="openbtn" onclick="event.stopPropagation();openDetail('+t.id+')">打开</button>'
+    ?'<button class="openbtn" title="打开" onclick="event.stopPropagation();openDetail('+t.id+')">↗</button>'
     :(t.state==='downloading'||t.state==='probing'
-      ?'<button class="openbtn" onclick="act(event,'+t.id+',\'pause\')">暂停</button>'
-      :'<button class="openbtn" onclick="act(event,'+t.id+',\'resume\')">继续</button>');
-  return '<div class="card task" onclick="openDetail('+t.id+')"><div class="trow">'
-    +'<div class="fic" style="background:'+bg+'">'+icon+'</div>'
+      ?'<button class="openbtn" title="暂停" onclick="act(event,'+t.id+',\'pause\')">❚❚</button>'
+      :'<button class="openbtn" title="继续" onclick="act(event,'+t.id+',\'resume\')">▶</button>');
+  return '<div class="task" onclick="openDetail('+t.id+')"><div class="trow">'
+    +'<div class="fic">'+icon+'<span class="bd" style="background:'+bg+'"></span></div>'
     +'<div class="tmain"><div class="tname">'+esc(t.name)+'</div><div class="tmeta">'+meta+'</div></div>'+right+'</div>'
     +(t.state!=='done'?'<div class="bar '+(t.state==='error'?'error':'')+'"><div style="width:'+pct+'%"></div></div>':'')
     +(t.error?'<div class="err">'+esc(t.error)+'</div>':'')
@@ -288,9 +325,11 @@ function taskCard(t){
 }
 function renderList(){
   renderTabs();
-  const list=allTasks.filter(t=>matchState(t,stateFilter)&&(catFilter==='all'||catOf(t.name)[0]===catFilter)).slice().reverse();
-  $('taskList').innerHTML=list.length?list.map(taskCard).join('')
-    :'<div class="card empty">这里还没有任务<br>点右下角 + 新建下载，或复制一个下载链接试试</div>';
+  const q=($('taskSearchInput')?$('taskSearchInput').value.trim().toLowerCase():'');
+  const list=allTasks.filter(t=>matchState(t,stateFilter)&&(catFilter==='all'||catOf(t.name)[0]===catFilter)&&(!q||t.name.toLowerCase().includes(q))).slice().reverse();
+  $('taskList').innerHTML=list.length
+    ?'<div class="histhead"><span>'+(stateFilter==='done'?'历史':'任务')+'</span><span>'+list.length+' 个任务</span></div>'+list.map(taskCard).join('')
+    :'<div class="empty">这里还没有任务<br>点右下角 + 新建下载，或复制一个下载链接试试</div>';
   const speed=allTasks.reduce((s,t)=>s+(t.state==='downloading'?(t.speed||0):0),0);
   const up=allTasks.reduce((s,t)=>s+(t.up_speed||0),0);
   const active=allTasks.filter(t=>t.state==='downloading'||t.state==='probing').length;
@@ -300,7 +339,7 @@ function renderList(){
   $('thUp').textContent=fmtSize(up)+'/s';
   $('thActive').textContent=active;
   $('thEta').textContent=speed>0&&remain>0?fmtEta(Math.round(remain/speed)):'—';
-  $('pauseAllBtn').textContent=active?'⏸ 全部暂停':'▶ 全部恢复';
+  $('pauseAllBtn').textContent=active?'❚❚':'▶';
 }
 
 /* 详情 */
@@ -343,19 +382,19 @@ function renderDetail(){
       +'</div>';
   }
   const mainBtn=t.state==='downloading'||t.state==='probing'
-    ?'<button class="pri" onclick="act(event,'+t.id+',\'pause\')">暂停</button>'
-    :t.state==='done'?'<button class="pri" onclick="alert(\'文件在：'+esc(t.path||'下载文件夹')+'\')">打开文件</button>'
-    :'<button class="pri" onclick="act(event,'+t.id+',\'resume\')">继续</button>';
-  $('detailBody').innerHTML='<div class="card dhead"><div class="dname">'+esc(t.name)+'</div>'
-    +'<div class="dstate">'+stateName[t.state]+(t.state==='downloading'&&t.eta?' · 剩余 '+fmtEta(t.eta):'')+'</div>'
-    +'<div class="bar '+(t.state==='done'?'done':t.state==='error'?'error':'')+'"><div style="width:'+pct+'%"></div></div>'
-    +'<div class="dpct">'+pct.toFixed(1)+'<small> % · '+fmtSize(t.downloaded)+(t.total?' / '+fmtSize(t.total):'')+'</small></div>'
+    ?'<button class="pri" onclick="act(event,'+t.id+',\'pause\')"><span class="ai">❚❚</span>暂停</button>'
+    :t.state==='done'?'<button class="pri" onclick="alert(\'文件在：'+esc(t.path||'下载文件夹')+'\')"><span class="ai">↗</span>打开文件</button>'
+    :'<button class="pri" onclick="act(event,'+t.id+',\'resume\')"><span class="ai">▶</span>继续</button>';
+  $('detailBody').innerHTML='<div class="dhead"><div class="dname">'+esc(t.name)+'</div>'
+    +'<div class="dstate">● '+stateName[t.state]+' · '+fmtSize(t.total||t.downloaded)+' · '+(t.kind==='torrent'?'BitTorrent':'HTTP')+(t.state==='downloading'&&t.eta?' · 剩余 '+fmtEta(t.eta):'')+'</div>'
+    +'<div class="bar '+(t.state==='done'?'done':t.state==='error'?'error':'')+'" style="height:10px;margin-top:18px"><div style="width:'+pct+'%"></div></div>'
+    +'<div class="dpctrow"><span class="dpct">'+pct.toFixed(1)+'<small> %</small></span><span class="dsize">'+fmtSize(t.downloaded)+(t.total?' / '+fmtSize(t.total):'')+'</span></div>'
     +(t.error?'<div class="err">'+esc(t.error)+'</div>':'')
     +(t.notice?'<div class="notice">'+esc(t.notice)+'</div>':'')
     +'<div class="dacts">'+mainBtn
-    +'<button onclick="alert(\'保存位置：'+esc(t.path||'见高级页')+'\')">文件夹</button>'
-    +'<button onclick="shareTask()">分享</button>'
-    +'<button onclick="if(confirm(\'删除这个任务？\')){act(event,'+t.id+',\'delete\');showPage(\'down\')}">删除</button></div></div>'
+    +'<button onclick="alert(\'保存位置：'+esc(t.path||'见高级页')+'\')"><span class="ai">🗀</span>文件夹</button>'
+    +'<button onclick="shareTask()"><span class="ai">⤴</span>分享</button>'
+    +'<button onclick="if(confirm(\'删除这个任务？\')){act(event,'+t.id+',\'delete\');showPage(\'down\')}"><span class="ai">···</span>更多</button></div></div>'
     +'<div class="dtabs">'+[['normal','常规'],['speed','速度'],['adv','高级']].map(([k,l])=>
       '<button class="'+(detailTab===k?'on':'')+'" onclick="detailTab=\''+k+'\';renderDetail()">'+l+'</button>').join('')+'</div>'
     +body;
@@ -381,12 +420,12 @@ function drawChart(hist){
 /* 设置 */
 let settingsCache=null;
 const setGroups=[
-  ['通用',[['appearance','🎨','rgba(168,85,247,.15)','外观','浅色 / 深色'],
-           ['about','ℹ️','rgba(37,99,235,.14)','关于 BlankDown','版本 0.1.1 · AGPL-3.0']]],
-  ['下载',[['dl','⚡','rgba(37,99,235,.14)','下载设置','线程数、动态分段'],
-           ['cat','🗂','rgba(34,197,94,.14)','分类与识别','自动分类、剪贴板识别'],
-           ['store','💾','rgba(245,158,11,.16)','存储','下载文件夹']]],
-  ['BitTorrent',[['bt','🧲','rgba(239,68,68,.13)','种子 / 磁力','做种说明']]],
+  ['通用',[['appearance','◐','','外观','浅色 / 深色'],
+           ['about','ℹ️','','关于 BlankDown','版本 0.1.2 · AGPL-3.0']]],
+  ['下载',[['dl','⚡','','下载设置','线程数、动态分段'],
+           ['cat','🗂','','分类与识别','自动分类、剪贴板识别'],
+           ['store','💾','','存储','下载文件夹']]],
+  ['BitTorrent',[['bt','🧲','','种子 / 磁力','做种说明']]],
 ];
 function renderSetMenu(filter=''){
   $('setMenu').innerHTML=setGroups.map(([g,items])=>{
@@ -412,7 +451,7 @@ async function openSub(key,title){
   else if(key==='appearance')html='<div class="srow"><label>深色模式</label><span class="switch"><input type="checkbox" id="darkcb" '+(document.body.classList.contains('dark')?'checked':'')+'><span class="slider" onclick="toggleCb(\'darkcb\');toggleDark()"></span></span><span class="hint">浅色大圆角 / 深色毛玻璃，随时切换</span></div>';
   else if(key==='bt')html='<div class="hint" style="font-size:13.5px">磁力链接和 .torrent 文件链接都能下，基于开源库 librqbit。下完会自动做种（上传分享），不想做种在任务详情里暂停或删除。安卓版不支持 HTTPS tracker，DHT / HTTP tracker 可用。</div>';
   else if(key==='about')html='<div class="kv"><span class="k">名称</span><span class="v">BlankDown（留白下载器）</span></div>'
-    +'<div class="kv"><span class="k">版本</span><span class="v">0.1.1（测试版）</span></div>'
+    +'<div class="kv"><span class="k">版本</span><span class="v">0.1.2（测试版）</span></div>'
     +'<div class="kv"><span class="k">功能</span><span class="v">直链多线程动态分段 + 断点续传；种子/磁力；剪贴板识别；自动分类；浏览器智能接管扩展</span></div>'
     +'<div class="kv"><span class="k">开源</span><span class="v">github.com/6klpo/liubai-downloader · AGPL-3.0</span></div>';
   $('subBody').innerHTML=html;
