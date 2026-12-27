@@ -71,3 +71,19 @@
 - librqbit 8.1 无连接数上限接口（SessionOptions/PeerConnectionOptions 只有超时与初始化并发），不要加假开关；种子单任务限速运行时改不了，下次入引擎生效；DHT/Tracker 改设置需新会话。
 - 前台服务 dataSync 类型需 FOREGROUND_SERVICE + FOREGROUND_SERVICE_DATA_SYNC 权限；安卓 14+ dataSync 有时长限制，超长下载待真机看。
 - SHA-256 自写实现（无新依赖），有标准向量测试。
+
+## v0.2.7 备注
+- Tracker 更新两源并行竞速（jsDelivr+GitHub，单源连接5s总15s），界面该接口 readTimeout 60s 并区分拉取超时/核心没响应。
+- 智能分段去封顶：初始 min(线程,大小/256KB)，desired 不再被段数封顶，+1 备用 worker 偷段/慢段救援；爬坡滑动平均。
+- 停滞 10s、429/503 并发减半记域名上限24h、慢段救援（<中位数40%且拖尾>10s）、尾段64KB拆分。
+- UA 测速选最快可选开关默认关（5标识并行256KB，记住7天，小文件<8MB不测）。
+- 全功能真测发现暂停/继续竞态：调度循环暂停后继续 respawn worker、状态迟迟不变、收尾中点继续被丢。修：暂停立刻标 Paused、调度循环暂停即停派工、resume_pending 收尾后重跑。
+- 本地真测注意：核心跟随系统代理环境变量，测 127.0.0.1 必须清 *_PROXY 否则本地地址被代理劫持超时。
+
+## v0.2.8 备注
+- 智能分段活跃连接保底 8 条：floor=min(8,线程上限)，初始放行改保底数（旧 min(threads,4)）；
+  平台期/掉速回收不低于保底，涨速仍按 +一半节奏爬上限；+1 备用 worker 偷段保留，活跃显示 8~9 正常。
+- 例外：429/503 域名 conn_cap 压保底（min(floor,conn_cap)）；重试报错可临时降，错误消失后
+  smart_next_allowed 无条件托回保底（平台期/零速也托回），不会永久停低位；无 Range 单连接；
+  尾段剩余切不出段自然减少。
+- 逻辑抽 smart_floor/smart_next_allowed 并有单元测试覆盖上限32→8、上限4→4、conn_cap3→3、报错降与恢复托回。

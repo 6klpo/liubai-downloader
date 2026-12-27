@@ -176,7 +176,7 @@ fun SettingsScreen(
             "导出/恢复任务与设置 · 清理已完成记录",
             BdIcons.File,
         ),
-        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.6 · AGPL-3.0", BdIcons.Search),
+        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.8 · AGPL-3.0", BdIcons.Search),
     ).filter {
         query.isBlank() || it.title.contains(query) || it.subtitle.contains(query) || it.group.contains(query)
     }
@@ -582,7 +582,7 @@ private fun AppearancePage(
 private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: (CoreApi.Settings) -> Unit) {
     Text("分段模式", color = pal.text, fontWeight = FontWeight.SemiBold)
     val segmentModes = listOf(
-        Triple("smart", "智能分段（推荐）", "按文件大小和速度自适应增减连接，涨速才加连接、不涨就回收，省电也稳。"),
+        Triple("smart", "智能分段（推荐）", "至少保持 8 条连接同时下（连接上限更低时按上限），速度涨了再往上加到上限；服务器限流或报错时会临时减少，恢复后自动回到 8 条。"),
         Triple("max", "极速分段", "尽量切最多段抢速度，保留最小段长；代价是连接多、更费电，服务器可能限流。"),
         Triple("fixed", "固定分段", "每个文件固定切成你选的段数；段数太高对小文件没用，还可能被服务器拒绝。"),
     )
@@ -718,6 +718,14 @@ private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSetting
                 }
             }
         }
+    }
+    SwitchRow(
+        pal, "测速选最快",
+        "打开后智能适配时把 5 个标识并行各拉一小段测速，选最快的记住这个站点 7 天；" +
+            "代价是多耗一点流量、个别站点可能被连发请求惹毛限流。小文件不测。",
+        settings.uaSpeedTest,
+    ) {
+        onSettingsChange(settings.copy(uaSpeedTest = it))
     }
     if (settings.userAgent == "custom") {
         var uaText by remember(settings.userAgentCustom) { mutableStateOf(settings.userAgentCustom) }
@@ -1456,7 +1464,7 @@ private fun BackupPage(
 private fun AboutPage(pal: Pal) {
     val context = LocalContext.current
     Text("BlankDown", color = pal.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-    Text("版本 0.2.6（测试版）", color = pal.sub, fontSize = 13.sp)
+    Text("版本 0.2.8（测试版）", color = pal.sub, fontSize = 13.sp)
     InfoLine(pal, "开发者", "留白（6klpo）")
     InfoLine(pal, "许可证", "AGPL-3.0")
     Text("项目地址", color = pal.sub, fontSize = 12.sp)

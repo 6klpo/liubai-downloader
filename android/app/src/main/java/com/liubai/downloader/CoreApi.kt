@@ -186,6 +186,8 @@ object CoreApi {
         val segmentMode: String = "smart",
         /** 固定分段时的段数 1..128。 */
         val fixedSegments: Int = 8,
+        /** 测速选最快（智能标识时并行测 5 个选最快），默认关。 */
+        val uaSpeedTest: Boolean = false,
     )
 
     fun categoryOf(filename: String): String {
@@ -208,25 +210,27 @@ object CoreApi {
     }
 
     /** 返回 (HTTP 状态码, 正文)；连不上返回 null。404 等错误码也返回，方便调用方判断接口存不存在。 */
-    private fun requestRaw(method: String, path: String, body: JSONObject? = null): Pair<Int, String>? {
-        val first = requestOnce(method, path, body, token())
+    private fun requestRaw(
+        method: String, path: String, body: JSONObject? = null, readTimeoutMs: Int = 8000,
+    ): Pair<Int, String>? {
+        val first = requestOnce(method, path, body, token(), readTimeoutMs)
         // 令牌过期/核心重启换了令牌：清缓存重读文件再试一次
         if (first != null && (first.first == 401 || first.first == 403)) {
             invalidateToken()
-            val retry = requestOnce(method, path, body, token())
+            val retry = requestOnce(method, path, body, token(), readTimeoutMs)
             if (retry != null) return retry
         }
         return first
     }
 
     private fun requestOnce(
-        method: String, path: String, body: JSONObject?, tok: String?,
+        method: String, path: String, body: JSONObject?, tok: String?, readTimeoutMs: Int = 8000,
     ): Pair<Int, String>? {
         return try {
             val conn = URL(base() + path).openConnection() as HttpURLConnection
             conn.requestMethod = method
             conn.connectTimeout = 3000
-            conn.readTimeout = 8000
+            conn.readTimeout = readTimeoutMs
             if (!tok.isNullOrEmpty()) conn.setRequestProperty("X-BlankDown-Token", tok)
             if (body != null) {
                 conn.doOutput = true
@@ -532,6 +536,7 @@ object CoreApi {
                 segmentMode = o.optString("segment_mode", "smart")
                     .takeIf { it in listOf("smart", "max", "fixed") } ?: "smart",
                 fixedSegments = o.optInt("fixed_segments", 8).coerceIn(1, 128),
+                uaSpeedTest = o.optBoolean("ua_speed_test", false),
             )
         } catch (e: Exception) {
             null
@@ -590,6 +595,7 @@ object CoreApi {
             .put("low_battery_percent", s.lowBatteryPercent.coerceIn(0, 100))
             .put("segment_mode", s.segmentMode)
             .put("fixed_segments", s.fixedSegments.coerceIn(1, 128))
+            .put("ua_speed_test", s.uaSpeedTest)
         val text = request("POST", "/api/settings", body)
             ?: return "下载核心没响应，设置可能没保存。"
         return try {
@@ -603,8 +609,13 @@ object CoreApi {
      * 返回 (给用户看的结果, 更新后的 tracker 文本或 null)；核心回了列表就带回来刷新界面。
      */
     fun updateTrackers(): Pair<String, String?> {
-        val (code, text) = requestRaw("POST", "/api/trackers/update", JSONObject())
-            ?: return "下载核心没响应，Tracker 没更新。" to null
+        // 拉公开列表要走外网，单独给 60 秒；超时后先探核心活没活，文案分清
+        val (code, text) = requestRaw("POST", "/api/trackers/update", JSONObject(), readTimeoutMs = 60000)
+            ?: return if (request("GET", "/api/tasks") != null) {
+                "拉取 Tracker 列表超时（来源太慢），下载核心正常，稍后再点一次。" to null
+            } else {
+                "下载核心没响应，Tracker 没更新。" to null
+            }
         if (code !in 200..299) return "Tracker 更新失败（核心返回 $code），稍后再试。" to null
         return try {
             val o = JSONObject(text)
