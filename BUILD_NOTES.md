@@ -1,5 +1,24 @@
 # BlankDown 构建笔记（踩过的坑，防重犯）
 
+## 发版前必测（用户 2026-12-27 立规矩，试不过不交付）
+构建成功 ≠ 能用。每次交付/发版前必须真试并留证据：
+1. 本地起核心服务（`LIUBAI_DATA_DIR=/tmp/... ./target/debug/liubai-downloader --no-open`，
+   注意清掉 http_proxy/ALL_PROXY 等环境代理，否则回环下载被代理吞）。
+2. 带 token curl 测 `/api/tasks`（无 token 应 401、带 token 200）。
+3. `/api/add` 真加一个小文件下载，轮询 `/api/tasks` 确认进度到完成、文件 cmp 一致。
+4. 能用安卓模拟器就装 APK 点开加链接测；不能就明说没测到哪一层。
+只做 cargo test + 构建 + 符号对照不算试过（v0.2.5 就这么翻的车）。
+
+## 自死锁事故（v0.2.4/v0.2.5 核心没响应）
+- `snapshot_saved_tasks` 组装 SavedTask 时同一表达式里对 `t.path` 锁了两次
+  （path 字段 + part_path 字段）。临时 MutexGuard 活到整个结构体表达式结束，
+  第二次 lock 永远等自己 → 加任务卡死在 save_tasks，界面报「下载核心没响应」，
+  4 个处理线程逐个被占满后整个核心假死（Tracker 先点还能用、点完加任务就死）。
+- 修法：组装前先把锁字段克隆成局部变量。task_json 同理预绑定。
+- 回归测试 `snapshot_saved_tasks_no_self_deadlock`。
+- 顺带修：无 Range 服务器下满后重试 pos>=total 直接算完成，不再报错空转；
+  17890 被占时核心随机端口并写 core-port.txt，安卓侧跟随读。
+
 ## 安卓核心 .so 交叉编译
 - 命令：`cargo build --release --lib --target aarch64-linux-android`，产物拷到 `android/app/src/main/jniLibs/arm64-v8a/`。
 - **错误**：`cc-rs: failed to find tool "aarch64-linux-android-clang"`。

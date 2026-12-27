@@ -123,7 +123,6 @@ object CoreBootstrap {
         if (started) return startError == null
         synchronized(this) {
             if (started) return startError == null
-            started = true // 先占位：失败也不在同一进程反复重试刷屏
             return try {
                 val downloadDir = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
@@ -134,6 +133,7 @@ object CoreBootstrap {
                 // 它只传路径字符串给 Rust，不依赖 Activity 生命周期。
                 val host = (context as? MainActivity) ?: MainActivity()
                 host.nativeStart(context.filesDir.absolutePath, downloadDir.absolutePath)
+                started = true // 成功才占位：失败下次进界面/服务拉起时还能重试
                 startError = null
                 true
             } catch (e: Throwable) {

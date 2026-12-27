@@ -1035,10 +1035,16 @@ fn snapshot_saved_tasks() -> Vec<SavedTask> {
     let app = app();
     let tasks = app.tasks.lock().unwrap();
     tasks.iter().map(|e| match &e.kind {
-        TaskKind::Http(t) => SavedTask {
+        TaskKind::Http(t) => {
+            // 先把 path 克隆出来再组装：同一表达式里对 t.path 锁两次会自死锁
+            // （临时 MutexGuard 活到整个结构体表达式结束，part_path 再锁就永远等自己）。
+            // v0.2.4 加 part_path 时踩中：加任务卡死在 save_tasks，界面报核心没响应。
+            let path = t.path.lock().unwrap().clone();
+            let part_path = path.as_ref().map(|p| t.part_file(p).to_string_lossy().into_owned());
+            SavedTask {
             id: e.id, kind: "http".into(), url: t.url.clone(), headers: t.headers.clone(),
             name: t.name.lock().unwrap().clone(),
-            path: t.path.lock().unwrap().as_ref().map(|p| p.to_string_lossy().into_owned()),
+            path: path.as_ref().map(|p| p.to_string_lossy().into_owned()),
             total: t.total.load(Ordering::SeqCst),
             downloaded: t.downloaded.load(Ordering::SeqCst),
             state: *t.state.lock().unwrap(),
@@ -1055,8 +1061,9 @@ fn snapshot_saved_tasks() -> Vec<SavedTask> {
             auto_retry_count: t.auto_retry_count.load(Ordering::SeqCst),
             expected_sha256: t.expected_sha256.lock().unwrap().clone(),
             category: t.category.lock().unwrap().clone(),
-            part_path: t.path.lock().unwrap().as_ref().map(|p| t.part_file(p).to_string_lossy().into_owned()),
-        },
+            part_path,
+            }
+        }
         TaskKind::Torrent(t) => {
             let (mut dl, mut tot) = (t.cached_downloaded.load(Ordering::SeqCst), t.cached_total.load(Ordering::SeqCst));
             if let Some(h) = t.handle.lock().unwrap().as_ref() {
@@ -2307,6 +2314,13 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment) -
             task.clear_error(); // 单段下满清红字
             return true;
         }
+        // 单段未知终点（end=MAX）但已下到总大小：算完成，别再发请求空转
+        let total_now = task.total.load(Ordering::SeqCst);
+        if end == u64::MAX && total_now > 0 && pos >= total_now {
+            seg.end.store(pos, Ordering::SeqCst);
+            task.clear_error();
+            return true;
+        }
         let range_mode = task.range_mode.load(Ordering::SeqCst);
         let range_requested = range_mode || pos > 0;
         let (ua_key, ua) = &candidates[ua_idx.min(candidates.len() - 1)];
@@ -2359,6 +2373,12 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment) -
             }
         } else if status == 200 {
             if range_requested && pos > 0 {
+                // 已下满（pos 到总大小）又被重试拉起：直接算完成，不再报错空转
+                let total = task.total.load(Ordering::SeqCst);
+                if total > 0 && pos >= total {
+                    task.clear_error();
+                    return true;
+                }
                 // 服务器忽略 Range 返回整文件：跳过已下字节取本段，绝不把整文件写进段中间
                 if content_length.map(|cl| cl <= pos).unwrap_or(false) {
                     fail_or_retry!("服务器忽略分段请求且返回内容比已下部分还短".to_string());
@@ -2487,6 +2507,16 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment) -
         if seg.remaining() == 0 {
             task.clear_error();
             return true;
+        }
+        // 干净收尾且已下满总大小（单段服务器常见）：直接完成
+        if clean_eof && read_error.is_none() {
+            let total_now = task.total.load(Ordering::SeqCst);
+            let pos_now = seg.start + seg.done.load(Ordering::SeqCst);
+            if total_now > 0 && pos_now >= total_now && seg.end.load(Ordering::SeqCst) == u64::MAX {
+                seg.end.store(pos_now, Ordering::SeqCst);
+                task.clear_error();
+                return true;
+            }
         }
         // 未知总大小的单段：只有干净收尾且字节数对得上 Content-Length 才算下完
         if !range_mode && task.total.load(Ordering::SeqCst) == 0 {
@@ -3845,30 +3875,47 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
                 }
                 if state == TaskState::Downloading { s.2 } else { 0.0 }
             };
+            // 同 snapshot：锁先克隆再组装，避免同一表达式重复锁同一把锁自死锁
+            let name = t.name.lock().unwrap().clone();
+            let path = t.path.lock().unwrap().as_ref().map(|p| p.to_string_lossy().into_owned());
+            let notice = t.notice.lock().unwrap().clone();
+            let save_dir = t.save_dir.lock().unwrap().clone();
+            let seg_detail: Vec<_> = t.segments.lock().unwrap().iter().map(|sg| serde_json::json!({
+                "start": sg.start,
+                "end": sg.end.load(Ordering::SeqCst),
+                "done": sg.done.load(Ordering::SeqCst),
+                "active": sg.active.load(Ordering::SeqCst),
+            })).collect();
+            let category = if stored_category.is_empty() {
+                current_settings().match_category(&name).name
+            } else { stored_category };
+            let segment_mode = if matches!(state, TaskState::Downloading | TaskState::Probing) {
+                t.segment_mode.lock().unwrap().clone()
+            } else {
+                current_settings().segment_mode
+            };
+            let threads_limit = if matches!(state, TaskState::Downloading | TaskState::Probing) {
+                t.threads_limit.load(Ordering::SeqCst)
+            } else {
+                current_settings().threads
+            };
             serde_json::json!({
                 "id": entry.id, "kind": "http", "url": t.url,
-                "name": t.name.lock().unwrap().clone(),
+                "name": name,
                 "state": state.as_str(),
                 "downloaded": downloaded, "total": total,
                 "speed": speed,
                 "eta": if speed > 0.0 && total > downloaded { ((total - downloaded) as f64 / speed) as u64 } else { 0 },
                 "segments": t.segments_created.load(Ordering::SeqCst),
                 "url": t.url,
-                "seg_detail": t.segments.lock().unwrap().iter().map(|sg| serde_json::json!({
-                    "start": sg.start,
-                    "end": sg.end.load(Ordering::SeqCst),
-                    "done": sg.done.load(Ordering::SeqCst),
-                    "active": sg.active.load(Ordering::SeqCst),
-                })).collect::<Vec<_>>(),
+                "seg_detail": seg_detail,
                 "error": shown_error,
-                "notice": t.notice.lock().unwrap().clone(),
-                "path": t.path.lock().unwrap().as_ref().map(|p| p.to_string_lossy().into_owned()),
+                "notice": notice,
+                "path": path,
                 "elapsed_sec": t.clock.elapsed_secs(),
-                "category": if stored_category.is_empty() {
-                    current_settings().match_category(&t.name.lock().unwrap()).name
-                } else { stored_category },
+                "category": category,
                 "finished_at": t.finished_at.load(Ordering::SeqCst),
-                "save_dir": t.save_dir.lock().unwrap().clone(),
+                "save_dir": save_dir,
                 "speed_limit_kbps": t.speed_limit_kbps.load(Ordering::SeqCst),
                 "scheduled_at": t.scheduled_at.load(Ordering::SeqCst),
                 "hash_sha256": hash_sha256,
@@ -3877,16 +3924,8 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
                 "active_connections": t.active_connections.load(Ordering::SeqCst),
                 "active_segments": active_segments,
                 "total_segments": total_segments,
-                "segment_mode": if matches!(state, TaskState::Downloading | TaskState::Probing) {
-                    t.segment_mode.lock().unwrap().clone()
-                } else {
-                    current_settings().segment_mode
-                },
-                "threads_limit": if matches!(state, TaskState::Downloading | TaskState::Probing) {
-                    t.threads_limit.load(Ordering::SeqCst)
-                } else {
-                    current_settings().threads
-                },
+                "segment_mode": segment_mode,
+                "threads_limit": threads_limit,
                 "auto_retry_count": t.auto_retry_count.load(Ordering::SeqCst),
                 "next_retry_at": t.next_retry_at.load(Ordering::SeqCst),
             })
@@ -4020,24 +4059,38 @@ fn parse_add_options(body: &serde_json::Value) -> AddOptions {
         expected_sha256: body["expected_sha256"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
     }
 }
+/// Tracker 更新结果：差异据实回报，界面不再每次都喊「已全部更新」。
+struct TrackerUpdate {
+    count: usize,
+    added: usize,
+    removed: usize,
+    unchanged: usize,
+    source: &'static str,
+    failed_sources: usize,
+    updated_at: u64,
+}
+
 /// 从公开列表拉 Tracker 更新（ngosang/trackerslist best 列表，GitHub 原始文件+jsDelivr 镜像兜底）。
-/// 成功替换并返回条数；失败保留旧列表并报错。
-fn update_trackers() -> Result<usize, String> {
+/// 成功替换并返回与旧列表的差异；失败保留旧列表并报错。
+fn update_trackers() -> Result<TrackerUpdate, String> {
     let urls = [
         "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt",
         "https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt",
     ];
     let ag = agent();
     let mut last_err = String::new();
+    let mut failed_sources = 0usize;
     for url in urls {
         let resp = match ag.get(url).header("User-Agent", ua_preset("chrome").as_str()).call() {
             Ok(r) => r,
             Err(e) => {
+                failed_sources += 1;
                 last_err = friendly_http_error(&e);
                 continue;
             }
         };
         if resp.status().as_u16() >= 400 {
+            failed_sources += 1;
             last_err = format!("Tracker 列表服务器返回 {}", resp.status().as_u16());
             continue;
         }
@@ -4056,6 +4109,7 @@ fn update_trackers() -> Result<usize, String> {
                     text.push_str(&String::from_utf8_lossy(&buf[..n]));
                 }
                 Err(e) => {
+                    failed_sources += 1;
                     last_err = format!("读取 Tracker 列表失败：{e}");
                     text.clear();
                     break;
@@ -4063,6 +4117,7 @@ fn update_trackers() -> Result<usize, String> {
             }
         }
         if too_big {
+            failed_sources += 1;
             last_err = "Tracker 列表太大，不像正常列表。".into();
             continue;
         }
@@ -4076,17 +4131,31 @@ fn update_trackers() -> Result<usize, String> {
             .take(200)
             .collect();
         if trackers.len() < 5 {
+            failed_sources += 1;
             last_err = "拉到的 Tracker 列表内容不对（条数太少）。".into();
             continue;
         }
         let count = trackers.len();
         let app = app();
-        {
+        let (added, removed, unchanged) = {
             let mut s = app.settings.lock().unwrap();
-            s.bt_trackers = trackers.join("\n");
-            save_settings(&s);
-        }
-        return Ok(count);
+            let old: std::collections::HashSet<String> = s.bt_trackers.lines()
+                .map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+            let new: std::collections::HashSet<String> = trackers.iter().cloned().collect();
+            let added = new.difference(&old).count();
+            let removed = old.difference(&new).count();
+            let unchanged = new.intersection(&old).count();
+            if added + removed > 0 {
+                s.bt_trackers = trackers.join("\n");
+                save_settings(&s);
+            }
+            (added, removed, unchanged)
+        };
+        let source = if url.contains("jsdelivr") { "jsDelivr 镜像" } else { "GitHub 原始列表" };
+        return Ok(TrackerUpdate {
+            count, added, removed, unchanged, source, failed_sources,
+            updated_at: now_unix(),
+        });
     }
     Err(format!("更新 Tracker 失败，已保留原来的列表：{last_err}"))
 }
@@ -4243,10 +4312,13 @@ fn handle_request(mut req: tiny_http::Request) {
         }
         ("POST", "/api/trackers/update") => {
             match update_trackers() {
-                Ok(count) => {
+                Ok(u) => {
                     let trackers = current_settings().bt_trackers;
                     let _ = req.respond(json_response(serde_json::json!({
-                        "ok": true, "count": count, "bt_trackers": trackers,
+                        "ok": true, "count": u.count, "bt_trackers": trackers,
+                        "added": u.added, "removed": u.removed, "unchanged": u.unchanged,
+                        "source": u.source, "failed_sources": u.failed_sources,
+                        "updated_at": u.updated_at,
                     })));
                 }
                 Err(e) => {
@@ -4517,10 +4589,24 @@ pub fn run_server() {
             resume_task(id);
         }
     }
-    let server = match tiny_http::Server::http(("127.0.0.1", PORT)) {
-        Ok(s) => Arc::new(s),
-        Err(_) => Arc::new(tiny_http::Server::http(("127.0.0.1", 0)).expect("bind")),
-    };
+    // 17890 被旧进程占着时先重试几轮（旧进程可能正在退出），实在不行随机端口，
+    // 并把实际端口写 data_dir/core-port.txt，安卓侧读它跟随，不再对着死端口喊没响应。
+    let mut bound = None;
+    for attempt in 0..10 {
+        match tiny_http::Server::http(("127.0.0.1", PORT)) {
+            Ok(s) => { bound = Some(s); break; }
+            Err(_) => {
+                if attempt < 9 { std::thread::sleep(Duration::from_millis(300)); }
+            }
+        }
+    }
+    let server = Arc::new(match bound {
+        Some(s) => s,
+        None => tiny_http::Server::http(("127.0.0.1", 0)).expect("bind"),
+    });
+    if let tiny_http::ListenAddr::IP(addr) = server.server_addr() {
+        let _ = std::fs::write(data_dir().join("core-port.txt"), addr.port().to_string());
+    }
     println!("BlankDown 已启动：http://{}", server.server_addr());
     let mut threads = Vec::new();
     for _ in 0..4 {
@@ -5143,4 +5229,18 @@ mod tests {
         assert_ne!(part_path_for(p, 1), part_path_for(p, 2));
         assert_ne!(sidecar_path_for(p, 1), sidecar_path_for(p, 2));
     }
+    #[test]
+    fn snapshot_saved_tasks_no_self_deadlock() {
+        // v0.2.4 事故回归：snapshot 同一表达式对 t.path 锁两次自死锁，
+        // 加任务卡死 save_tasks。定时任务不真下载，只验快照能返回。
+        let id = add_http_opts(
+            "https://example.com/deadlock-check.bin".into(),
+            Vec::new(),
+            AddOptions { scheduled_at: now_unix() + 3600, ..Default::default() },
+        );
+        let saved = snapshot_saved_tasks();
+        assert!(saved.iter().any(|t| t.id == id));
+        let _ = task_json(&find_task(id).unwrap());
+    }
+
 }

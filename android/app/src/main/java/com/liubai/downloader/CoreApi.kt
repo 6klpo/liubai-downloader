@@ -18,7 +18,17 @@ import java.net.URL
  * 缺字段用默认值，保存时全字段一起发。
  */
 object CoreApi {
-    private const val BASE = "http://127.0.0.1:17890"
+    // 核心实际端口：17890 被占时核心随机端口并写 core-port.txt，这里跟随读
+    private fun base(): String {
+        val dir = dataDir
+        if (dir != null) {
+            try {
+                val p = File(dir, "core-port.txt").readText().trim().toIntOrNull()
+                if (p != null && p in 1..65535) return "http://127.0.0.1:$p"
+            } catch (e: Exception) { }
+        }
+        return "http://127.0.0.1:17890"
+    }
 
     @Volatile private var dataDir: File? = null
     @Volatile private var cachedToken: String? = null
@@ -213,7 +223,7 @@ object CoreApi {
         method: String, path: String, body: JSONObject?, tok: String?,
     ): Pair<Int, String>? {
         return try {
-            val conn = URL(BASE + path).openConnection() as HttpURLConnection
+            val conn = URL(base() + path).openConnection() as HttpURLConnection
             conn.requestMethod = method
             conn.connectTimeout = 3000
             conn.readTimeout = 8000
@@ -343,8 +353,14 @@ object CoreApi {
             body.put("filename", filename)
             body.put("name", filename)
         }
-        val text = request("POST", "/api/add", body)
-            ?: return "下载核心没响应，稍等一下再试。"
+        val (code, text) = requestRaw("POST", "/api/add", body)
+            ?: return "下载核心没响应（连不上本机核心服务），稍等一下再试；还不行就把应用从最近任务划掉重开。"
+        if (code !in 200..299) {
+            val detail = try {
+                JSONObject(text).optNullableString("error")
+            } catch (e: Exception) { null }
+            return detail ?: "添加失败（核心返回 $code），稍后再试。"
+        }
         return try {
             val o = JSONObject(text)
             if (o.optBoolean("ok")) null else o.optNullableString("error") ?: "添加失败。"
@@ -605,8 +621,27 @@ object CoreApi {
                     trackers != null -> trackers.lines().count { it.isNotBlank() }
                     else -> -1
                 }
-                val msg = o.optNullableString("message")
-                    ?: if (count >= 0) "Tracker 已更新，共 $count 个。" else "Tracker 已更新。"
+                val msg = o.optNullableString("message") ?: run {
+                    val added = o.optInt("added", -1)
+                    val removed = o.optInt("removed", -1)
+                    val unchanged = o.optInt("unchanged", -1)
+                    val source = o.optNullableString("source") ?: "公开列表"
+                    val failed = o.optInt("failed_sources", 0)
+                    val at = o.optLong("updated_at", 0)
+                    val time = if (at > 0) {
+                        "（" + java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+                            .format(java.util.Date(at * 1000)) + "）"
+                    } else ""
+                    val failNote = if (failed > 0) "有 $failed 个来源没拉成功，可再点一次重试。" else ""
+                    when {
+                        added == 0 && removed == 0 && unchanged >= 0 ->
+                            "已是最新：从$source 拉到的和现有 $unchanged 个一模一样，没有变化$time。$failNote"
+                        added >= 0 && removed >= 0 ->
+                            "Tracker 已更新$time：来源$source，新增 $added 个、移除 $removed 个、保留 $unchanged 个，现在共 $count 个。$failNote"
+                        count >= 0 -> "Tracker 已更新，共 $count 个。"
+                        else -> "Tracker 已更新。"
+                    }
+                }
                 msg to trackers?.takeIf { it.isNotBlank() }
             }
         } catch (e: Exception) {
