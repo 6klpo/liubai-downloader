@@ -236,6 +236,9 @@ impl Default for Settings {
 impl Settings {
     fn normalize(&mut self) {
         self.threads = self.threads.clamp(1, 128);
+        // 限速下限 16KiB/s（非零时）：再小 librqbit 令牌桶会拒单块请求、连接直接结束
+        self.speed_limit_kbps = clamp_speed_limit_kbps(self.speed_limit_kbps);
+        self.bt_upload_limit_kbps = clamp_speed_limit_kbps(self.bt_upload_limit_kbps);
         if !matches!(self.segment_mode.as_str(), "smart" | "max" | "fixed") {
             self.segment_mode = d_segment_mode();
         }
@@ -764,9 +767,20 @@ pub struct Segment {
     end: AtomicU64,   // exclusive，可被 work-stealing 缩小
     done: AtomicU64,  // 本段已下字节
     active: AtomicBool,
-    rate_bps: AtomicU64, // 本段速度 EMA（字节/秒），慢段救援判断用
+    rate_bps: AtomicU64, // 本段近 10 秒窗口均速（字节/秒），慢连接剔除/救援判断用
     rate_sample: Mutex<(Instant, u64)>,
     last_rescue: Mutex<Option<Instant>>, // 上次被救援拆分时刻，同段 10 秒内不重复拆
+    // v0.2.10 慢连接剔除 + 尾部抢占
+    rate_history: Mutex<std::collections::VecDeque<(Instant, u64)>>, // (时刻, done) 采样，算近 10 秒均速
+    last_bytes_at: Mutex<Instant>, // 最近一次真收到数据的时刻（403 限连接判据用）
+    evict_count: AtomicUsize,      // 本段已被慢连接剔除次数，上限 2 防抖动
+    avoid_worker: AtomicUsize,     // 剔除后短暂避开的 worker 下标，usize::MAX=无
+    avoid_until: Mutex<Option<Instant>>,
+    duplicate_tail: AtomicBool,    // 尾部抢占的重复段：与原段尾部重叠，先完成者胜
+    duplicate_of: Mutex<Option<std::sync::Weak<Segment>>>, // 重复段指向原段
+    tail_settled: AtomicBool,      // 重复段已胜出结算（原段已收缩），之后按普通段对待
+    cancelled: AtomicBool,         // 本段已被取消（尾部抢占输了/原段先完成）
+    tail_steal_count: AtomicUsize, // 本段被尾部抢占次数，上限 2
 }
 impl Segment {
     fn new(start: u64, end: u64, done: u64) -> Self {
@@ -775,6 +789,16 @@ impl Segment {
             active: AtomicBool::new(false), rate_bps: AtomicU64::new(0),
             rate_sample: Mutex::new((Instant::now(), done)),
             last_rescue: Mutex::new(None),
+            rate_history: Mutex::new(std::collections::VecDeque::from([(Instant::now(), done)])),
+            last_bytes_at: Mutex::new(Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now)),
+            evict_count: AtomicUsize::new(0),
+            avoid_worker: AtomicUsize::new(usize::MAX),
+            avoid_until: Mutex::new(None),
+            duplicate_tail: AtomicBool::new(false),
+            duplicate_of: Mutex::new(None),
+            tail_settled: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            tail_steal_count: AtomicUsize::new(0),
         }
     }
     fn remaining(&self) -> u64 {
@@ -782,15 +806,55 @@ impl Segment {
     }
     fn note_bytes(&self) {
         let done = self.done.load(Ordering::SeqCst);
-        let mut sample = self.rate_sample.lock().unwrap();
-        let dt = sample.0.elapsed().as_secs_f64();
-        if dt >= 0.5 {
-            let inst = done.saturating_sub(sample.1) as f64 / dt;
-            let old = self.rate_bps.load(Ordering::SeqCst) as f64;
-            let ema = if old <= 0.0 { inst } else { old * 0.5 + inst * 0.5 };
-            self.rate_bps.store(ema as u64, Ordering::SeqCst);
-            *sample = (Instant::now(), done);
+        let now = Instant::now();
+        *self.last_bytes_at.lock().unwrap() = now;
+        {
+            let mut hist = self.rate_history.lock().unwrap();
+            // 采样节流 250ms；保留窗口起点前最后一个样本，窗口均速才算得准
+            if hist.back().map(|(t, _)| now.duration_since(*t) >= Duration::from_millis(250)).unwrap_or(true) {
+                hist.push_back((now, done));
+            } else if let Some(back) = hist.back_mut() {
+                back.1 = done;
+            }
+            while hist.len() > 2 && hist[1].0.elapsed() > Duration::from_secs(10) {
+                hist.pop_front();
+            }
         }
+        let (rate, _span) = self.window_rate();
+        if rate > 0 {
+            self.rate_bps.store(rate, Ordering::SeqCst);
+        }
+        let mut sample = self.rate_sample.lock().unwrap();
+        *sample = (now, done);
+    }
+    /// 新连接接手本段时重置测速窗口：剔除判据只看这条连接自己的表现。
+    fn reset_rate_window(&self) {
+        let done = self.done.load(Ordering::SeqCst);
+        *self.rate_history.lock().unwrap() =
+            std::collections::VecDeque::from([(Instant::now(), done)]);
+        self.rate_bps.store(0, Ordering::SeqCst);
+        *self.rate_sample.lock().unwrap() = (Instant::now(), done);
+        // 还没真收到数据前不算「在收数据」，403 限连接判据才不会误判
+        *self.last_bytes_at.lock().unwrap() =
+            Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
+    }
+    /// 近 10 秒窗口均速与实际观察时长（秒）。观察太短时速率不可靠，调用方按时长把关。
+    /// 以当前时刻和当前 done 计算，连接停滞时均速会自然衰减。
+    fn window_rate(&self) -> (u64, f64) {
+        let now = Instant::now();
+        let mut hist = self.rate_history.lock().unwrap();
+        while hist.len() > 2 && hist[1].0.elapsed() > Duration::from_secs(10) {
+            hist.pop_front();
+        }
+        let Some(&(t0, d0)) = hist.front() else {
+            return (0, 0.0);
+        };
+        let span = now.duration_since(t0).as_secs_f64();
+        if span < 0.5 {
+            return (0, span);
+        }
+        let done = self.done.load(Ordering::SeqCst);
+        ((done.saturating_sub(d0) as f64 / span) as u64, span)
     }
 }
 /// 慢段救援判定：速度低于活跃段中位数 40%、预计拖尾超 10 秒、同段距上次救援超 10 秒。
@@ -803,6 +867,72 @@ fn median_u64(mut v: Vec<u64>) -> u64 {
     if v.is_empty() { return 0; }
     v.sort_unstable();
     v[v.len() / 2]
+}
+/// 慢连接剔除判据：近 10 秒窗口均速不到全体活跃连接中位数的 1/4、分段剩余还大
+/// （≥512KiB 且按当前速度还要拖 10 秒以上）、观察满 4 秒（防启动抖动误杀）、
+/// 同段最多剔 2 次。剔除后分段还回池子，换一条新连接接手。
+fn should_evict(rate: u64, median: u64, remaining: u64, observed_secs: f64, evict_count: usize) -> bool {
+    median > 0
+        && rate > 0
+        && (rate as f64) < median as f64 * 0.25
+        && remaining >= 512 * 1024
+        && remaining as f64 / rate as f64 > 10.0
+        && observed_secs >= 4.0
+        && evict_count < 2
+}
+/// 尾部抢占判据：进度进入最后 2%、剩余分段数不超过空闲连接数、
+/// 最慢段剩余至少 128KiB（太小抢了也省不下时间）、同段最多抢 2 次且当前无重复段在抢。
+fn should_tail_steal(downloaded: u64, total: u64, remaining_segments: usize,
+                     idle_connections: usize, slowest_remaining: u64,
+                     already_duplicated: bool, steal_count: usize) -> bool {
+    total > 0
+        && downloaded.saturating_mul(100) >= total.saturating_mul(98)
+        && remaining_segments > 0
+        && remaining_segments <= idle_connections
+        && slowest_remaining >= 128 * 1024
+        && !already_duplicated
+        && steal_count < 2
+}
+/// 403 判据：其他连接最近 3 秒还在收数据 = 服务器限连接数（退避重试+记并发上限）；
+/// 没人收数据 = 链接过期/真拒绝（重试 3 次判失败）。
+fn classify_403(receiving_others: usize) -> bool {
+    receiving_others > 0
+}
+/// 206 严格校验：Content-Range 起止必须与请求完全一致、总长必须给出且与已知总长一致、
+/// Content-Length 必须给出且等于范围长度。任何一项不符都不写盘，判失败重试。
+/// end=u64::MAX 表示开区间请求（bytes=pos-），此时终点必须是总长-1。
+fn validate_range_response(pos: u64, end: u64, known_total: u64,
+                           cr: Option<(u64, u64, Option<u64>)>,
+                           content_length: Option<u64>) -> Result<u64, String> {
+    let Some((cr_start, cr_end, cr_total)) = cr else {
+        return Err("服务器返回 206 但没有可解析的 Content-Range".into());
+    };
+    if cr_start != pos {
+        return Err(format!("Content-Range 起点 {cr_start} 与请求起点 {pos} 不一致"));
+    }
+    let Some(total) = cr_total else {
+        return Err("Content-Range 没给总长（*），无法校验文件完整性".into());
+    };
+    if total == 0 || cr_end >= total {
+        return Err(format!("Content-Range 终点 {cr_end} 超出总长 {total}"));
+    }
+    if known_total > 0 && total != known_total {
+        return Err(format!("Content-Range 总长 {total} 与已知总长 {known_total} 不一致，文件可能已变化"));
+    }
+    let want_end = if end == u64::MAX { total - 1 } else { end - 1 };
+    if cr_end != want_end {
+        return Err(format!("Content-Range 终点 {cr_end} 与请求终点 {want_end} 不一致"));
+    }
+    match content_length {
+        Some(cl) if cl == cr_end - cr_start + 1 => Ok(total),
+        Some(cl) => Err(format!("Content-Length {cl} 与 Content-Range 长度 {} 不一致", cr_end - cr_start + 1)),
+        None => Err("206 响应没给 Content-Length，无法校验体长".into()),
+    }
+}
+/// 限速下限钳制：非零限速至少 16KiB/s。librqbit 令牌桶容量小于单块请求（16KiB）时
+/// 请求会被拒、连接直接结束（功课第 2 节的坑）；直链同理避免极小限速假死。
+fn clamp_speed_limit_kbps(kbps: u64) -> u64 {
+    if kbps == 0 { 0 } else { kbps.max(16) }
 }
 
 pub struct HttpTask {
@@ -843,8 +973,14 @@ pub struct HttpTask {
     category: Mutex<String>,         // 建任务时定的分类，设置改了不串类
     part_override: Mutex<Option<PathBuf>>,    // 恢复旧版 .part 时沿用旧临时文件
     sidecar_override: Mutex<Option<PathBuf>>,
-    conn_cap: AtomicUsize, // 429/503 后本任务并发上限，0=不限（域名上限另存设置 24 小时）
+    conn_cap: AtomicUsize, // 429/503/403限连接后本任务并发上限，0=不限（域名上限另存设置 24 小时）
     resume_pending: AtomicBool, // 暂停收尾中又点继续：收尾后自动重跑，不丢这次继续
+    // v0.2.10 Range 降级 + 慢连接剔除/尾部抢占计数
+    range_downgrade_pending: AtomicBool, // 分段请求被回 200：停掉所有 worker 后降级单连接
+    sequential_mode: AtomicBool,         // 已降级：只发普通 GET 顺序下，不再发 Range
+    slow_evictions: AtomicUsize,         // 慢连接剔除次数（详情下发，测试证据）
+    tail_steals: AtomicUsize,            // 尾部抢占次数（详情下发，测试证据）
+    accounting: Mutex<()>,               // 段 done/任务 downloaded 记账锁，防重叠段重复计数
 }
 impl HttpTask {
     fn part_file(&self, path: &Path) -> PathBuf {
@@ -854,7 +990,10 @@ impl HttpTask {
         self.sidecar_override.lock().unwrap().clone().unwrap_or_else(|| sidecar_path_for(path, self.id))
     }
     fn clear_error(&self) {
-        *self.error.lock().unwrap() = None;
+        // 已判失败时不许清红字：其他段迟到完成/进度不能把失败原因抹掉
+        if !self.failed.load(Ordering::SeqCst) {
+            *self.error.lock().unwrap() = None;
+        }
     }
 }
 
@@ -871,7 +1010,7 @@ pub struct TorrentTask {
     finished_at: AtomicU64,
     seed_stopped: AtomicBool, // 已按做种策略停掉，避免监控线程反复 pause
     save_dir: Mutex<Option<String>>,
-    speed_limit_kbps: AtomicU64, // 单任务限速：入引擎时经 AddTorrentOptions.ratelimits 生效，运行时改下次入引擎生效
+    speed_limit_kbps: AtomicU64, // 单任务限速：入引擎时经 ratelimits 生效，运行时改走暂停→移出→重新入引擎
     scheduled_at: AtomicU64,
     auto_retry_count: AtomicU32,
     next_retry_at: AtomicU64,
@@ -898,6 +1037,8 @@ pub struct App {
     clipboard_notice: Mutex<Option<String>>, // 链接不能下时的具体原因
     clipboard_gen: AtomicU64, // 只认最新一条，旧探测结果作废
     torrent_session: Mutex<Option<Arc<librqbit::Session>>>,
+    torrent_session_init: tokio::sync::Mutex<()>, // 建会话串行化，防并发建两个会话
+    bt_listen_port: AtomicU64, // 种子监听端口实际值，0=会话未建（详情/设置下发）
     runtime: tokio::runtime::Runtime,
 }
 
@@ -906,6 +1047,7 @@ static APP: OnceLock<Arc<App>> = OnceLock::new();
 pub fn app() -> Arc<App> {
     APP.get_or_init(|| {
         let settings = load_settings();
+        sync_global_speed_limit(settings.speed_limit_kbps);
         let (restored, max_id) = load_tasks();
         // 任务 ID 永不复用：计数单独持久化，删光任务重启也不从头编号
         let stored_next = std::fs::read_to_string(data_dir().join("liubai-next-id.txt"))
@@ -920,6 +1062,8 @@ pub fn app() -> Arc<App> {
             clipboard_notice: Mutex::new(None),
             clipboard_gen: AtomicU64::new(0),
             torrent_session: Mutex::new(None),
+            torrent_session_init: tokio::sync::Mutex::new(()),
+            bt_listen_port: AtomicU64::new(0),
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -1083,6 +1227,8 @@ fn load_settings() -> Settings {
 }
 fn current_settings() -> Settings { app().settings.lock().unwrap().clone() }
 fn save_settings(s: &Settings) {
+    // 全局限速原子共享值跟随设置：任何路径保存设置都立刻对直链生效
+    sync_global_speed_limit(s.speed_limit_kbps);
     if let Ok(t) = serde_json::to_string_pretty(s) {
         let _ = atomic_write(&settings_path(), &t);
     }
@@ -1155,6 +1301,7 @@ fn snapshot_saved_tasks() -> Vec<SavedTask> {
             error: t.error.lock().unwrap().clone(),
             notice: t.notice.lock().unwrap().clone(),
             segments: t.segments.lock().unwrap().iter()
+                .filter(|sg| !sg.duplicate_tail.load(Ordering::SeqCst) || sg.tail_settled.load(Ordering::SeqCst))
                 .map(|sg| (sg.start, sg.end.load(Ordering::SeqCst), sg.done.load(Ordering::SeqCst))).collect(),
             active_ms: t.clock.snapshot_ms(),
             finished_at: t.finished_at.load(Ordering::SeqCst),
@@ -1302,6 +1449,11 @@ fn entry_from_saved(st: SavedTask, id_override: Option<u64>) -> Arc<TaskEntry> {
             sidecar_override: Mutex::new(None),
         conn_cap: AtomicUsize::new(0),
         resume_pending: AtomicBool::new(false),
+            range_downgrade_pending: AtomicBool::new(false),
+            sequential_mode: AtomicBool::new(false),
+            slow_evictions: AtomicUsize::new(0),
+            tail_steals: AtomicUsize::new(0),
+            accounting: Mutex::new(()),
         })) })
     }
 }
@@ -1333,7 +1485,83 @@ fn effective_proxy(manual: &str) -> (String, &'static str) {
     }
     (String::new(), "none")
 }
-fn agent() -> ureq::Agent {
+/// 代理豁免判据（纯函数，no_proxy 为 NO_PROXY/no_proxy 的值）：
+/// localhost/127.0.0.0/8/::1 永远直连；NO_PROXY 支持 *、域名后缀（example.com 或
+/// .example.com 都认）、host:port（端口对上才豁免）、IPv4 CIDR（如 192.168.0.0/16）。
+fn proxy_bypassed_for(host: &str, port: Option<u16>, no_proxy: &str) -> bool {
+    let host = host.trim().trim_matches(['[', ']']).to_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost" || host.ends_with(".localhost") || host == "::1" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        if ip.is_loopback() {
+            return true;
+        }
+    }
+    for entry in no_proxy.split([',', ' ', ';', '\t']) {
+        let entry = entry.trim().to_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        // CIDR（IPv4）
+        if let Some((net, bits)) = entry.split_once('/') {
+            if let (Ok(net_ip), Ok(bits), Ok(host_ip)) = (
+                net.parse::<std::net::Ipv4Addr>(),
+                bits.parse::<u32>(),
+                host.parse::<std::net::Ipv4Addr>(),
+            ) {
+                if bits <= 32 {
+                    let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+                    if (u32::from(net_ip) & mask) == (u32::from(host_ip) & mask) {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        // host:port（IPv6 条目带冒号多，不按端口拆，只做精确匹配）
+        let (entry_host, entry_port) = match entry.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') && p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
+                (h.to_string(), p.parse::<u16>().ok())
+            }
+            _ => (entry.clone(), None),
+        };
+        if let Some(ep) = entry_port {
+            if port != Some(ep) {
+                continue;
+            }
+        }
+        let entry_host = entry_host.trim_start_matches('.').trim_matches(['[', ']']);
+        if host == entry_host || host.ends_with(&format!(".{entry_host}")) {
+            return true;
+        }
+    }
+    false
+}
+/// 这个 URL 是否绕过代理直连：读 NO_PROXY/no_proxy 环境变量，localhost 永远直连。
+/// 手动设置的代理同样豁免（本地服务走代理必失败，附带发现的根因）。
+fn proxy_bypassed(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else { return false };
+    let Some(host) = parsed.host_str() else { return false };
+    let no_proxy = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    proxy_bypassed_for(host, parsed.port_or_known_default(), &no_proxy)
+}
+/// 按 URL 算有效代理：豁免的返回空（直连），其余走 effective_proxy。
+fn effective_proxy_for_url(manual: &str, url: &str) -> (String, &'static str) {
+    if proxy_bypassed(url) {
+        return (String::new(), "bypass");
+    }
+    effective_proxy(manual)
+}
+fn agent_for_url(url: &str) -> ureq::Agent {
     // 用系统证书库（企业/校园网代理的证书也能认），安卓上用内置 Mozilla 根证书
     #[cfg(not(target_os = "android"))]
     let tls = ureq::tls::TlsConfig::builder()
@@ -1343,33 +1571,35 @@ fn agent() -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder().build();
     // 按（有效代理， 超时）缓存 Agent：连接池复用，设置改了自动换新 Agent 生效
     let cs = current_settings();
-    let (proxy_url, _source) = effective_proxy(&cs.proxy_url);
+    let (proxy_url, _source) = effective_proxy_for_url(&cs.proxy_url, url);
     let timeout = cs.connect_timeout_secs;
-    static AGENT: OnceLock<Mutex<Option<(String, u64, ureq::Agent)>>> = OnceLock::new();
-    let cache = AGENT.get_or_init(|| Mutex::new(None));
+    // 缓存几条（直连/走代理各一份），豁免与非豁免交替时不反复重建丢连接池
+    static AGENT: OnceLock<Mutex<Vec<(String, u64, ureq::Agent)>>> = OnceLock::new();
+    let cache = AGENT.get_or_init(|| Mutex::new(Vec::new()));
     let mut guard = cache.lock().unwrap();
-    if let Some((p, t, ag)) = &*guard {
-        if *p == proxy_url && *t == timeout {
-            return ag.clone();
-        }
+    if let Some((_, _, ag)) = guard.iter().find(|(p, t, _)| *p == proxy_url && *t == timeout) {
+        return ag.clone();
     }
     let mut builder = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(timeout)))
         .timeout_recv_response(Some(Duration::from_secs(timeout.saturating_mul(2).max(30))))
         .max_redirects(10)
+        .http_status_as_error(false)
         .tls_config(tls);
-    if !proxy_url.is_empty() {
-        if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
-            builder = builder.proxy(Some(proxy));
-        }
-    }
+    // 必须显式设置（含 None）：ureq 默认自己读环境变量代理，
+    // 不显式关掉的话 localhost/NO_PROXY 豁免会被它绕回去。
+    builder = builder.proxy(
+        if proxy_url.is_empty() { None } else { ureq::Proxy::new(&proxy_url).ok() });
     let ag: ureq::Agent = builder.build().into();
-    *guard = Some((proxy_url, timeout, ag.clone()));
+    guard.push((proxy_url, timeout, ag.clone()));
+    if guard.len() > 4 {
+        guard.remove(0);
+    }
     ag
 }
 
 /// 带明确超时的 Agent（Tracker 拉取/UA 测速用，不走缓存）：连接超时与总时限都封顶。
-fn agent_timed(connect_secs: u64, global_secs: u64) -> ureq::Agent {
+fn agent_timed_for_url(connect_secs: u64, global_secs: u64, url: &str) -> ureq::Agent {
     #[cfg(not(target_os = "android"))]
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
@@ -1377,19 +1607,19 @@ fn agent_timed(connect_secs: u64, global_secs: u64) -> ureq::Agent {
     #[cfg(target_os = "android")]
     let tls = ureq::tls::TlsConfig::builder().build();
     let cs = current_settings();
-    let (proxy_url, _source) = effective_proxy(&cs.proxy_url);
+    let (proxy_url, _source) = effective_proxy_for_url(&cs.proxy_url, url);
     let mut builder = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(connect_secs)))
         .timeout_recv_response(Some(Duration::from_secs(global_secs)))
         .timeout_recv_body(Some(Duration::from_secs(global_secs)))
         .timeout_global(Some(Duration::from_secs(global_secs)))
         .max_redirects(10)
+        .http_status_as_error(false)
         .tls_config(tls);
-    if !proxy_url.is_empty() {
-        if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
-            builder = builder.proxy(Some(proxy));
-        }
-    }
+    // 必须显式设置（含 None）：ureq 默认自己读环境变量代理，
+    // 不显式关掉的话 localhost/NO_PROXY 豁免会被它绕回去。
+    builder = builder.proxy(
+        if proxy_url.is_empty() { None } else { ureq::Proxy::new(&proxy_url).ok() });
     builder.build().into()
 }
 
@@ -1406,7 +1636,7 @@ fn ua_speed_test_pick(url: &str, headers: &[(String, String)]) {
         let headers = headers.to_vec();
         std::thread::spawn(move || {
             let started = Instant::now();
-            let ag = agent_timed(5, 8);
+            let ag = agent_timed_for_url(5, 8, &url);
             let mut req = ag.get(&url).header("User-Agent", ua.as_str())
                 .header("Accept-Encoding", "identity").header("Range", "bytes=0-262143");
             for (k, v) in &headers { req = req.header(k.as_str(), v.as_str()); }
@@ -1450,6 +1680,10 @@ impl RateLimiter {
     fn new() -> Self {
         RateLimiter { slot: Mutex::new(Instant::now()) }
     }
+    /// 限速值运行时改了就清掉旧预约：新限速立刻生效，不背旧债也不占旧便宜。
+    fn reset(&self) {
+        *self.slot.lock().unwrap() = Instant::now();
+    }
     fn reserve(&self, n: u64, kbps: u64) -> Duration {
         if kbps == 0 || n == 0 {
             return Duration::ZERO;
@@ -1467,9 +1701,21 @@ fn global_limiter() -> &'static RateLimiter {
     static LIMITER: OnceLock<RateLimiter> = OnceLock::new();
     LIMITER.get_or_init(RateLimiter::new)
 }
+/// 全局限速的原子共享值（KB/s，0=不限，非零已钳到 ≥16）：设置改了原子替换，
+/// 直链每个数据块读它，下载中改限速立刻生效，不用重启任务。
+static GLOBAL_SPEED_LIMIT_KBPS: AtomicU64 = AtomicU64::new(0);
+fn sync_global_speed_limit(kbps: u64) {
+    let kbps = clamp_speed_limit_kbps(kbps);
+    if GLOBAL_SPEED_LIMIT_KBPS.swap(kbps, Ordering::SeqCst) != kbps {
+        global_limiter().reset();
+    }
+}
+fn global_speed_limit_kbps() -> u64 {
+    GLOBAL_SPEED_LIMIT_KBPS.load(Ordering::SeqCst)
+}
 fn rate_limit_task(task: &HttpTask, n: u64) {
-    let wait_global = global_limiter().reserve(n, current_settings().speed_limit_kbps);
-    let wait_task = task.limiter.reserve(n, task.speed_limit_kbps.load(Ordering::SeqCst));
+    let wait_global = global_limiter().reserve(n, global_speed_limit_kbps());
+    let wait_task = task.limiter.reserve(n, clamp_speed_limit_kbps(task.speed_limit_kbps.load(Ordering::SeqCst)));
     let wait = wait_global.max(wait_task);
     if !wait.is_zero() {
         std::thread::sleep(wait);
@@ -1569,7 +1815,7 @@ fn probe_mode(url: &str, extra_headers: &[(String, String)], head_only: bool) ->
 }
 
 fn probe_once(url: &str, extra: &[(String, String)], ua: &str, head_only: bool) -> Result<Probe, String> {
-    let ag = agent();
+    let ag = agent_for_url(url);
     // 1) HEAD
     let mut req = ag.head(url).header("User-Agent", ua).header("Accept-Encoding", "identity");
     for (k, v) in extra {
@@ -1775,6 +2021,7 @@ fn save_sidecar(task: &HttpTask) {
             .lock()
             .unwrap()
             .iter()
+            .filter(|s| !s.duplicate_tail.load(Ordering::SeqCst) || s.tail_settled.load(Ordering::SeqCst))
             .map(|s| (s.start, s.end.load(Ordering::SeqCst), s.done.load(Ordering::SeqCst)))
             .collect();
         let sc = Sidecar { url: task.url.clone(), total: task.total.load(Ordering::SeqCst), segments: segs };
@@ -1837,7 +2084,7 @@ pub fn add_http_opts(url: String, headers: Vec<(String, String)>, opts: AddOptio
         clock: ActiveClock::new(0),
         finished_at: AtomicU64::new(0),
         save_dir: Mutex::new(opts.save_dir.clone()),
-        speed_limit_kbps: AtomicU64::new(opts.speed_limit_kbps),
+        speed_limit_kbps: AtomicU64::new(clamp_speed_limit_kbps(opts.speed_limit_kbps)),
         scheduled_at: AtomicU64::new(if scheduled { opts.scheduled_at } else { 0 }),
         hash_sha256: Mutex::new(None),
         limiter: RateLimiter::new(),
@@ -1853,6 +2100,11 @@ pub fn add_http_opts(url: String, headers: Vec<(String, String)>, opts: AddOptio
         sidecar_override: Mutex::new(None),
         conn_cap: AtomicUsize::new(0),
         resume_pending: AtomicBool::new(false),
+        range_downgrade_pending: AtomicBool::new(false),
+        sequential_mode: AtomicBool::new(false),
+        slow_evictions: AtomicUsize::new(0),
+        tail_steals: AtomicUsize::new(0),
+        accounting: Mutex::new(()),
     });
     app.tasks.lock().unwrap().push(Arc::new(TaskEntry { id, kind: TaskKind::Http(task.clone()) }));
     save_tasks();
@@ -1956,6 +2208,41 @@ fn promote_queued() {
             TaskKind::Http(t) => spawn_http(t.clone()),
             TaskKind::Torrent(t) => start_torrent(t.clone()),
         }
+    }
+}
+
+/// Range 降级落地：所有 worker 已停稳后调用。保留从 0 开始的连续前缀，
+/// 其余分段成果丢弃（有洞不能拼），重置为单段顺序下载，后续只发普通 GET。
+fn apply_range_downgrade(task: &HttpTask, part: &Path) {
+    task.sequential_mode.store(true, Ordering::SeqCst);
+    task.range_mode.store(false, Ordering::SeqCst);
+    let total = task.total.load(Ordering::SeqCst);
+    let prefix = {
+        let segs = task.segments.lock().unwrap();
+        let mut prefix = segs.iter()
+            .filter(|x| x.start == 0 && !x.duplicate_tail.load(Ordering::SeqCst))
+            .map(|x| x.done.load(Ordering::SeqCst).min(x.end.load(Ordering::SeqCst)))
+            .max().unwrap_or(0);
+        if total > 0 {
+            prefix = prefix.min(total);
+        }
+        prefix
+    };
+    *task.segments.lock().unwrap() = vec![Arc::new(Segment::new(
+        0, if total > 0 { total } else { u64::MAX }, prefix))];
+    task.segments_created.store(1, Ordering::SeqCst);
+    task.downloaded.store(prefix, Ordering::SeqCst);
+    task.conn_cap.store(1, Ordering::SeqCst);
+    task.allowed_workers.store(1, Ordering::SeqCst);
+    task.range_downgrade_pending.store(false, Ordering::SeqCst);
+    task.clear_error();
+    if total > 0 {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(part) {
+            let _ = f.set_len(total);
+        }
+    }
+    if let Some(path) = task.path.lock().unwrap().clone() {
+        let _ = std::fs::remove_file(task.sidecar_file(&path));
     }
 }
 
@@ -2065,7 +2352,9 @@ fn run_http(task: &Arc<HttpTask>) {
     // worker 槽位管理：max 铺满、fixed 按段数、smart 分批放行（涨速才加、不涨/报错回收）
     let cap = effective_cap(&settings);
     // 域名并发上限（429/503 记住的，24 小时内生效）
-    if let Some(hc) = host_conn_cap(&settings, &task.url) {
+    if task.sequential_mode.load(Ordering::SeqCst) {
+        task.conn_cap.store(1, Ordering::SeqCst);
+    } else if let Some(hc) = host_conn_cap(&settings, &task.url) {
         task.conn_cap.store(hc.min(cap), Ordering::SeqCst);
     }
     let mut slots: Vec<Option<std::thread::JoinHandle<()>>> = (0..cap).map(|_| None).collect();
@@ -2073,15 +2362,23 @@ fn run_http(task: &Arc<HttpTask>) {
     let mut sample_at = Instant::now();
     let mut sample_bytes = task.downloaded.load(Ordering::SeqCst);
     let mut speed_ema: Option<f64> = None; // 滑动平均，防抖动误回收
+    'manage: loop {
     loop {
         // 暂停/取消/失败立刻停派工（旧版继续 respawn 立刻退出的 worker，状态迟迟不变）
         if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst)
-            || task.failed.load(Ordering::SeqCst) {
+            || task.failed.load(Ordering::SeqCst)
+            || task.range_downgrade_pending.load(Ordering::SeqCst) {
             break;
         }
-        if task.range_mode.load(Ordering::SeqCst)
-            && task.segments.lock().unwrap().iter().all(|x| x.remaining() == 0) {
-            break;
+        // 所有段都下完就收尾：单连接/降级模式也要判，否则 worker 下完退出后
+        // 调度循环反复重生 worker，任务卡在 downloading 不收尾（实测卡 46 秒+）。
+        {
+            let segs = task.segments.lock().unwrap();
+            if !segs.is_empty() && segs.iter()
+                .filter(|x| !x.cancelled.load(Ordering::SeqCst))
+                .all(|x| x.remaining() == 0) {
+                break;
+            }
         }
         // 智能自适应：每 ~800ms 看总速度变化决定放行/回收
         if settings.segment_mode == "smart" && task.range_mode.load(Ordering::SeqCst)
@@ -2145,6 +2442,19 @@ fn run_http(task: &Arc<HttpTask>) {
             let _ = h.join();
         }
     }
+    // Range 降级：worker 全部停稳后重置单段顺序下，再重新派工
+    if task.range_downgrade_pending.load(Ordering::SeqCst)
+        && !task.paused.load(Ordering::SeqCst)
+        && !task.cancelled.load(Ordering::SeqCst)
+        && !task.failed.load(Ordering::SeqCst) {
+        apply_range_downgrade(task, &part);
+        allowed = 1;
+        sample_at = Instant::now();
+        sample_bytes = task.downloaded.load(Ordering::SeqCst);
+        continue 'manage;
+    }
+    break 'manage;
+    }
     saver_stop.store(true, Ordering::SeqCst);
     let _ = saver.join();
 
@@ -2165,10 +2475,13 @@ fn run_http(task: &Arc<HttpTask>) {
     }
     let total = task.total.load(Ordering::SeqCst);
     let downloaded = task.downloaded.load(Ordering::SeqCst);
-    let all_segments_done = task.segments.lock().unwrap().iter().all(|s| s.remaining() == 0);
-    // 未知总大小时只有干净收尾（段 end 被设为已下量）才算完成，中断不误判
-    let complete = !task.failed.load(Ordering::SeqCst)
-        && ((total > 0 && downloaded >= total) || (total == 0 && all_segments_done));
+    let all_segments_done = task.segments.lock().unwrap().iter()
+        .filter(|s| !s.cancelled.load(Ordering::SeqCst))
+        .all(|s| s.remaining() == 0);
+    // 未知总大小时只有干净收尾（段 end 被设为已下量）才算完成，中断不误判；
+    // 已知总长也要所有段真下完才算完成，防计数误差留洞就改名交付
+    let complete = !task.failed.load(Ordering::SeqCst) && all_segments_done
+        && (total == 0 || downloaded >= total);
     if complete {
         let settings_now = current_settings();
         let mut final_path = path.clone();
@@ -2266,9 +2579,18 @@ fn enrich_from_probe(task: &Arc<HttpTask>, settings: Settings) {
     }
     match (p.total, p.range_ok) {
         (Some(total), true) => {
+            // 已降级单连接的任务绝不再切段（探测说支持 Range、实际分段回 200 的撒谎服务器）
+            if task.sequential_mode.load(Ordering::SeqCst)
+                || task.range_downgrade_pending.load(Ordering::SeqCst) {
+                return;
+            }
             let n = initial_segments(total, effective_cap(&settings), &settings.segment_mode, settings.fixed_segments);
             if n > 1 {
                 let mut segs = task.segments.lock().unwrap();
+                if task.sequential_mode.load(Ordering::SeqCst)
+                    || task.range_downgrade_pending.load(Ordering::SeqCst) {
+                    return;
+                }
                 if segs.len() == 1 && segs[0].start == 0 {
                     let done = segs[0].done.load(Ordering::SeqCst);
                     if done < total {
@@ -2290,7 +2612,7 @@ fn enrich_from_probe(task: &Arc<HttpTask>, settings: Settings) {
             }
         }
         _ => {
-            if !p.range_ok {
+            if !p.range_ok && !task.sequential_mode.load(Ordering::SeqCst) {
                 *task.notice.lock().unwrap() = Some(
                     "这个服务器不支持多段/断点续传（常见于网盘直链限速），只能单段下，慢是服务器限制，不是下载器的问题。".into(),
                 );
@@ -2370,27 +2692,110 @@ fn resume_from_sidecar(task: &Arc<HttpTask>, settings: &Settings, dir: &Path) ->
     true
 }
 
-/// 找一段来下：先找没人下的；smart/max 没有就把剩余最大的一段切一半（work stealing），
-/// fixed 模式段数固定不切。最小段：smart 192KB、max 96KB。
-fn claim_segment(task: &HttpTask) -> Option<Arc<Segment>> {
+/// 找一段来下：先找没人下的；最后 2% 且剩余分段≤空闲连接时尾部抢占最慢段；
+/// smart/max 没有就慢段救援拆分/把剩余最大的一段切一半（work stealing），
+/// fixed 模式段数固定不切（尾部抢占除外，它不改变段的覆盖范围）。
+/// 最小段：smart 192KB、max 96KB。
+fn claim_segment(task: &HttpTask, worker_index: usize) -> Option<Arc<Segment>> {
+    if task.range_downgrade_pending.load(Ordering::SeqCst) {
+        return None; // 正在降级单连接，别再派新段
+    }
     let mut segs = task.segments.lock().unwrap();
     for s in segs.iter() {
-        if s.remaining() > 0 && !s.active.load(Ordering::SeqCst) {
+        if s.remaining() > 0 && !s.active.load(Ordering::SeqCst)
+            && !s.cancelled.load(Ordering::SeqCst)
+        {
+            // 慢连接刚被剔除的段短暂避开原 worker，让空闲连接优先接手
+            if s.avoid_worker.load(Ordering::SeqCst) == worker_index {
+                if let Some(until) = *s.avoid_until.lock().unwrap() {
+                    if Instant::now() < until {
+                        continue;
+                    }
+                }
+            }
             s.active.store(true, Ordering::SeqCst);
             return Some(s.clone());
         }
     }
     let mode = task.segment_mode.lock().unwrap().clone();
+    // ---- 尾部抢占（endgame）：空闲连接重复抢最慢段的尾部，先完成者胜、另一条取消 ----
+    if task.range_mode.load(Ordering::SeqCst) && !task.sequential_mode.load(Ordering::SeqCst) {
+        let total = task.total.load(Ordering::SeqCst);
+        let downloaded = task.downloaded.load(Ordering::SeqCst);
+        let remaining_segments = segs.iter()
+            .filter(|x| x.remaining() > 0 && !x.duplicate_tail.load(Ordering::SeqCst)
+                && !x.cancelled.load(Ordering::SeqCst))
+            .count();
+        let active_segments = segs.iter()
+            .filter(|x| x.active.load(Ordering::SeqCst) && x.remaining() > 0)
+            .count();
+        let desired = if mode == "smart" {
+            // 调度循环智能模式实际派 allowed+1 个 worker（含备用偷段位）
+            (task.allowed_workers.load(Ordering::SeqCst).max(1) + 1)
+                .min(task.threads_limit.load(Ordering::SeqCst).max(1))
+        } else if mode == "fixed" {
+            let total_segs = segs.iter()
+                .filter(|x| !x.duplicate_tail.load(Ordering::SeqCst)).count();
+            task.threads_limit.load(Ordering::SeqCst).max(1).min(total_segs.max(1))
+        } else {
+            task.threads_limit.load(Ordering::SeqCst).max(1)
+        };
+        let idle_connections = desired.saturating_sub(active_segments);
+        // 最慢的活跃段（速度最低；都没速度数据时剩余最大者）
+        let mut slowest: Option<Arc<Segment>> = None;
+        let mut slowest_key: Option<(u64, std::cmp::Reverse<u64>)> = None;
+        for x in segs.iter() {
+            if !x.active.load(Ordering::SeqCst) || x.duplicate_tail.load(Ordering::SeqCst)
+                || x.end.load(Ordering::SeqCst) == u64::MAX || x.remaining() == 0 {
+                continue;
+            }
+            let key = (x.rate_bps.load(Ordering::SeqCst), std::cmp::Reverse(x.remaining()));
+            if slowest_key.map(|k| key < k).unwrap_or(true) {
+                slowest_key = Some(key);
+                slowest = Some(x.clone());
+            }
+        }
+        if let Some(x) = slowest {
+            let already = segs.iter().any(|d| {
+                d.duplicate_tail.load(Ordering::SeqCst) && !d.tail_settled.load(Ordering::SeqCst)
+                    && !d.cancelled.load(Ordering::SeqCst) && d.remaining() > 0
+                    && d.duplicate_of.lock().unwrap().as_ref()
+                        .and_then(|w| w.upgrade())
+                        .map(|o| Arc::ptr_eq(&o, &x)).unwrap_or(false)
+            });
+            if should_tail_steal(downloaded, total, remaining_segments, idle_connections,
+                                 x.remaining(), already,
+                                 x.tail_steal_count.load(Ordering::SeqCst)) {
+                let cur_end = x.end.load(Ordering::SeqCst);
+                let pos = x.start + x.done.load(Ordering::SeqCst);
+                // 从该段已下位置之后再切一刀：重复段下尾部一半，原段继续下，
+                // 谁先覆盖完尾部谁胜，另一条取消（结算见 settle_tail_steal）。
+                let split = pos + (cur_end - pos) / 2;
+                if split > pos && split < cur_end {
+                    let dup = Arc::new(Segment::new(split, cur_end, 0));
+                    dup.duplicate_tail.store(true, Ordering::SeqCst);
+                    *dup.duplicate_of.lock().unwrap() = Some(Arc::downgrade(&x));
+                    dup.active.store(true, Ordering::SeqCst);
+                    x.tail_steal_count.fetch_add(1, Ordering::SeqCst);
+                    task.tail_steals.fetch_add(1, Ordering::SeqCst);
+                    segs.push(dup.clone());
+                    return Some(dup);
+                }
+            }
+        }
+    }
     if mode == "fixed" || segs.len() >= 1024 {
         return None;
     }
     // 尾段最小拆分 64KB：剩余总量不大时放宽，治卡 99% 一段拖尾
-    let total_remaining: u64 = segs.iter().map(|x| x.remaining()).sum();
+    let total_remaining: u64 = segs.iter()
+        .filter(|x| !x.duplicate_tail.load(Ordering::SeqCst) || x.tail_settled.load(Ordering::SeqCst))
+        .map(|x| x.remaining()).sum();
     let min_split = if mode == "max" { MIN_SPLIT_MAX }
         else if total_remaining <= 4 * MIN_SPLIT { 64 * 1024 }
         else { MIN_SPLIT };
     // 慢段救援优先：活跃段速度低于中位数 40% 且拖尾超 10 秒，对半分给空闲 worker
-    if mode != "fixed" {
+    {
         let rates: Vec<u64> = segs.iter()
             .filter(|x| x.active.load(Ordering::SeqCst) && x.remaining() > min_split)
             .map(|x| x.rate_bps.load(Ordering::SeqCst)).filter(|r| *r > 0).collect();
@@ -2399,6 +2804,7 @@ fn claim_segment(task: &HttpTask) -> Option<Arc<Segment>> {
         let mut worst_eta = 0.0f64;
         for x in segs.iter() {
             if !x.active.load(Ordering::SeqCst) || x.end.load(Ordering::SeqCst) == u64::MAX { continue; }
+            if x.duplicate_tail.load(Ordering::SeqCst) && !x.tail_settled.load(Ordering::SeqCst) { continue; }
             let rem = x.remaining();
             if rem <= min_split { continue; }
             let rate = x.rate_bps.load(Ordering::SeqCst);
@@ -2426,6 +2832,7 @@ fn claim_segment(task: &HttpTask) -> Option<Arc<Segment>> {
     let mut best: Option<Arc<Segment>> = None;
     let mut best_rem = min_split;
     for s in segs.iter() {
+        if s.duplicate_tail.load(Ordering::SeqCst) && !s.tail_settled.load(Ordering::SeqCst) { continue; }
         let rem = s.remaining();
         if rem > best_rem && s.end.load(Ordering::SeqCst) != u64::MAX {
             best_rem = rem;
@@ -2448,6 +2855,45 @@ fn claim_segment(task: &HttpTask) -> Option<Arc<Segment>> {
     None
 }
 
+/// 尾部抢占结算：重复段先下完尾部时调用。原段收缩到重复段起点（已越过起点的
+/// 原段连接随即因 pos>=end 取消），任务已下量只补记原段还没下到的那部分，
+/// 重叠字节不重复计数。重复段之后按普通段对待（sidecar/恢复覆盖范围正确）。
+fn settle_tail_steal(task: &HttpTask, dup: &Segment) {
+    if dup.tail_settled.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let orig = dup.duplicate_of.lock().unwrap().as_ref().and_then(|w| w.upgrade());
+    let Some(orig) = orig else { return };
+    let _guard = task.accounting.lock().unwrap();
+    let dup_end = dup.end.load(Ordering::SeqCst);
+    let orig_pos = orig.start + orig.done.load(Ordering::SeqCst);
+    let credit = dup_end.saturating_sub(orig_pos.max(dup.start));
+    if credit > 0 {
+        task.downloaded.fetch_add(credit, Ordering::SeqCst);
+    }
+    // 原段收缩到重复段起点；done 超出新终点的部分封顶，防恢复时重复计数
+    if orig.end.load(Ordering::SeqCst) > dup.start {
+        orig.end.store(dup.start, Ordering::SeqCst);
+    }
+    let cap = orig.end.load(Ordering::SeqCst).saturating_sub(orig.start);
+    if orig.done.load(Ordering::SeqCst) > cap {
+        orig.done.store(cap, Ordering::SeqCst);
+    }
+}
+
+/// 原段先完成时取消抢它尾部的重复段（先到者胜，另一条取消）。
+fn cancel_tail_duplicates(task: &HttpTask, orig: &Arc<Segment>) {
+    let segs = task.segments.lock().unwrap();
+    for d in segs.iter() {
+        if d.duplicate_tail.load(Ordering::SeqCst) && !d.tail_settled.load(Ordering::SeqCst)
+            && d.duplicate_of.lock().unwrap().as_ref().and_then(|w| w.upgrade())
+                .map(|o| Arc::ptr_eq(&o, orig)).unwrap_or(false)
+        {
+            d.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 fn http_worker(task: &Arc<HttpTask>, part: &Path, index: usize) {
     let file = match std::fs::OpenOptions::new().write(true).open(part) {
         Ok(f) => f,
@@ -2461,16 +2907,26 @@ fn http_worker(task: &Arc<HttpTask>, part: &Path, index: usize) {
         if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst) || task.failed.load(Ordering::SeqCst) {
             return;
         }
+        if task.range_downgrade_pending.load(Ordering::SeqCst) {
+            return; // 降级单连接收尾中，调度循环会重新派工
+        }
+        // 403限连接/429/503 降并发后超出上限的 worker 退出，不抢段空转
+        let cc = task.conn_cap.load(Ordering::SeqCst);
+        if cc > 0 && index >= cc {
+            return;
+        }
         // 智能模式回收：超出当前放行数的 worker 下完手头段后退出
         if task.segment_mode.lock().unwrap().as_str() == "smart"
             && task.range_mode.load(Ordering::SeqCst)
             && index >= task.allowed_workers.load(Ordering::SeqCst).max(1) {
             return;
         }
-        let seg = match claim_segment(task) {
+        let seg = match claim_segment(task, index) {
             Some(s) => s,
             None => {
-                let all_done = task.segments.lock().unwrap().iter().all(|s| s.remaining() == 0);
+                let all_done = task.segments.lock().unwrap().iter()
+                    .filter(|s| !s.cancelled.load(Ordering::SeqCst))
+                    .all(|s| s.remaining() == 0);
                 if all_done {
                     return;
                 }
@@ -2480,6 +2936,23 @@ fn http_worker(task: &Arc<HttpTask>, part: &Path, index: usize) {
         };
         let ok = download_segment(task, &file, &seg, index);
         seg.active.store(false, Ordering::SeqCst);
+        let is_dup = seg.duplicate_tail.load(Ordering::SeqCst);
+        if seg.remaining() == 0 && !seg.cancelled.load(Ordering::SeqCst) {
+            if is_dup {
+                settle_tail_steal(task, &seg); // 重复段胜出：原段收缩取消
+            } else {
+                cancel_tail_duplicates(task, &seg); // 原段胜出：重复段取消
+            }
+        }
+        if is_dup && !seg.tail_settled.load(Ordering::SeqCst) {
+            // 重复段输了/失败了：从段表移除，不挡完成判定，也不拖垮整个任务
+            if !ok {
+                task.clear_error();
+            }
+            seg.cancelled.store(true, Ordering::SeqCst);
+            task.segments.lock().unwrap().retain(|s| !Arc::ptr_eq(s, &seg));
+            continue;
+        }
         if !ok {
             task.failed.store(true, Ordering::SeqCst);
             return;
@@ -2491,10 +2964,26 @@ fn http_worker(task: &Arc<HttpTask>, part: &Path, index: usize) {
 fn retry_delay_secs(interval_secs: u64, attempt: u32) -> u64 {
     interval_secs.saturating_mul(attempt as u64).min(60)
 }
-fn retry_sleep(attempt: u32) {
+/// 可打断的重试等待：暂停/取消/降级单连接时立刻醒，不干等退避睡满。
+fn retry_sleep_task(task: &HttpTask, attempt: u32) {
     let secs = retry_delay_secs(current_settings().retry_interval_secs, attempt);
-    if secs > 0 {
-        std::thread::sleep(Duration::from_secs(secs));
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst)
+            || task.range_downgrade_pending.load(Ordering::SeqCst) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+fn sleep_interruptible(task: &HttpTask, dur: Duration) {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst)
+            || task.range_downgrade_pending.load(Ordering::SeqCst) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -2502,7 +2991,10 @@ fn retry_sleep(attempt: u32) {
 /// 断网自动重试计数不在这里清零（防反复断网无限重试），手动继续/完成才清。
 fn note_progress(task: &HttpTask) {
     *task.last_progress.lock().unwrap() = Instant::now();
-    task.clear_error();
+    // 已判失败的任务红字不许被其他连接的迟到进度清掉，失败原因要留给用户看
+    if !task.failed.load(Ordering::SeqCst) {
+        task.clear_error();
+    }
 }
 
 struct ConnGuard<'a>(&'a HttpTask);
@@ -2529,26 +3021,34 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
     let mut attempt: u32 = 0;        // 连续失败（决定退避间隔）
     let mut total_failures: u32 = 0; // 总失败（决定总上限）
     let mut ua_idx: usize = 0;
-    // 返回 Some(true)=段完成，Some(false)=彻底失败，None=已记录重试提示、继续下一轮
+    let mut forbidden_retries: u32 = 0;   // 403 真拒绝已重试次数，上限 3
+    let mut conn_limit_retries: u32 = 0;  // 403 限连接退避次数，不算失败
+    let mut last_evict_check = Instant::now();
     macro_rules! fail_or_retry {
         ($msg:expr) => {{
             attempt += 1;
             total_failures += 1;
             ua_idx += 1;
             if attempt > max_retry || total_failures > max_total_failures {
-                *task.error.lock().unwrap() = Some($msg);
+                // 尾部抢占的重复段失败只放弃重复段，不拖垮整个任务
+                if !seg.duplicate_tail.load(Ordering::SeqCst) || seg.tail_settled.load(Ordering::SeqCst) {
+                    task.failed.store(true, Ordering::SeqCst);
+                    *task.error.lock().unwrap() = Some($msg);
+                }
                 return false;
             }
             *task.error.lock().unwrap() = Some(format!("{}，正在自动重试…", $msg));
-            retry_sleep(attempt);
+            retry_sleep_task(task, attempt);
             continue;
         }};
     }
     loop {
-        if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst) {
+        if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst)
+            || seg.cancelled.load(Ordering::SeqCst)
+            || task.range_downgrade_pending.load(Ordering::SeqCst) {
             return true;
         }
-        // 429/503 降并发后，超出上限的 worker 退出（段留给别人认领）
+        // 429/503/403限连接降并发后，超出上限的 worker 退出（段留给别人认领）
         let cc = task.conn_cap.load(Ordering::SeqCst);
         if cc > 0 && worker_index >= cc {
             return true;
@@ -2567,9 +3067,11 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
             return true;
         }
         let range_mode = task.range_mode.load(Ordering::SeqCst);
-        let range_requested = range_mode || pos > 0;
+        let sequential = task.sequential_mode.load(Ordering::SeqCst);
+        // 降级单连接后只发普通 GET 顺序下，绝不再发 Range（服务器不认，拼段会坏文件）
+        let range_requested = !sequential && (range_mode || pos > 0);
         let (ua_key, ua) = &candidates[ua_idx.min(candidates.len() - 1)];
-        let ag = agent();
+        let ag = agent_for_url(&task.url);
         let mut req = ag.get(&task.url).header("User-Agent", ua.as_str()).header("Accept-Encoding", "identity");
         if range_requested {
             if end == u64::MAX {
@@ -2581,6 +3083,7 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
         for (k, v) in &task.headers {
             req = req.header(k.as_str(), v.as_str());
         }
+        seg.reset_rate_window(); // 新连接单独测速，慢连接剔除只看这条连接
         let resp = match req.call() {
             Ok(r) => r,
             Err(e) => {
@@ -2591,6 +3094,67 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
         let headers = resp.headers().clone();
         let content_length: Option<u64> = headers.get("content-length")
             .and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+        if status == 403 {
+            // 区分限连接与真拒绝：其他连接最近 3 秒还在收数据 = 服务器限连接数。
+            // 刚开下时成功连接可能还没收到首字节，先等几轮再判，防误判真拒绝把任务打死。
+            let mut receiving_others = 0usize;
+            for round in 0..4 {
+                let (receiving, other_active) = {
+                    let segs = task.segments.lock().unwrap();
+                    let receiving = segs.iter()
+                        .filter(|x| !std::ptr::eq(&***x, seg)
+                            && x.active.load(Ordering::SeqCst) && x.remaining() > 0
+                            && x.last_bytes_at.lock().unwrap().elapsed() < Duration::from_secs(3))
+                        .count();
+                    let other_active = segs.iter()
+                        .filter(|x| !std::ptr::eq(&***x, seg)
+                            && x.active.load(Ordering::SeqCst) && x.remaining() > 0)
+                        .count();
+                    (receiving, other_active)
+                };
+                receiving_others = receiving;
+                if receiving > 0 || other_active == 0 || round == 3 {
+                    break;
+                }
+                sleep_interruptible(task, Duration::from_millis(300));
+            }
+            if classify_403(receiving_others) {
+                // 限连接：退避重试，并把域名并发上限记下来（与 429/503 同一套）
+                let cap = receiving_others.max(1);
+                let prev = task.conn_cap.load(Ordering::SeqCst);
+                // 正在收数据的连接数是服务器上限的下界，瞬时少一根不代表上限降了；
+                // 只在首次估计时定上限，之后不下调，免得把域名并发误记成 1 拖慢 24 小时。
+                let new_cap = if prev == 0 { cap } else { prev };
+                task.conn_cap.store(new_cap, Ordering::SeqCst);
+                let allowed = task.allowed_workers.load(Ordering::SeqCst).max(1);
+                task.allowed_workers.store(allowed.min(new_cap), Ordering::SeqCst);
+                note_host_conn_cap(&task.url, new_cap);
+                conn_limit_retries += 1;
+                if conn_limit_retries > 60 {
+                    // 长时间抢不到连接名额：把段还回池子避开一阵，别无限锤服务器
+                    seg.avoid_worker.store(worker_index, Ordering::SeqCst);
+                    *seg.avoid_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(5));
+                    return true;
+                }
+                let backoff_ms = (500u64 << conn_limit_retries.min(3)).min(4000);
+                sleep_interruptible(task, Duration::from_millis(backoff_ms));
+                continue;
+            }
+            // 真拒绝（链接过期/需要登录）：换 UA 重试 3 次，仍 403 判真失败
+            forbidden_retries += 1;
+            ua_idx += 1;
+            if forbidden_retries > max_retry.min(3) {
+                if !seg.duplicate_tail.load(Ordering::SeqCst) || seg.tail_settled.load(Ordering::SeqCst) {
+                    task.failed.store(true, Ordering::SeqCst);
+                }
+                *task.error.lock().unwrap() = Some(
+                    "服务器拒绝访问（403），重试 3 次仍失败，链接可能已过期或需要登录。可以先在浏览器里登录，再复制链接手动添加。".into());
+                return false;
+            }
+            *task.error.lock().unwrap() = Some("服务器返回 403，正在自动重试…".into());
+            retry_sleep_task(task, forbidden_retries);
+            continue;
+        }
         if status >= 400 {
             if status == 416 && task.total.load(Ordering::SeqCst) > 0 && pos >= task.total.load(Ordering::SeqCst) {
                 task.clear_error();
@@ -2608,43 +3172,49 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
             }
             fail_or_retry!(format!("服务器返回 {status}，重试仍失败。链接可能过期，可复制链接手动重新添加"));
         }
-        // Range 响应校验：206 必须对得上请求的起点/终点/总大小；200 整文件则跳过已下部分只取本段
+        // Range 响应校验：206 严格校验起止/总长/体长，不符不写盘判失败重试；
+        // 分段请求回 200 整文件 = 服务器不认 Range，降级单连接顺序下，绝不拼段。
         let mut skip_bytes: u64 = 0;
         if status == 206 {
             let cr = headers.get("content-range").and_then(|v| v.to_str().ok()).and_then(parse_content_range);
-            let total = task.total.load(Ordering::SeqCst);
-            let valid = match cr {
-                Some((cr_start, cr_end, cr_total)) => {
-                    cr_start == pos
-                        && cr_end >= pos
-                        && (end == u64::MAX || cr_end < end)
-                        && (total == 0 || cr_total.map(|t| t == total).unwrap_or(true))
-                        && content_length.map(|cl| cl == cr_end - cr_start + 1).unwrap_or(true)
+            match validate_range_response(pos, end, task.total.load(Ordering::SeqCst), cr, content_length) {
+                Ok(total) => {
+                    if task.total.load(Ordering::SeqCst) == 0 {
+                        task.total.store(total, Ordering::SeqCst);
+                    }
                 }
-                None => false,
-            };
-            if !valid {
-                fail_or_retry!("服务器返回的分段范围对不上（Content-Range 校验失败）".to_string());
+                Err(why) => {
+                    fail_or_retry!(format!("服务器返回的分段范围对不上（{why}），已拒绝写盘"));
+                }
             }
         } else if status == 200 {
-            if range_requested && pos > 0 {
-                // 已下满（pos 到总大小）又被重试拉起：直接算完成，不再报错空转
+            if range_requested {
                 let total = task.total.load(Ordering::SeqCst);
                 if total > 0 && pos >= total {
                     task.clear_error();
                     return true;
                 }
-                // 服务器忽略 Range 返回整文件：跳过已下字节取本段，绝不把整文件写进段中间
-                if content_length.map(|cl| cl <= pos).unwrap_or(false) {
-                    fail_or_retry!("服务器忽略分段请求且返回内容比已下部分还短".to_string());
+                // 降级：通知调度循环停掉所有 worker，重置为单段顺序下（保留连续前缀）
+                *task.notice.lock().unwrap() = Some(
+                    "这个服务器不认分段请求（返回整文件），已自动降级为单连接顺序下载，不会下坏。".into());
+                task.range_downgrade_pending.store(true, Ordering::SeqCst);
+                return true;
+            }
+            if sequential {
+                // 普通 GET 返回整文件：跳过已下的连续前缀，只写后面的部分
+                let total = task.total.load(Ordering::SeqCst);
+                if let Some(cl) = content_length {
+                    if total > 0 && cl != total {
+                        fail_or_retry!(format!("服务器返回整文件大小 {cl} 与已知总长 {total} 不一致，文件可能已变化"));
+                    }
+                    if cl < pos {
+                        fail_or_retry!("服务器返回内容比已下部分还短".to_string());
+                    }
                 }
                 skip_bytes = pos;
-                *task.notice.lock().unwrap() = Some(
-                    "这个服务器不认分段请求（返回整文件），已自动跳过已下部分继续，不会下坏。".into());
-            }
-            if end != u64::MAX {
+            } else if end != u64::MAX {
                 if let Some(cl) = content_length {
-                    if skip_bytes == 0 && cl < end - pos {
+                    if cl < end - pos {
                         fail_or_retry!("服务器返回内容比本段还短，文件可能已变化".to_string());
                     }
                 }
@@ -2652,17 +3222,10 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
         } else {
             fail_or_retry!(format!("服务器返回 {status}，不是预期的文件响应"));
         }
-        if task.total.load(Ordering::SeqCst) == 0 {
-            if status == 206 {
-                if let Some((_, _, Some(t))) = headers.get("content-range")
-                    .and_then(|v| v.to_str().ok()).and_then(parse_content_range) {
-                    task.total.store(t, Ordering::SeqCst);
-                }
-            } else if status == 200 && pos == 0 {
-                if let Some(cl) = content_length {
-                    if cl > 0 {
-                        task.total.store(cl, Ordering::SeqCst);
-                    }
+        if task.total.load(Ordering::SeqCst) == 0 && status == 200 && pos == 0 {
+            if let Some(cl) = content_length {
+                if cl > 0 {
+                    task.total.store(cl, Ordering::SeqCst);
                 }
             }
         }
@@ -2690,13 +3253,15 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                 }
             }
         });
-        let mut received: u64 = 0; // 本响应实际写进文件的字节（不含跳过部分）
+        let mut received: u64 = 0; // 本响应实际收到的字节（不含跳过部分）
         let mut skipped: u64 = 0;
         let mut clean_eof = false;
         let mut read_error: Option<String> = None;
         let mut last_data = Instant::now();
         loop {
-            if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst) {
+            if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst)
+                || seg.cancelled.load(Ordering::SeqCst)
+                || task.range_downgrade_pending.load(Ordering::SeqCst) {
                 return true;
             }
             let cur_pos = seg.start + seg.done.load(Ordering::SeqCst);
@@ -2704,6 +3269,35 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
             if cur_pos >= cur_end {
                 task.clear_error();
                 return true;
+            }
+            // 慢连接剔除：每秒检查一次本连接近 10 秒均速 vs 全体中位数
+            if last_evict_check.elapsed() >= Duration::from_secs(1)
+                && range_mode && !sequential
+                && !seg.duplicate_tail.load(Ordering::SeqCst) {
+                last_evict_check = Instant::now();
+                let (rate, span) = seg.window_rate();
+                let rates: Vec<u64> = task.segments.lock().unwrap().iter()
+                    .filter(|x| x.active.load(Ordering::SeqCst) && x.remaining() > 0
+                        && !x.duplicate_tail.load(Ordering::SeqCst))
+                    .filter_map(|x| {
+                        let (r, sp) = x.window_rate();
+                        (r > 0 && sp >= 2.0).then_some(r)
+                    })
+                    .collect();
+                if rates.len() >= 2 {
+                    let median = median_u64(rates);
+                    if should_evict(rate, median, seg.remaining(), span,
+                                    seg.evict_count.load(Ordering::SeqCst)) {
+                        seg.evict_count.fetch_add(1, Ordering::SeqCst);
+                        task.slow_evictions.fetch_add(1, Ordering::SeqCst);
+                        seg.avoid_worker.store(worker_index, Ordering::SeqCst);
+                        *seg.avoid_until.lock().unwrap() =
+                            Some(Instant::now() + Duration::from_secs(2));
+                        *task.notice.lock().unwrap() = Some(
+                            "已剔除一条明显拖慢的连接，分段已交给其他连接继续。".into());
+                        return true; // 断开还段，空闲连接优先接手
+                    }
+                }
             }
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Ok(chunk)) if chunk.is_empty() => {
@@ -2729,14 +3323,28 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                     }
                     let want = ((cur_end - cur_pos) as usize).min(data.len());
                     if write_at(file, &data[..want], cur_pos).is_err() {
+                        task.failed.store(true, Ordering::SeqCst);
                         *task.error.lock().unwrap() = Some("写文件失败，磁盘可能满了。".into());
                         return false;
                     }
-                    seg.done.fetch_add(want as u64, Ordering::SeqCst);
+                    // 记账封顶：段终点被拆分/尾部结算收缩后，超出新终点的字节
+                    // 不重复计数（那部分由新段/重复段负责）；重复段字节结算时才记。
+                    {
+                        let _guard = task.accounting.lock().unwrap();
+                        let cap = seg.end.load(Ordering::SeqCst).saturating_sub(seg.start);
+                        let done_now = seg.done.load(Ordering::SeqCst);
+                        let new_done = done_now.saturating_add(want as u64).min(cap);
+                        let counted = new_done.saturating_sub(done_now);
+                        seg.done.store(new_done, Ordering::SeqCst);
+                        if !seg.duplicate_tail.load(Ordering::SeqCst)
+                            || seg.tail_settled.load(Ordering::SeqCst) {
+                            task.downloaded.fetch_add(counted, Ordering::SeqCst);
+                        }
+                    }
                     seg.note_bytes();
-                    task.downloaded.fetch_add(want as u64, Ordering::SeqCst);
                     received += want as u64;
                     attempt = 0; // 有进展清连续失败，总失败不清
+                    forbidden_retries = 0;
                     note_progress(task); // 收到数据清红字
                     rate_limit_task(task, want as u64);
                     if seg.remaining() == 0 {
@@ -2780,7 +3388,7 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
             if clean_eof && read_error.is_none() && length_ok {
                 let downloaded = task.downloaded.load(Ordering::SeqCst);
                 task.total.store(downloaded, Ordering::SeqCst);
-                seg.end.store(downloaded, Ordering::SeqCst);
+                seg.end.store(seg.start + seg.done.load(Ordering::SeqCst), Ordering::SeqCst);
                 task.clear_error();
                 return true;
             }
@@ -2968,7 +3576,7 @@ pub fn add_torrent_opts(url: String, opts: AddOptions) -> u64 {
         finished_at: AtomicU64::new(0),
         seed_stopped: AtomicBool::new(false),
         save_dir: Mutex::new(opts.save_dir.clone()),
-        speed_limit_kbps: AtomicU64::new(opts.speed_limit_kbps),
+        speed_limit_kbps: AtomicU64::new(clamp_speed_limit_kbps(opts.speed_limit_kbps)),
         scheduled_at: AtomicU64::new(if scheduled { opts.scheduled_at } else { 0 }),
         auto_retry_count: AtomicU32::new(0),
         next_retry_at: AtomicU64::new(0),
@@ -2982,6 +3590,20 @@ pub fn add_torrent_opts(url: String, opts: AddOptions) -> u64 {
         start_torrent(task);
     }
     id
+}
+
+/// 种子监听端口候选段：首选 16881..16891（段内占用自动顺延下一端口，
+/// librqbit create_tcp_listener 逐个试），整段被占再换下一段，最后随机高位段。
+/// 不开 UPnP：手机移动网络不在自家路由器后，端口映射无意义（功课第 4 节）。
+fn bt_listen_port_ranges() -> Vec<std::ops::Range<u16>> {
+    let seed = (now_unix() ^ (std::process::id() as u64).wrapping_mul(2654435761)) % 20000;
+    let random_base = 40000 + seed as u16;
+    vec![
+        16881..16891,
+        26881..26891,
+        36881..36891,
+        random_base..random_base.saturating_add(10),
+    ]
 }
 
 fn start_torrent(task: Arc<TorrentTask>) {
@@ -3017,33 +3639,60 @@ fn start_torrent(task: Arc<TorrentTask>) {
             match existing {
                 Some(s) => s,
                 None => {
+                    // 建会话串行化：并发加种子只建一个会话，监听端口不打架
+                    let _init_guard = app.torrent_session_init.lock().await;
+                    let existing2 = app.torrent_session.lock().unwrap().clone();
+                    if let Some(s) = existing2 {
+                        s
+                    } else {
                     let dir = PathBuf::from(&settings.download_dir);
                     let _ = std::fs::create_dir_all(&dir);
                     // DHT/额外 Tracker/限速在建会话时定；限速之后可运行时改，
                     // DHT 与 Tracker 改了要重启应用（新会话）才生效，界面上会写明。
+                    // listen_port_range 必须设：不设引擎不开 TCP 监听、announce 端口为 0，
+                    // 别人连不进来，做种是假的（v0.2.9 本地闭环实测根因）。
                     let trackers: std::collections::HashSet<url::Url> = settings.bt_trackers
                         .lines().map(|l| l.trim()).filter(|l| !l.is_empty())
                         .filter_map(|l| url::Url::parse(l).ok()).collect();
-                    let opts = librqbit::SessionOptions {
-                        disable_dht: !settings.bt_dht,
-                        trackers,
-                        ratelimits: librqbit::limits::LimitsConfig {
-                            upload_bps: kbps_to_bps(settings.bt_upload_limit_kbps),
-                            download_bps: kbps_to_bps(settings.speed_limit_kbps),
-                        },
-                        ..Default::default()
-                    };
-                    match librqbit::Session::new_with_opts(dir, opts).await {
-                        Ok(s) => {
+                    let mut created: Option<Arc<librqbit::Session>> = None;
+                    let mut last_err = String::new();
+                    for range in bt_listen_port_ranges() {
+                        let opts = librqbit::SessionOptions {
+                            disable_dht: !settings.bt_dht,
+                            trackers: trackers.clone(),
+                            listen_port_range: Some(range),
+                            enable_upnp_port_forwarding: false,
+                            ratelimits: librqbit::limits::LimitsConfig {
+                                upload_bps: kbps_to_bps(settings.bt_upload_limit_kbps),
+                                download_bps: kbps_to_bps(settings.speed_limit_kbps),
+                            },
+                            ..Default::default()
+                        };
+                        match librqbit::Session::new_with_opts(dir.clone(), opts).await {
+                            Ok(s) => { created = Some(s); break; }
+                            Err(e) => {
+                                last_err = format!("{e:#}");
+                                // 只有端口占用才换段重试，其他失败重试也没用
+                                if !last_err.contains("listening") && !last_err.contains("no free TCP") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    match created {
+                        Some(s) => {
+                            app.bt_listen_port.store(
+                                s.tcp_listen_port().unwrap_or(0) as u64, Ordering::SeqCst);
                             *app.torrent_session.lock().unwrap() = Some(s.clone());
                             s
                         }
-                        Err(e) => {
+                        None => {
                             task.clock.stop();
-                            *task.error.lock().unwrap() = Some(format!("种子引擎启动失败：{e}"));
+                            *task.error.lock().unwrap() = Some(format!("种子引擎启动失败：{last_err}"));
                             *task.state.lock().unwrap() = TaskState::Error;
                             return;
                         }
+                    }
                     }
                 }
             }
@@ -3091,7 +3740,8 @@ fn start_torrent(task: Arc<TorrentTask>) {
         // overwrite 必须 true：librqbit 靠它允许在已有文件上校验续下，
         // file_exists 的 rename/skip 对种子不适用（引擎自己校验已有分片），不做假生效。
         // 单任务限速经 ratelimits 入引擎生效（librqbit 运行时无改单种子限速的接口，
-        // 改了要暂停后重新入引擎/下次启动才生效）；全局限速在会话层同时生效。
+        // 改限速走 set_task_speed_limit 的暂停→移出引擎→重新入引擎自动完成）；
+        // 全局限速在会话层同时生效，运行时改走 session.ratelimits 原子替换。
         let opts = librqbit::AddTorrentOptions {
             overwrite: true,
             output_folder,
@@ -3125,7 +3775,18 @@ fn start_torrent(task: Arc<TorrentTask>) {
 }
 
 fn kbps_to_bps(kbps: u64) -> Option<std::num::NonZeroU32> {
+    // 非零下限钳 16KiB/s：令牌桶小于单块请求时 librqbit 会拒请求断连接
+    let kbps = clamp_speed_limit_kbps(kbps);
     if kbps == 0 { None } else { std::num::NonZeroU32::new((kbps.saturating_mul(1024)).min(u32::MAX as u64) as u32) }
+}
+/// 全局/上传限速运行时改：直链走原子共享值，种子走会话限速器原子替换，立刻生效。
+fn apply_runtime_limits() {
+    let cs = current_settings();
+    sync_global_speed_limit(cs.speed_limit_kbps);
+    if let Some(session) = app().torrent_session.lock().unwrap().clone() {
+        session.ratelimits.set_upload_bps(kbps_to_bps(cs.bt_upload_limit_kbps));
+        session.ratelimits.set_download_bps(kbps_to_bps(cs.speed_limit_kbps));
+    }
 }
 
 /// 做种策略监控：下完后按设置决定继续做种还是停。
@@ -3175,7 +3836,8 @@ fn seed_policy_tick() {
     }
 }
 
-/// 全局限速直链+种子合计：直链走全局限速器，种子会话限速 = 全局 - 直链当前速度（最低 1KB/s 保活）。
+/// 全局限速直链+种子合计：直链走全局限速器，种子会话限速 = 全局 - 直链当前速度
+/// （最低 16KiB/s，低于单块请求令牌桶会拒请求断连接，宁可合计略超也不断种子）。
 fn global_limit_tick() {
     let settings = current_settings();
     let Some(session) = app().torrent_session.lock().unwrap().clone() else { return };
@@ -3203,7 +3865,7 @@ fn global_limit_tick() {
         bps
     };
     let global_bps = settings.speed_limit_kbps.saturating_mul(1024);
-    let torrent_bps = global_bps.saturating_sub(http_bps).max(1024);
+    let torrent_bps = global_bps.saturating_sub(http_bps).max(16 * 1024);
     session.ratelimits.set_download_bps(std::num::NonZeroU32::new(torrent_bps.min(u32::MAX as u64) as u32));
 }
 
@@ -3371,7 +4033,7 @@ fn network_retry_tick() {
 
 const MAX_TORRENT_BYTES: u64 = 16 * 1024 * 1024; // 远程 .torrent 大小上限 16MB
 fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let ag = agent();
+    let ag = agent_for_url(url);
     let settings = current_settings();
     let candidates = settings.ua_candidates(host_of(url).as_deref());
     let mut last_err = String::new();
@@ -3395,6 +4057,9 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
 }
 fn fetch_bytes_once(ag: &ureq::Agent, url: &str, ua: &str) -> Result<Vec<u8>, String> {
     let resp = ag.get(url).header("User-Agent", ua).call().map_err(|e| friendly_http_error(&e))?;
+    if resp.status().as_u16() >= 400 {
+        return Err(format!("服务器返回 {}，种子文件下载失败。", resp.status().as_u16()));
+    }
     if let Some(cl) = resp.headers().get("content-length")
         .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
         if cl > MAX_TORRENT_BYTES {
@@ -4018,12 +4683,47 @@ fn schedule_task(id: u64, at: u64) -> bool {
     promote_queued();
     true
 }
-/// 单任务限速：直链立刻生效；种子下次入引擎生效（librqbit 运行时无接口）。
+/// 单任务限速（接口：POST /api/task/{id}/speed-limit，body {"speed_limit_kbps": N}，
+/// N=0 不限，非零下限钳 16KiB/s）。
+/// 直链：原子值立刻生效，不用暂停。种子：librqbit 无运行时改单种子限速接口，
+/// 自动暂停→移出引擎（不删文件）→按新限速重新入引擎恢复，断点靠校验续上，
+/// 只是连接短暂重建；已暂停/已停做种的任务只移出引擎，等用户继续时按新限速入引擎。
 fn set_task_speed_limit(id: u64, kbps: u64) -> bool {
+    let kbps = clamp_speed_limit_kbps(kbps);
     let Some(entry) = find_task(id) else { return false };
     match &entry.kind {
-        TaskKind::Http(t) => t.speed_limit_kbps.store(kbps, Ordering::SeqCst),
-        TaskKind::Torrent(t) => t.speed_limit_kbps.store(kbps, Ordering::SeqCst),
+        TaskKind::Http(t) => {
+            if t.speed_limit_kbps.swap(kbps, Ordering::SeqCst) != kbps {
+                t.limiter.reset();
+            }
+        }
+        TaskKind::Torrent(t) => {
+            let old = t.speed_limit_kbps.swap(kbps, Ordering::SeqCst);
+            if old != kbps {
+                let state = *t.state.lock().unwrap();
+                let was_active = matches!(state, TaskState::Downloading | TaskState::Probing)
+                    || (state == TaskState::Done && !t.seed_stopped.load(Ordering::SeqCst));
+                let handle = t.handle.lock().unwrap().clone();
+                let session = app().torrent_session.lock().unwrap().clone();
+                if let (Some(handle), Some(session)) = (handle, session) {
+                    let stats = handle.stats();
+                    t.cached_downloaded.store(stats.progress_bytes, Ordering::SeqCst);
+                    t.cached_total.store(stats.total_bytes, Ordering::SeqCst);
+                    let task = t.clone();
+                    app().runtime.spawn(async move {
+                        let tid = handle.id();
+                        let _ = session.delete(tid.into(), false).await;
+                        *task.handle.lock().unwrap() = None;
+                        // 移出引擎期间用户暂停/删除了任务，就不要擅自恢复
+                        let state_now = *task.state.lock().unwrap();
+                        if was_active && find_task(task.id).is_some()
+                            && !matches!(state_now, TaskState::Paused | TaskState::Scheduled) {
+                            start_torrent(task); // 按新限速重新入引擎自动恢复
+                        }
+                    });
+                }
+            }
+        }
     }
     save_tasks();
     true
@@ -4206,6 +4906,9 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
                 "threads_limit": threads_limit,
                 "auto_retry_count": t.auto_retry_count.load(Ordering::SeqCst),
                 "next_retry_at": t.next_retry_at.load(Ordering::SeqCst),
+                "slow_evictions": t.slow_evictions.load(Ordering::SeqCst),
+                "tail_steals": t.tail_steals.load(Ordering::SeqCst),
+                "sequential_mode": t.sequential_mode.load(Ordering::SeqCst),
             })
         }
         TaskKind::Torrent(t) => {
@@ -4275,6 +4978,7 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
                 "threads_limit": current_settings().threads,
                 "auto_retry_count": t.auto_retry_count.load(Ordering::SeqCst),
                 "next_retry_at": t.next_retry_at.load(Ordering::SeqCst),
+                "bt_listen_port": app().bt_listen_port.load(Ordering::SeqCst),
             })
         }
     }
@@ -4363,7 +5067,7 @@ fn parse_trackers(text: &str) -> Vec<String> {
 }
 fn fetch_tracker_source(url: &str) -> Result<Vec<String>, String> {
     // 单源连接 5 秒、总时限 15 秒，不再串行干等几十秒
-    let ag = agent_timed(5, 15);
+    let ag = agent_timed_for_url(5, 15, url);
     let resp = ag.get(url).header("User-Agent", ua_preset("chrome").as_str()).call()
         .map_err(|e| friendly_http_error(&e))?;
     if resp.status().as_u16() >= 400 {
@@ -4605,6 +5309,7 @@ fn handle_request(mut req: tiny_http::Request) {
             // 代理留空时说明实际走哪：manual 手动 / system_env 系统环境变量 / none 直连（不下发代理密码）
             let (_effective, source) = effective_proxy(&s.proxy_url);
             v["proxy_effective_source"] = serde_json::json!(source);
+            v["bt_listen_port"] = serde_json::json!(app.bt_listen_port.load(Ordering::SeqCst));
             let _ = req.respond(json_response(v));
         }
         ("POST", "/api/trackers/update") => {
@@ -4731,12 +5436,8 @@ fn handle_request(mut req: tiny_http::Request) {
                     *app.settings.lock().unwrap() = s;
                 }
             }
-            // 种子上传/全局下载限速运行时改（会话已建时）
-            if let Some(session) = app.torrent_session.lock().unwrap().clone() {
-                let cs = current_settings();
-                session.ratelimits.set_upload_bps(kbps_to_bps(cs.bt_upload_limit_kbps));
-                session.ratelimits.set_download_bps(kbps_to_bps(cs.speed_limit_kbps));
-            }
+            // 全局/上传限速运行时改：直链原子共享值 + 种子会话限速器，立刻生效
+            apply_runtime_limits();
             auto_clean_done();
             promote_queued(); // 并发上限调大时排队的立刻接上
             let _ = req.respond(json_response(match err {
@@ -5591,6 +6292,107 @@ mod tests {
         let saved = snapshot_saved_tasks();
         assert!(saved.iter().any(|t| t.id == id));
         let _ = task_json(&find_task(id).unwrap());
+    }
+
+    #[test]
+    fn proxy_bypass_localhost_and_no_proxy() {
+        // localhost 永远直连，与 NO_PROXY 无关
+        assert!(proxy_bypassed_for("localhost", Some(8080), ""));
+        assert!(proxy_bypassed_for("127.0.0.1", Some(80), ""));
+        assert!(proxy_bypassed_for("127.5.6.7", Some(80), ""));
+        assert!(proxy_bypassed_for("::1", Some(80), ""));
+        assert!(proxy_bypassed_for("[::1]", Some(80), ""));
+        assert!(proxy_bypassed_for("foo.localhost", Some(80), ""));
+        // NO_PROXY 域名后缀 / 点前缀 / 星号
+        assert!(proxy_bypassed_for("example.com", Some(443), "example.com"));
+        assert!(proxy_bypassed_for("www.example.com", Some(443), ".example.com"));
+        assert!(proxy_bypassed_for("www.example.com", Some(443), "other.com, example.com"));
+        assert!(!proxy_bypassed_for("badexample.com", Some(443), "example.com"));
+        assert!(proxy_bypassed_for("anything.example", Some(80), "*"));
+        // host:port 只豁免对上端口的
+        assert!(proxy_bypassed_for("example.com", Some(8080), "example.com:8080"));
+        assert!(!proxy_bypassed_for("example.com", Some(443), "example.com:8080"));
+        // IPv4 CIDR
+        assert!(proxy_bypassed_for("192.168.1.50", Some(80), "192.168.0.0/16"));
+        assert!(!proxy_bypassed_for("10.0.0.50", Some(80), "192.168.0.0/16"));
+        // 没命中走代理
+        assert!(!proxy_bypassed_for("example.com", Some(443), ""));
+        assert!(!proxy_bypassed_for("example.com", Some(443), "other.com"));
+    }
+
+    #[test]
+    fn range_response_strict_validation() {
+        // 完全一致才通过
+        assert_eq!(validate_range_response(100, 200, 1000, Some((100, 199, Some(1000))), Some(100)), Ok(1000));
+        // 起点撒谎
+        assert!(validate_range_response(100, 200, 1000, Some((0, 99, Some(1000))), Some(100)).is_err());
+        // 终点短一截（服务器擅自截断范围）
+        assert!(validate_range_response(100, 200, 1000, Some((100, 150, Some(1000))), Some(51)).is_err());
+        // 总长不一致 / 总长为 *
+        assert!(validate_range_response(100, 200, 1000, Some((100, 199, Some(2000))), Some(100)).is_err());
+        assert!(validate_range_response(100, 200, 1000, Some((100, 199, None)), Some(100)).is_err());
+        // 体长不一致 / 没给体长
+        assert!(validate_range_response(100, 200, 1000, Some((100, 199, Some(1000))), Some(99)).is_err());
+        assert!(validate_range_response(100, 200, 1000, Some((100, 199, Some(1000))), None).is_err());
+        // 没 Content-Range
+        assert!(validate_range_response(100, 200, 1000, None, Some(100)).is_err());
+        // 开区间 bytes=900- 终点必须是总长-1
+        assert_eq!(validate_range_response(900, u64::MAX, 1000, Some((900, 999, Some(1000))), Some(100)), Ok(1000));
+        assert!(validate_range_response(900, u64::MAX, 1000, Some((900, 950, Some(1000))), Some(51)).is_err());
+        // 未知总长时以 Content-Range 总长为准
+        assert_eq!(validate_range_response(0, 100, 0, Some((0, 99, Some(1000))), Some(100)), Ok(1000));
+    }
+
+    #[test]
+    fn forbidden_classification_and_limit_clamp() {
+        assert!(classify_403(2));   // 其他连接在收数据 = 限连接
+        assert!(!classify_403(0));  // 没人收数据 = 真拒绝
+        assert_eq!(clamp_speed_limit_kbps(0), 0);
+        assert_eq!(clamp_speed_limit_kbps(1), 16);
+        assert_eq!(clamp_speed_limit_kbps(16), 16);
+        assert_eq!(clamp_speed_limit_kbps(512), 512);
+        assert_eq!(kbps_to_bps(0), None);
+        assert_eq!(kbps_to_bps(1).unwrap().get(), 16 * 1024);
+        assert_eq!(kbps_to_bps(100).unwrap().get(), 100 * 1024);
+        // 全局限速原子共享值运行时改
+        sync_global_speed_limit(8);
+        assert_eq!(global_speed_limit_kbps(), 16);
+        sync_global_speed_limit(256);
+        assert_eq!(global_speed_limit_kbps(), 256);
+        sync_global_speed_limit(0);
+        assert_eq!(global_speed_limit_kbps(), 0);
+    }
+
+    #[test]
+    fn slow_evict_and_tail_steal_decisions() {
+        // 慢连接：均速不到中位数 1/4、剩余大、观察够、同段剔除未满 2 次
+        assert!(should_evict(100_000, 1_000_000, 4 * 1024 * 1024, 10.0, 0));
+        assert!(should_evict(100_000, 1_000_000, 4 * 1024 * 1024, 10.0, 1));
+        assert!(!should_evict(100_000, 1_000_000, 4 * 1024 * 1024, 10.0, 2)); // 同段最多剔 2 次
+        assert!(!should_evict(300_000, 1_000_000, 4 * 1024 * 1024, 10.0, 0)); // 没慢到 1/4
+        assert!(!should_evict(100_000, 1_000_000, 256 * 1024, 10.0, 0));       // 剩余不大
+        assert!(!should_evict(100_000, 1_000_000, 4 * 1024 * 1024, 2.0, 0));   // 观察太短
+        assert!(!should_evict(0, 1_000_000, 4 * 1024 * 1024, 10.0, 0));        // 停滞走空闲超时
+        assert!(!should_evict(100_000, 0, 4 * 1024 * 1024, 10.0, 0));
+        // 尾部抢占：最后 2%、剩余分段≤空闲连接、最慢段剩余够大
+        assert!(should_tail_steal(990, 1000, 1, 3, 512 * 1024, false, 0));
+        assert!(should_tail_steal(980, 1000, 2, 2, 512 * 1024, false, 1));
+        assert!(!should_tail_steal(970, 1000, 1, 3, 512 * 1024, false, 0)); // 还没到最后 2%
+        assert!(!should_tail_steal(990, 1000, 4, 3, 512 * 1024, false, 0)); // 剩余分段比空闲多
+        assert!(!should_tail_steal(990, 1000, 1, 3, 64 * 1024, false, 0));  // 尾巴太小
+        assert!(!should_tail_steal(990, 1000, 1, 3, 512 * 1024, true, 0));  // 已有重复段在抢
+        assert!(!should_tail_steal(990, 1000, 1, 3, 512 * 1024, false, 2)); // 同段最多抢 2 次
+        assert!(!should_tail_steal(990, 0, 1, 3, 512 * 1024, false, 0));
+    }
+
+    #[test]
+    fn bt_listen_ranges_fallback_order() {
+        let ranges = bt_listen_port_ranges();
+        assert_eq!(ranges[0], 16881..16891);
+        assert!(ranges.len() >= 3);
+        for r in &ranges {
+            assert!(r.start > 0 && r.end > r.start && r.end <= 65535);
+        }
     }
 
 }

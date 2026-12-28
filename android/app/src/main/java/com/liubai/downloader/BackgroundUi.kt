@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
@@ -34,7 +35,7 @@ fun AppBackground(pal: Pal, dark: Boolean) {
     Box(modifier = Modifier.fillMaxSize()) {
         when (type) {
             1 -> {
-                val bitmap = remember(path) {
+                val androidBitmap = remember(path) {
                     try {
                         // 大图先采样缩小，防 OOM；背景不需要原图分辨率
                         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -46,27 +47,66 @@ fun AppBackground(pal: Pal, dark: Boolean) {
                         BitmapFactory.decodeFile(
                             path,
                             BitmapFactory.Options().apply { inSampleSize = sample },
-                        )?.asImageBitmap()
+                        )
                     } catch (e: Exception) {
                         null
                     }
                 }
-                if (bitmap != null) {
+                // v0.2.10 算背景平均亮度，palette 据此切字色/衬底明暗
+                LaunchedEffect(androidBitmap) {
+                    UiPrefs.bgLuminance = androidBitmap?.let { averageLuminance(it) } ?: -1f
+                }
+                if (androidBitmap != null) {
                     Image(
-                        bitmap = bitmap,
+                        bitmap = remember(androidBitmap) { androidBitmap.asImageBitmap() },
                         contentDescription = null,
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop,
                     )
                 }
             }
-            2 -> VideoBackground(file)
+            2 -> {
+                // 视频背景亮度未知：palette 走深衬底+白字的安全档
+                LaunchedEffect(path) { UiPrefs.bgLuminance = -1f }
+                VideoBackground(file)
+            }
         }
-        // v0.2.9 卡片全透明，遮罩只留薄薄一层，可读性靠文字阴影
+        // v0.2.10 全屏遮罩仍薄（保背景通透），可读性靠文字区衬底+强阴影+字色自适应
         Box(
             modifier = Modifier.fillMaxSize()
-                .background(pal.bg.copy(alpha = if (dark) 0.12f else 0.08f)),
+                .background(pal.bg.copy(alpha = if (dark) 0.10f else 0.06f)),
         )
+    }
+}
+
+/**
+ * 背景图平均亮度（0~1）：网格采样约 32x32 个像素算相对亮度均值。
+ * 饱和色（如红色彼岸花）亮度不高，衬底/字色选择要把这点算进去，所以用
+ * 0.2126R+0.7152G+0.0722B 的感知权重而不是简单平均。
+ */
+fun averageLuminance(bitmap: android.graphics.Bitmap): Float {
+    return try {
+        val stepX = (bitmap.width / 32).coerceAtLeast(1)
+        val stepY = (bitmap.height / 32).coerceAtLeast(1)
+        var sum = 0.0
+        var count = 0
+        var y = stepY / 2
+        while (y < bitmap.height) {
+            var x = stepX / 2
+            while (x < bitmap.width) {
+                val px = bitmap.getPixel(x, y)
+                val r = android.graphics.Color.red(px) / 255.0
+                val g = android.graphics.Color.green(px) / 255.0
+                val b = android.graphics.Color.blue(px) / 255.0
+                sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+                count++
+                x += stepX
+            }
+            y += stepY
+        }
+        if (count == 0) -1f else (sum / count).toFloat().coerceIn(0f, 1f)
+    } catch (e: Exception) {
+        -1f
     }
 }
 

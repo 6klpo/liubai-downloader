@@ -9,6 +9,8 @@ import android.os.Bundle
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.view.WindowManager
 import android.webkit.MimeTypeMap
 import android.widget.Toast
@@ -147,6 +149,9 @@ object CoreBootstrap {
     }
 }
 
+/** 剪贴板本地轻提示：和「没识别」区分开，让用户知道链接被认出来了、只是不重复弹下载框。 */
+data class ClipLocalNotice(val link: String, val kind: ClipboardLogic.Decision)
+
 class MainActivity : ComponentActivity() {
     companion object {
         init {
@@ -161,7 +166,29 @@ class MainActivity : ComponentActivity() {
 
     private var clipboard: ClipboardManager? = null
     private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
-    private var lastClip = ""
+
+    /**
+     * 剪贴板状态机（v0.2.10）：
+     * - lastRawClip：上次读到的剪贴板原文。内容没变时 300ms 轮询不重复处理；
+     *   换过别的内容（哪怕不是链接）就清 lastHandledLink，同一链接再复制回来能重新提示。
+     * - lastHandledLink：已上报/已提示过的链接，防同一内容反复弹。
+     */
+    private var lastRawClip: String? = null
+    private var lastHandledLink = ""
+    private val clipHandler = Handler(Looper.getMainLooper())
+    private var clipPolling = false
+    private val clipPollRunnable = object : Runnable {
+        override fun run() {
+            if (!clipPolling) return
+            checkClipboard()
+            clipHandler.postDelayed(this, 300)
+        }
+    }
+
+    /** 本地轻提示（已下过/类型不在监视范围/以前忽略过），界面渲染成卡片。 */
+    var clipLocalNotice by mutableStateOf<ClipLocalNotice?>(null)
+        private set
+
     private var pendingShareLink by mutableStateOf<String?>(null)
     private var pendingShareTorrent by mutableStateOf<TorrentMagnet.TorrentInfo?>(null)
 
@@ -188,10 +215,19 @@ class MainActivity : ComponentActivity() {
         setContent {
           val baseDensity = LocalDensity.current
           CompositionLocalProvider(
-            // v0.2.9 上传背景后卡片全透明，文字加阴影保证看清
-            LocalTextStyle provides if (UiPrefs.bgType != 0 && UiPrefs.bgPath.isNotEmpty())
-                TextStyle(shadow = Shadow(color = Color.Black.copy(alpha = 0.85f), offset = GeoOffset(0f, 1.5f), blurRadius = 4f))
-            else TextStyle.Default,
+            // v0.2.10 背景下文字强阴影/描边感：阴影色与字色反着来（深字配白影、白字配黑影），
+            // 双层感靠大模糊+偏移；衬底和字色自适应在 palette() 里。
+            LocalTextStyle provides if (UiPrefs.hasBg) {
+                val darkTextOnBg = UiPrefs.bgLuminance >= 0.55f
+                TextStyle(
+                    shadow = Shadow(
+                        color = if (darkTextOnBg) Color.White.copy(alpha = 0.95f)
+                        else Color.Black.copy(alpha = 0.95f),
+                        offset = GeoOffset(0f, 1.5f),
+                        blurRadius = 7f,
+                    ),
+                )
+            } else TextStyle.Default,
             LocalDensity provides Density(
                 baseDensity.density * UiPrefs.uiScale,
                 baseDensity.fontScale * UiPrefs.fontScale,
@@ -228,6 +264,8 @@ class MainActivity : ComponentActivity() {
                 shareLink = pendingShareLink,
                 shareTorrent = pendingShareTorrent,
                 onShareLinkConsumed = { pendingShareLink = null; pendingShareTorrent = null },
+                clipLocalNotice = clipLocalNotice,
+                onClipLocalNoticeConsumed = { clipLocalNotice = null },
             )
           }
         }
@@ -244,29 +282,60 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (ClipboardGuard.enabled(this)) reportClipboard() // 只看剪贴板最新一条
+        // 安卓 10+ 只有拿到窗口焦点才能读剪贴板，onResume 时焦点常还没到，
+        // 这里只做一件事：若已有焦点就启动轮询；没焦点等 onWindowFocusChanged。
+        if (hasWindowFocus()) startClipPolling()
     }
 
-    // v0.2.9 回前台即认：窗口拿到焦点瞬间读剪贴板，不等轮询（学 ADM/Seal）
+    override fun onPause() {
+        stopClipPolling()
+        super.onPause()
+    }
+
+    // v0.2.10 回前台即认：拿到焦点后立刻读 + 150/450/1000ms 各补读一次
+    // （鸿蒙剪贴板在切回瞬间偶发延迟/读空），之后 300ms 轮询真读系统剪贴板兜底。
+    // 旧版所谓 300ms 轮询只查核心状态、从不重读剪贴板，焦点瞬间读空就永远错过。
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && ClipboardGuard.enabled(this)) reportClipboard()
+        if (hasFocus) {
+            startClipPolling()
+            for (delayMs in longArrayOf(150, 450, 1000)) {
+                clipHandler.postDelayed({ if (hasWindowFocus()) checkClipboard() }, delayMs)
+            }
+        } else {
+            stopClipPolling()
+        }
     }
 
-    /** 剪贴板识别开关：开才注册监听，关立刻注销。设置页切换时由界面调用。 */
+    private fun startClipPolling() {
+        if (!ClipboardGuard.enabled(this) || clipPolling) return
+        clipPolling = true
+        clipHandler.post(clipPollRunnable)
+    }
+
+    private fun stopClipPolling() {
+        clipPolling = false
+        clipHandler.removeCallbacks(clipPollRunnable)
+    }
+
+    /** 剪贴板识别开关：开才注册监听+轮询，关立刻注销并停轮询。设置页切换时由界面调用。 */
     fun setClipboardWatchEnabled(enabled: Boolean) {
         val cm = clipboard ?: (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
             .also { clipboard = it }
         if (enabled) {
             if (clipListener == null) {
-                val listener = ClipboardManager.OnPrimaryClipChangedListener { reportClipboard() }
+                val listener = ClipboardManager.OnPrimaryClipChangedListener { checkClipboard() }
                 clipListener = listener
                 cm.addPrimaryClipChangedListener(listener)
             }
+            if (hasWindowFocus()) startClipPolling()
         } else {
             clipListener?.let { cm.removePrimaryClipChangedListener(it) }
             clipListener = null
-            lastClip = ""
+            stopClipPolling()
+            lastRawClip = null
+            lastHandledLink = ""
+            clipLocalNotice = null
         }
     }
 
@@ -326,7 +395,22 @@ class MainActivity : ComponentActivity() {
             return
         }
         val text = when (intent.action) {
-            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            Intent.ACTION_SEND -> {
+                // 分享入口（清单已注册 ACTION_SEND text/plain）：链接可能在正文、标题，
+                // 或 intent 自带的 ClipData 里（部分应用只塞那里），都看一遍
+                val fromClip = try {
+                    intent.clipData?.takeIf { it.itemCount > 0 }
+                        ?.getItemAt(0)?.coerceToText(this)?.toString()
+                } catch (e: Exception) {
+                    null
+                }
+                listOf(
+                    intent.getStringExtra(Intent.EXTRA_TEXT),
+                    intent.getStringExtra(Intent.EXTRA_SUBJECT),
+                    fromClip,
+                ).firstOrNull { !it.isNullOrBlank() && CoreApi.extractLink(it) != null }
+                    ?: intent.getStringExtra(Intent.EXTRA_TEXT)
+            }
             Intent.ACTION_VIEW -> intent.data?.toString()
             else -> null
         }
@@ -339,26 +423,87 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun reportClipboard() {
+    /**
+     * 读一次系统剪贴板并按 ClipboardLogic 决策处理。
+     * 调用时机：拿到焦点、焦点后补读、300ms 轮询、剪贴板变化回调。
+     * 内容没变直接返回（轮询不重复处理）；换过内容才重新决策。
+     */
+    private fun checkClipboard() {
         try {
             if (!ClipboardGuard.enabled(this)) return
+            if (!hasWindowFocus()) return // 没焦点读不到（安卓 10+），等焦点回调/轮询
             val cm = clipboard ?: return
-            if (!cm.hasPrimaryClip()) return
-            val clip: ClipData = cm.primaryClip ?: return
-            if (clip.itemCount == 0) return
-            val text = clip.getItemAt(0).coerceToText(this)?.toString()?.trim() ?: return
-            // 带标题文本提取链接；普通文本不看、不上报
-            val link = CoreApi.extractLink(text) ?: return
-            if (link == lastClip) return
-            // 自己复制出去的链接不反弹；忽略过的持久化不再弹；不在监视扩展名内的不探测
-            if (ClipboardGuard.isSelfCopied(this, link)) return
-            if (ClipboardGuard.isIgnored(this, link)) return
-            if (!ClipboardGuard.extAllowed(this, link)) return
-            lastClip = link
-            Thread { CoreApi.clipboardReport(link) }.start()
+            if (!cm.hasPrimaryClip()) {
+                onClipContentChanged(null)
+                return
+            }
+            val clip: ClipData = cm.primaryClip ?: return // 读空不算内容变化，等补读/轮询
+            if (clip.itemCount == 0) {
+                onClipContentChanged(null)
+                return
+            }
+            val text = clip.getItemAt(0).coerceToText(this)?.toString()?.trim()
+            onClipContentChanged(text)
         } catch (e: Exception) {
-            // 剪贴板读不到就算了，不打扰用户
+            // 剪贴板读不到（鸿蒙权限/延迟）不打扰用户，轮询下一轮再试
         }
+    }
+
+    private fun onClipContentChanged(text: String?) {
+        if (text == lastRawClip) return // 同一内容重复读到，不重复弹
+        lastRawClip = text
+        // 内容换过：同一链接再复制回来要能重新提示，先清已处理标记
+        lastHandledLink = ""
+        if (text.isNullOrEmpty()) return
+        // 带标题文本提取链接；普通文本不看、不上报
+        val link = CoreApi.extractLink(text) ?: return
+        val (exts, extsSet) = ClipboardGuard.extConfig(this)
+        val extAllowed = ClipboardLogic.extAllowed(link, exts, extsSet)
+        val selfCopied = ClipboardGuard.isSelfCopied(this, link)
+        val ignored = ClipboardGuard.isIgnored(this, link)
+        // 已下过判断要问核心任务列表，放后台线程；决策本身是纯逻辑（ClipboardLogic）
+        Thread {
+            val knownUrls = CoreApi.fetchTasks()?.map { it.url }?.toSet() ?: emptySet()
+            val decision = ClipboardLogic.decide(
+                link = link,
+                lastHandledLink = lastHandledLink,
+                selfCopied = selfCopied,
+                ignored = ignored,
+                extAllowed = extAllowed,
+                knownTaskUrls = knownUrls,
+            )
+            runOnUiThread {
+                // 决策期间剪贴板又换了内容就作废，别弹过期链接
+                if (lastRawClip != text) return@runOnUiThread
+                when (decision) {
+                    ClipboardLogic.Decision.REPORT -> {
+                        lastHandledLink = link
+                        Thread {
+                            // 上报失败（核心还没起来）清标记，轮询/下次回前台还能重试，
+                            // 不像旧版先记 lastClip 再上报、失败就永远压掉
+                            if (!CoreApi.clipboardReport(link)) {
+                                runOnUiThread {
+                                    if (lastHandledLink == link) {
+                                        lastHandledLink = ""
+                                        lastRawClip = null
+                                    }
+                                }
+                            }
+                        }.start()
+                    }
+                    ClipboardLogic.Decision.ALREADY_USED,
+                    ClipboardLogic.Decision.EXT_BLOCKED,
+                    ClipboardLogic.Decision.IGNORED_BEFORE -> {
+                        lastHandledLink = link
+                        clipLocalNotice = ClipLocalNotice(link, decision)
+                    }
+                    else -> {
+                        // SELF_COPIED / DUPLICATE / NOT_LINK 静默，但记下已处理防轮询反复决策
+                        lastHandledLink = link
+                    }
+                }
+            }
+        }.start()
     }
 
 }
@@ -415,40 +560,61 @@ fun palette(dark: Boolean, accent: Int = 0): Pal {
         THEME_PACK_CUSTOM -> Color(UiPrefs.customColor)
         else -> pack.primary
     }
-    // v0.2.9：平时卡片亚克力；上传背景后卡片全透明，只靠文字阴影保可读
-    val acrylic = UiPrefs.bgType != 0 && UiPrefs.bgPath.isNotEmpty()
-    val cardAlpha = if (acrylic) 0f else 1f
-    val chipAlpha = if (acrylic) 0.18f else 1f
+    if (UiPrefs.hasBg) {
+        // v0.2.10 背景下可读性：透明保留，但文字区衬一层淡底、字色按背景明暗自动切。
+        // 背景偏亮（平均亮度>=0.55）-> 深字 + 淡亮衬底；偏暗/视频未知 -> 白字 + 淡暗衬底。
+        // 衬底只衬卡片/标签这些文字区（pal.card/chipBg），不整屏压暗，背景照样透出来。
+        val lum = UiPrefs.bgLuminance
+        return if (lum >= 0.55f) {
+            Pal(
+                bg = pack.lightBg,
+                card = Color.White.copy(alpha = 0.42f),
+                text = Color(0xFF0B1526),
+                sub = Color(0xFF2C3E55),
+                line = Color.Black.copy(alpha = 0.22f),
+                chipBg = Color.White.copy(alpha = 0.58f),
+                primary = primary,
+            )
+        } else {
+            Pal(
+                bg = pack.darkBg,
+                card = Color.Black.copy(alpha = 0.40f),
+                text = Color(0xFFF4F7FC),
+                sub = Color(0xFFD7E1EF),
+                line = Color.White.copy(alpha = 0.28f),
+                chipBg = Color.Black.copy(alpha = 0.50f),
+                primary = primary,
+            )
+        }
+    }
     return if (dark) {
-        // 彩虹时背景/卡片跟随色相微变（低饱和深色）
         val bg = pack.darkBg
         val card = pack.darkCard
         Pal(
-            bg = bg, card = card.copy(alpha = cardAlpha), text = Color(0xFFE8EDF5),
+            bg = bg, card = card, text = Color(0xFFE8EDF5),
             sub = Color(0xFF9FB0C3),
             line = Color(
                 (card.red * 1.35f).coerceAtMost(1f),
                 (card.green * 1.35f).coerceAtMost(1f),
                 (card.blue * 1.35f).coerceAtMost(1f),
-                alpha = if (acrylic) 0.55f else 1f,
             ),
             chipBg = Color(
                 (card.red * 1.45f).coerceAtMost(1f),
                 (card.green * 1.45f).coerceAtMost(1f),
                 (card.blue * 1.45f).coerceAtMost(1f),
-            ).copy(alpha = chipAlpha),
+            ),
             primary = primary,
         )
     } else {
         val bg = pack.lightBg
         val card = pack.lightCard
         Pal(
-            bg = bg, card = card.copy(alpha = cardAlpha), text = Color(0xFF14213A),
+            bg = bg, card = card, text = Color(0xFF14213A),
             sub = Color(0xFF5B6B82),
             line = primary.copy(alpha = 0.14f),
             chipBg = Color(
                 (bg.red * 0.94f), (bg.green * 0.95f), (bg.blue * 0.97f),
-            ).copy(alpha = chipAlpha),
+            ),
             primary = primary,
         )
     }
@@ -503,13 +669,7 @@ fun categoryColor(cat: String): Color = when (cat) {
 /** 剪贴板扩展名过滤：设置了监视扩展名时，只有对应类型链接（磁力除外）才提示。 */
 fun clipExtAllowed(link: String, settings: CoreApi.Settings): Boolean {
     val exts = settings.clipboardExtensions.split(',', ' ', ';')
-        .map { it.trim().trimStart('.').lowercase() }.filter { it.isNotEmpty() }
-    if (link.startsWith("magnet:")) return true
-    // 空列表：手动设过 = 全部提示；没设过 = 核心预置还没下发，先不乱弹
-    if (exts.isEmpty()) return settings.clipboardExtensionsSet
-    val path = link.substringBefore('?').substringBefore('#')
-    val ext = path.substringAfterLast('.', "").lowercase()
-    return ext in exts
+    return ClipboardLogic.extAllowed(link, exts, settings.clipboardExtensionsSet)
 }
 
 @Composable
@@ -523,6 +683,8 @@ fun BlankDownApp(
     shareLink: String?,
     shareTorrent: TorrentMagnet.TorrentInfo?,
     onShareLinkConsumed: () -> Unit,
+    clipLocalNotice: ClipLocalNotice? = null,
+    onClipLocalNoticeConsumed: () -> Unit = {},
 ) {
     val pal = palette(dark, accent)
     val context = LocalContext.current
@@ -927,6 +1089,79 @@ fun BlankDownApp(
                     }
                 }
 
+                // 剪贴板本地轻提示：链接认出来了，只是已下过/类型不在监视范围/以前忽略过，
+                // 和「没识别」区分开（v0.2.10 修复制 .dat 链接切回没反应分不清原因）
+                if (clipLocalNotice != null && pendingClip == null && detailTask == null) {
+                    val notice = clipLocalNotice
+                    val ext = ClipboardLogic.extensionOf(notice.link)
+                    val (title, body) = when (notice.kind) {
+                        ClipboardLogic.Decision.ALREADY_USED ->
+                            "这个链接已经下过了" to "任务列表里已经有它了，所以没再弹添加框。想再下一份点「再下一份」。"
+                        ClipboardLogic.Decision.EXT_BLOCKED ->
+                            "链接认出来了，类型不在监视范围" to
+                                (if (ext.isNotEmpty()) "「.$ext」不在剪贴板监视的类型里（设置→剪贴板识别可加），所以没自动弹添加框。点「仍然下载」直接下。"
+                                else "这个链接没有文件扩展名，不在剪贴板监视范围里，所以没自动弹添加框。点「仍然下载」直接下。")
+                        else ->
+                            "这个链接以前忽略过" to "你之前点过忽略，所以没再弹添加框。改主意了点「添加下载」。"
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 104.dp)
+                            .fillMaxWidth()
+                            .shadow(8.dp, RoundedCornerShape(20.dp)),
+                        shape = RoundedCornerShape(20.dp),
+                        color = pal.card,
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Text(title, color = pal.text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Text(
+                                notice.link, color = pal.sub, fontSize = 12.sp, maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                            Text(body, color = pal.sub, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
+                            Row(
+                                modifier = Modifier.padding(top = 10.dp),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                TextButton(onClick = {
+                                    // 点知道了就记忽略，同一链接不再反复提醒；重新复制会再轻提示
+                                    ClipboardGuard.ignore(context, notice.link)
+                                    onClipLocalNoticeConsumed()
+                                }) { Text("知道了") }
+                                Spacer(Modifier.width(8.dp))
+                                Button(
+                                    onClick = {
+                                        val link = notice.link
+                                        ClipboardGuard.ignore(context, link)
+                                        onClipLocalNoticeConsumed()
+                                        scope.launch {
+                                            val err = withContext(Dispatchers.IO) { CoreApi.add(link) }
+                                            Toast.makeText(
+                                                context, err ?: "已开始下载",
+                                                if (err == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
+                                            ).show()
+                                            if (err == null) DownloadService.ensureRunning(context)
+                                            refresh()
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                ) {
+                                    Text(
+                                        when (notice.kind) {
+                                            ClipboardLogic.Decision.ALREADY_USED -> "再下一份"
+                                            ClipboardLogic.Decision.EXT_BLOCKED -> "仍然下载"
+                                            else -> "添加下载"
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // 底部悬浮导航 + 新建按钮
                 Row(
                     modifier = Modifier
@@ -1103,13 +1338,20 @@ fun NavItem(pal: Pal, icon: ImageVector, label: String, selected: Boolean, modif
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(22.dp))
-            .background(if (selected) pal.primary.copy(alpha = 0.12f) else Color.Transparent)
+            // 背景下底部导航衬底在 pal.card（淡底），选中态再加深一层主色才看得清
+            .background(
+                if (selected) pal.primary.copy(alpha = if (UiPrefs.hasBg) 0.30f else 0.12f)
+                else Color.Transparent,
+            )
             .clickable { onClick() }
             .padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(icon, contentDescription = label, tint = if (selected) pal.primary else pal.sub, modifier = Modifier.size(24.dp))
-        Text(label, color = if (selected) pal.primary else pal.sub, fontSize = 12.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+        Icon(icon, contentDescription = label, tint = if (selected) pal.primary else pal.text, modifier = Modifier.size(24.dp))
+        Text(
+            label, color = if (selected) pal.primary else pal.text, fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+        )
     }
 }
 
@@ -1307,32 +1549,35 @@ fun DetailScreen(
                         }
                         if (task.segDetail.isNotEmpty() && task.total > 0) {
                             Spacer(Modifier.height(18.dp))
-                            Text("分段进度", color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            val segSummary = SegmentCellsLogic.summarize(task.segDetail)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("分段进度", color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                Spacer(Modifier.weight(1f))
+                                Text(
+                                    "共 ${segSummary.total} 段",
+                                    color = pal.sub, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                             Spacer(Modifier.height(8.dp))
-                            // 分段可视化：整条按字节位置切分，下完的部分变蓝
-                            Box(
-                                modifier = Modifier.fillMaxWidth().height(14.dp)
-                                    .clip(RoundedCornerShape(7.dp)).background(pal.chipBg),
+                            // v0.2.10 一段一格留缝数得清；段太多自动合并（每格约 n 段）
+                            SegmentCells(pal, task.segDetail, height = 18.dp)
+                            val merged = segSummary.total > SegmentCellsLogic.MAX_CELLS
+                            Text(
+                                "已完成 ${segSummary.done} 段 · 下载中 ${segSummary.active} 段 · 未开始 ${segSummary.pending} 段" +
+                                    if (merged) "（段太多，格子每格合并约 ${(segSummary.total + SegmentCellsLogic.MAX_CELLS - 1) / SegmentCellsLogic.MAX_CELLS} 段）" else "（一格一段，数格子就是段数）",
+                                color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp),
+                            )
+                            Row(
+                                modifier = Modifier.padding(top = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
-                                Canvas(modifier = Modifier.fillMaxSize()) {
-                                    val w = size.width
-                                    val h = size.height
-                                    for (seg in task.segDetail) {
-                                        val x0 = w * (seg.start.toFloat() / task.total)
-                                        val x1 = w * ((seg.start + seg.done).toFloat() / task.total)
-                                        if (x1 > x0) {
-                                            drawRect(
-                                                color = if (seg.active) Color(0xFF2563EB) else Color(0xFF93C5FD),
-                                                topLeft = GeoOffset(x0, 0f),
-                                                size = androidx.compose.ui.geometry.Size(max(x1 - x0, 1f), h),
-                                            )
-                                        }
-                                    }
-                                }
+                                LegendDot(Color(0xFF38BDF8), "已完成", pal)
+                                LegendDot(pal.primary, "下载中", pal)
+                                LegendDot(pal.chipBg, "未开始", pal)
                             }
                             Text(
-                                "深蓝是正在下的段，浅蓝是下完的段。段会边下边自动切细，哪慢补哪。",
-                                color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp),
+                                "段会边下边自动切细，哪慢补哪，所以段数会变多。",
+                                color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp),
                             )
                         }
                     }
@@ -1422,6 +1667,18 @@ fun DetailScreen(
         )
     }
 }
+@Composable
+fun LegendDot(color: Color, label: String, pal: Pal) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier.size(10.dp).clip(RoundedCornerShape(3.dp))
+                .background(color),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(label, color = pal.sub, fontSize = 11.sp)
+    }
+}
+
 @Composable
 fun DetailButton(pal: Pal, icon: ImageVector, label: String, modifier: Modifier, danger: Boolean = false, onClick: () -> Unit) {
     val tint = if (danger) Color(0xFFEF4444) else pal.primary

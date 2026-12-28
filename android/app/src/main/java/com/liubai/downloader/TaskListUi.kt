@@ -364,7 +364,9 @@ fun DownloadScreen(
                     .shadow(8.dp, RoundedCornerShape(28.dp))
                     .clip(RoundedCornerShape(28.dp))
                     .background(
-                        if (UiPrefs.bgType != 0) gradientOf(pal.primary.copy(alpha = 0.82f))
+                        // v0.2.10 吞吐卡跟随透明：有背景时主色只留淡底，文字靠强阴影+衬底可读，
+                        // 不再整块实心蓝和下面不一致
+                        if (UiPrefs.hasBg) gradientOf(pal.primary.copy(alpha = 0.45f))
                         else gradientOf(pal.primary),
                     )
                     .clickable { throughputExpanded = !throughputExpanded }
@@ -517,9 +519,9 @@ fun DownloadScreen(
                     ) {
                         Text(
                             "$tabName ${countFor(tabName)}",
-                            color = if (selected) Color.White else pal.sub,
+                            color = if (selected) Color.White else pal.text,
                             fontSize = 13.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                         )
                     }
@@ -532,12 +534,12 @@ fun DownloadScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("排序", color = pal.sub, fontSize = 12.sp)
+                Text("排序", color = pal.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 listOf("time" to "时间", "size" to "大小", "name" to "名称").forEach { (mode, label) ->
                     val selected = UiPrefs.sortMode == mode
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = if (selected) pal.primary.copy(alpha = 0.12f) else pal.chipBg,
+                        color = if (selected) pal.primary.copy(alpha = if (UiPrefs.hasBg) 0.35f else 0.12f) else pal.chipBg,
                         modifier = Modifier.clickable {
                             if (selected) {
                                 UiPrefs.sortDesc = !UiPrefs.sortDesc
@@ -550,20 +552,20 @@ fun DownloadScreen(
                     ) {
                         Text(
                             label + if (selected) (if (UiPrefs.sortDesc) " ↓" else " ↑") else "",
-                            color = if (selected) pal.primary else pal.sub,
+                            color = if (selected) pal.primary else pal.text,
                             fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         )
                     }
                 }
                 if (categories.size > 1) {
-                    Text("分类", color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(start = 6.dp))
+                    Text("分类", color = pal.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 6.dp))
                     for (cat in categories) {
                         val selected = categoryFilter == cat
                         Surface(
                             shape = RoundedCornerShape(16.dp),
-                            color = if (selected) pal.primary.copy(alpha = 0.12f) else pal.chipBg,
+                            color = if (selected) pal.primary.copy(alpha = if (UiPrefs.hasBg) 0.35f else 0.12f) else pal.chipBg,
                             modifier = Modifier.clickable { onCategoryFilter(cat) },
                         ) {
                             Text(
@@ -886,7 +888,7 @@ fun buildBackupJson(tasks: List<CoreApi.Task>, settings: CoreApi.Settings): Stri
             .put("download_dir", settings.downloadDir)
             .put("max_concurrent", settings.maxConcurrent)
             .put("speed_limit_kbps", settings.speedLimitKbps)
-            .put("proxy_url", settings.proxyUrl)
+            .put("proxy_url", SecretVault.redactProxy(settings.proxyUrl)) // 备份不带代理密码明文
             .put("connect_timeout_secs", settings.connectTimeoutSecs)
             .put("retry_count", settings.retryCount)
             .put("retry_interval_secs", settings.retryIntervalSecs)
@@ -955,7 +957,7 @@ fun parseBackupJson(text: String): Pair<List<String>, CoreApi.Settings?>? {
                 downloadDir = s.optString("download_dir"),
                 maxConcurrent = s.optInt("max_concurrent", 3),
                 speedLimitKbps = s.optLong("speed_limit_kbps", 0),
-                proxyUrl = s.optString("proxy_url"),
+                proxyUrl = s.optString("proxy_url").takeUnless { it.contains("***") } ?: "", // 脱敏备份不带密码，恢复后需重填
                 connectTimeoutSecs = s.optInt("connect_timeout_secs", 15),
                 retryCount = s.optInt("retry_count", 5),
                 retryIntervalSecs = s.optInt("retry_interval_secs", 3),
@@ -1076,16 +1078,21 @@ fun TaskRow(
             }
             if (task.active || task.state == "paused") {
                 Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
-                Box(
-                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(pal.chipBg),
-                ) {
+                if (task.kind == "http" && task.segDetail.isNotEmpty()) {
+                    // v0.2.10 分段格子：一格一段数得清（段多自动合并），详情页有三色计数
+                    SegmentCells(pal, task.segDetail, height = 10.dp)
+                } else {
                     Box(
-                        modifier = Modifier
-                            .fillMaxWidth(max(task.progress, 0.02f))
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(3.dp))
-                            .background(gradientOf(pal.primary)),
-                    )
+                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(pal.chipBg),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(max(task.progress, 0.02f))
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(gradientOf(pal.primary)),
+                        )
+                    }
                 }
                 Row(modifier = Modifier.padding(top = 8.dp)) {
                     Text(
@@ -1099,6 +1106,14 @@ fun TaskRow(
                     if (task.kind == "http" && task.activeConnections > 0) {
                         Text(
                             "连接 ${task.activeConnections}/${task.threadsLimit.takeIf { it > 0 } ?: task.segments}",
+                            color = pal.sub, fontSize = 12.sp,
+                            modifier = Modifier.padding(start = 8.dp),
+                        )
+                    }
+                    if (task.kind == "http" && task.segDetail.isNotEmpty()) {
+                        val segSummary = SegmentCellsLogic.summarize(task.segDetail)
+                        Text(
+                            "分段 ${segSummary.done + segSummary.active}/${segSummary.total}",
                             color = pal.sub, fontSize = 12.sp,
                             modifier = Modifier.padding(start = 8.dp),
                         )

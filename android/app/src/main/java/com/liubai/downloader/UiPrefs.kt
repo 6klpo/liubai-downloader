@@ -38,6 +38,14 @@ object UiPrefs {
     var bgType by mutableStateOf(0)
     /** 背景文件在应用私有目录里的路径（上传时拷进来，不怕原文件被删）。 */
     var bgPath by mutableStateOf("")
+    /**
+     * 背景图平均亮度 0~1（-1 = 未知/视频背景）。不落盘，背景层解码后算好填进来，
+     * palette() 据此切字色与衬底明暗（v0.2.10 背景下文字可读）。
+     */
+    var bgLuminance by mutableStateOf(-1f)
+
+    /** 是否有自定义背景（卡片透明/文字衬底的总开关）。 */
+    val hasBg: Boolean get() = bgType != 0 && bgPath.isNotEmpty()
 
     private var loaded = false
 
@@ -163,18 +171,19 @@ object ClipboardGuard {
             .apply()
     }
 
-    /** 按缓存判断扩展名是否在监视范围（与界面 clipExtAllowed 同口径）。 */
-    fun extAllowed(context: Context, link: String): Boolean {
-        if (link.startsWith("magnet:")) return true
+    /** 缓存的监视扩展名列表 + 是否手动设过（剪贴板决策用）。 */
+    fun extConfig(context: Context): Pair<List<String>, Boolean> {
         val p = prefs(context)
         val exts = (p.getString(KEY_EXTS, "") ?: "")
             .split(',', ' ', ';').map { it.trim().trimStart('.').lowercase() }
             .filter { it.isNotEmpty() }
-        val set = p.getBoolean(KEY_EXTS_SET, false)
-        if (exts.isEmpty()) return set // 没手动设过且核心还没下发预置时先不乱弹；手动设为空=全部提示
-        val path = link.substringBefore('?').substringBefore('#')
-        val ext = path.substringAfterLast('.', "").lowercase()
-        return ext in exts
+        return exts to p.getBoolean(KEY_EXTS_SET, false)
+    }
+
+    /** 按缓存判断扩展名是否在监视范围（与界面 clipExtAllowed 同口径）。 */
+    fun extAllowed(context: Context, link: String): Boolean {
+        val (exts, set) = extConfig(context)
+        return ClipboardLogic.extAllowed(link, exts, set)
     }
 
     fun ignored(context: Context): Set<String> =

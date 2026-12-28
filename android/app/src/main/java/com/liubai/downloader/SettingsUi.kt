@@ -159,7 +159,7 @@ fun SettingsScreen(
         SettingItem(
             "network", "网络", "网络与代理",
             if (settings.proxyUrl.isEmpty()) "直连（跟随系统）· 超时 ${settings.connectTimeoutSecs} 秒 · 重试 ${settings.retryCount} 次"
-            else "代理 ${settings.proxyUrl} · 超时 ${settings.connectTimeoutSecs} 秒",
+            else "代理 ${SecretVault.redactProxy(settings.proxyUrl)} · 超时 ${settings.connectTimeoutSecs} 秒",
             BdIcons.Search,
         ),
         SettingItem(
@@ -182,11 +182,16 @@ fun SettingsScreen(
             BdIcons.Settings,
         ),
         SettingItem(
+            "keepalive", "系统", "后台保活设置",
+            "鸿蒙/华为三开关 + 电池优化放行，后台下载不被系统杀",
+            BdIcons.Check,
+        ),
+        SettingItem(
             "backup", "系统", "备份与清理",
             "导出/恢复任务与设置 · 清理已完成记录",
             BdIcons.File,
         ),
-        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.9 · AGPL-3.0", BdIcons.Search),
+        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.10 · AGPL-3.0", BdIcons.Search),
     ).filter {
         query.isBlank() || it.title.contains(query) || it.subtitle.contains(query) || it.group.contains(query)
     }
@@ -284,6 +289,7 @@ fun SettingsSubPage(
         "network" -> "网络与代理"
         "torrent" -> "种子与磁力"
         "system" -> "系统与后台"
+        "keepalive" -> "后台保活设置"
         "backup" -> "备份与清理"
         else -> "关于 BlankDown"
     }
@@ -330,6 +336,7 @@ fun SettingsSubPage(
                     "network" -> NetworkPage(pal, settings, onSettingsChange)
                     "torrent" -> TorrentPage(pal, settings, onSettingsChange)
                     "system" -> SystemPage(pal, settings, onSettingsChange)
+                    "keepalive" -> KeepAlivePage(pal)
                     "backup" -> BackupPage(pal, tasks, settings, onSettingsChange, onRefresh)
                     else -> AboutPage(pal)
                 }
@@ -346,6 +353,8 @@ val ClipboardExtGroups = listOf(
     "音乐" to listOf("mp3", "flac", "wav", "aac", "ogg", "m4a", "opus"),
     "文档" to listOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "epub", "mobi"),
     "镜像" to listOf("iso", "img", "dmg"),
+    "程序" to listOf("exe", "msi", "dmg"),
+    "数据文件" to listOf("dat", "bin"),
     "种子" to listOf("torrent"),
 )
 
@@ -464,7 +473,7 @@ private fun ClipboardPage(
         }) { Text("恢复默认预置") }
     }
     Text(
-        "填了类型后，剪贴板里只有对应文件链接才弹窗；网页链接没有扩展名时只在「全部链接都提示」下才弹。忽略过的链接不会再弹，自己在应用里复制的链接也不会反弹。",
+        "填了类型后，剪贴板里只有对应文件链接才自动弹窗；不在范围内的链接（如 .dat 测试文件）会轻提示一句并给「仍然下载」，不会装作没识别。已经下过的、以前忽略过的链接重新复制也会轻提示。自己在应用里复制的链接不会反弹。",
         color = pal.sub, fontSize = 13.sp,
     )
 }
@@ -1022,7 +1031,17 @@ private fun NetworkPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
             onSettingsChange(settings.copy(proxyUrl = ""))
         }) { Text("清除（跟随系统）") }
     }
-    Text("支持 http:// 和 socks5:// 代理，可带账号密码（输入框会遮住密码）；只影响直链下载，种子连接不走这里。", color = pal.sub, fontSize = 13.sp)
+    if (settings.proxyPasswordNeedsRefill) {
+        Text(
+            "代理密码解不开了（换机或系统密钥失效），请把带密码的完整代理地址重新填一遍再保存；不重填的话代理会因没密码连不上。",
+            color = Color(0xFFEF4444), fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+        )
+    }
+    Text(
+        "支持 http:// 和 socks5:// 代理，可带账号密码（输入框会遮住密码）；只影响直链下载，种子连接不走这里。" +
+            "密码用系统 Keystore 加密存在本机（不可导出、不进备份和导出文件），换手机后要重新填。",
+        color = pal.sub, fontSize = 13.sp,
+    )
     Text("连接超时：${settings.connectTimeoutSecs} 秒", color = pal.text, fontWeight = FontWeight.SemiBold)
     NiceSlider(pal, 
         value = settings.connectTimeoutSecs.toFloat(),
@@ -1251,6 +1270,150 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: (
     Text("检查更新跳到 GitHub 发布页看最新版；导出日志把安卓层运行记录分享出去，排查后台被杀等问题时用。", color = pal.sub, fontSize = 13.sp)
 }
 
+/**
+ * 后台保活引导（v0.2.10）：鸿蒙/华为 PowerGenie 后台杀得最狠，代码绕不过去，
+ * 只能引导用户把应用加白名单。图文步骤 + 直达按钮（打不开自动退下一级入口）。
+ * 每步小字说清开了干什么、代价是什么；没有假开关——这里全是跳系统设置真生效。
+ */
+@Composable
+private fun KeepAlivePage(pal: Pal) {
+    val context = LocalContext.current
+    val brand = (Build.BRAND ?: "").lowercase()
+    val manufacturer = (Build.MANUFACTURER ?: "").lowercase()
+    val isHuaweiLike = brand.contains("huawei") || brand.contains("honor") ||
+        manufacturer.contains("huawei") || manufacturer.contains("honor")
+    var tick by remember { mutableStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(2000)
+            tick++
+        }
+    }
+    val ignoringBattery = remember(tick) {
+        try {
+            val pm = context.getSystemService(PowerManager::class.java)
+            pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+        } catch (e: Exception) {
+            false
+        }
+    }
+    Text(
+        if (isHuaweiLike) {
+            "检测到华为/鸿蒙设备：系统后台管理很严，不开下面三开关，下载切到后台可能被杀掉、进度停住。按顺序开完，后台下载就稳了。"
+        } else {
+            "后台下载被系统杀掉时，按下面步骤给 BlankDown 放行。华为/鸿蒙尤其要开三开关，其他品牌开电池优化放行一般就够。"
+        },
+        color = pal.sub, fontSize = 13.sp,
+    )
+
+    Text("第一步：应用启动管理三开关（华为/鸿蒙）", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        "路径：系统设置 → 电池 → 应用启动管理 → 找到 BlankDown → 关掉「自动管理」，然后把三个开关全打开：\n" +
+            "① 自启动：允许应用自己在后台拉起下载服务；不开的话被杀后没法自己恢复。\n" +
+            "② 关联启动：允许被通知/闹钟等关联唤醒；不开的话定时下载到点可能叫不醒。\n" +
+            "③ 后台活动：允许在后台持续运行；不开的话切后台下载就会被停。\n" +
+            "代价：后台更费电一点，这是下载器保活的必要开销；下完服务会自动停，不会一直耗电。",
+        color = pal.sub, fontSize = 13.sp,
+    )
+    Button(
+        onClick = { openHuaweiStartupManager(context) },
+        shape = RoundedCornerShape(14.dp),
+    ) { Text("打开应用启动管理") }
+    Text(
+        "按钮直达不了时（不同鸿蒙版本入口不一样），按上面的路径手动找：「电池」里没有就搜系统设置顶部的搜索框，搜「应用启动管理」。",
+        color = pal.sub, fontSize = 12.sp,
+    )
+
+    Text("第二步：电池优化放行", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        if (ignoringBattery) {
+            "当前状态：已放行，系统不会因省电杀掉后台下载。"
+        } else {
+            "当前状态：未放行。放行后系统省电策略不会杀后台下载；代价同样是后台费电一点。"
+        },
+        color = pal.sub, fontSize = 13.sp,
+    )
+    if (!ignoringBattery) {
+        Button(onClick = { openBatterySettings(context) }, shape = RoundedCornerShape(14.dp)) {
+            Text("打开电池优化设置")
+        }
+    }
+
+    Text("第三步：最近任务加锁（可选）", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        "打开最近任务列表，找到 BlankDown 卡片，下拉或点锁图标加锁。这样一键清理时不会被清掉；代价是它会一直占着最近任务位置，下完手动划掉即可。",
+        color = pal.sub, fontSize = 13.sp,
+    )
+
+    Text("第四步：通知权限", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        "下载中常驻通知是前台服务的系统要求，也是保活的一部分；关掉通知权限不影响下载，但完成/失败提醒和暂停提醒收不到。",
+        color = pal.sub, fontSize = 13.sp,
+    )
+    Button(
+        onClick = {
+            try {
+                context.startActivity(
+                    Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            } catch (e: Exception) {
+                openAppDetails(context)
+            }
+        },
+        shape = RoundedCornerShape(14.dp),
+    ) { Text("打开通知设置") }
+}
+
+/** 直达华为/鸿蒙应用启动管理：多级兜底，都打不开就去应用详情并提示手动路径。 */
+fun openHuaweiStartupManager(context: Context) {
+    val candidates = listOf(
+        // 华为/荣耀启动管理（不同版本组件名不同，逐个试）
+        Intent().setClassName(
+            "com.huawei.systemmanager",
+            "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+        ),
+        Intent().setClassName(
+            "com.huawei.systemmanager",
+            "com.huawei.systemmanager.optimize.process.ProtectActivity",
+        ),
+        Intent().setClassName(
+            "com.hihonor.systemmanager",
+            "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+        ),
+        // 电池设置页（应用启动管理一般在这里面）
+        Intent(AndroidSettings.ACTION_BATTERY_SAVER_SETTINGS),
+    )
+    for (intent in candidates) {
+        try {
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return
+        } catch (e: Exception) {
+            // 试下一个
+        }
+    }
+    openAppDetails(context)
+    Toast.makeText(
+        context,
+        "直达不了启动管理，去系统设置搜「应用启动管理」，找到 BlankDown 关自动管理、开三开关",
+        Toast.LENGTH_LONG,
+    ).show()
+}
+
+fun openAppDetails(context: Context) {
+    try {
+        context.startActivity(
+            Intent(
+                AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:${context.packageName}"),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    } catch (e: Exception) {
+        Toast.makeText(context, "打不开系统设置，手动去设置里找 BlankDown", Toast.LENGTH_LONG).show()
+    }
+}
+
 /** 打开电池优化设置：先试直接请求放行，不行退到电池优化列表页，再不行退应用详情。 */
 fun openBatterySettings(context: Context) {
     val intents = listOf(
@@ -1356,7 +1519,16 @@ private fun BackupPage(
                     return@launch
                 }
                 val (links, restoredSettings) = parsed
-                if (restoredSettings != null) onSettingsChange(restoredSettings)
+                if (restoredSettings != null) {
+                    // 备份不带代理密码：恢复时保留本机现有代理，别把密码冲掉
+                    onSettingsChange(
+                        if (restoredSettings.proxyUrl.isEmpty() && settings.proxyUrl.isNotEmpty()) {
+                            restoredSettings.copy(proxyUrl = settings.proxyUrl)
+                        } else {
+                            restoredSettings
+                        },
+                    )
+                }
                 var ok = 0
                 var bad = 0
                 withContext(Dispatchers.IO) {
@@ -1469,7 +1641,7 @@ private fun BackupPage(
 private fun AboutPage(pal: Pal) {
     val context = LocalContext.current
     Text("BlankDown", color = pal.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-    Text("版本 0.2.9（测试版）", color = pal.sub, fontSize = 13.sp)
+    Text("版本 0.2.10（测试版）", color = pal.sub, fontSize = 13.sp)
     InfoLine(pal, "开发者", "留白（6klpo）")
     InfoLine(pal, "许可证", "AGPL-3.0")
     Text("项目地址", color = pal.sub, fontSize = 12.sp)

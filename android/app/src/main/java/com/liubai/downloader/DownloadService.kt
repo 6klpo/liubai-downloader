@@ -73,6 +73,43 @@ class DownloadService : Service() {
         super.onDestroy()
     }
 
+    /**
+     * 安卓 15+ dataSync 前台服务 24 小时累计 6 小时上限到点，系统回调这里，
+     * 几秒内不 stopSelf 会被强停/抛异常崩溃（v0.2.10 兜底，旧版没重写）。
+     * 做法：先发「已暂停，打开应用继续」通知，立刻 stopSelf 满足系统时限；
+     * 暂停任务放后台线程做（核心每 3 秒落盘 + 暂停即落盘，进度不丢），
+     * 暂停的任务记进守护名单，用户打开应用时服务拉起会自动继续。
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleTimeout()
+    }
+
+    @Deprecated("安卓 15 起用带 fgsType 的重载，这个留作兼容")
+    override fun onTimeout(startId: Int) {
+        handleTimeout()
+    }
+
+    private fun handleTimeout() {
+        running = false
+        releaseWakeLock()
+        notifyPausedByTimeout(this)
+        Thread {
+            try {
+                CoreApi.init(this)
+                val active = CoreApi.fetchTasks()?.filter { it.active } ?: emptyList()
+                if (active.isNotEmpty()) {
+                    GuardStore.add(this, active.map { it.id })
+                    active.forEach { CoreApi.taskAction(it.id, "pause") }
+                    logLine(this, "前台服务超时兜底：暂停 ${active.size} 个任务")
+                }
+            } catch (e: Exception) {
+                // 核心没响应也别崩：任务状态核心侧有落盘，打开应用可继续
+            }
+        }.apply { isDaemon = true; start() }
+        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (e: Exception) { }
+        stopSelf()
+    }
+
     private var wakeLock: PowerManager.WakeLock? = null
 
     /** 保持唤醒真生效：下载中持有 partial wake lock，切后台 CPU 不睡；无活跃任务释放。 */
@@ -531,6 +568,47 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
         ).show()
     }
     logLine(context, if (done) "下载完成 ${task.name}" else "下载失败 ${task.name} ${task.error ?: ""}")
+}
+
+/** 前台服务超时被系统停掉时的通知：告诉用户任务已暂停、打开应用继续。 */
+fun notifyPausedByTimeout(context: Context) {
+    try {
+        val channelId = "download_paused_timeout"
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(
+                NotificationChannel(channelId, "下载暂停提醒", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = "系统限制后台运行时长导致下载暂停时提醒"
+                },
+            )
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val launch = Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val pending = PendingIntent.getActivity(
+            context, 1002, launch,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notif = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("下载已暂停")
+            .setContentText("系统限制了后台运行时长，任务已暂停，打开应用继续。")
+            .setStyle(
+                NotificationCompat.BigTextStyle()
+                    .bigText("系统限制了后台运行时长（dataSync 前台服务额度用完），任务已暂停、进度已保存，打开 BlankDown 会自动继续。"),
+            )
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(1002, notif)
+    } catch (e: Exception) {
+        // 通知发不出去不影响暂停落盘
+    }
+    logLine(context, "前台服务超时：已发暂停通知")
 }
 
 /** 服务里用的大小/速度文本（跟随界面单位设置）。 */

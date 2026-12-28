@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 云备份规则（安卓 11 及以下 fullBackupContent）：代理密码密文不进备份。
+     密钥在 Keystore 里带不走，密文恢复到新机也解不开。allowBackup 本就是 false，
+     这里再明示排除，双保险。 -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="blankdown_secrets.xml" />
+</full-backup-content>

@@ -33,9 +33,17 @@ object CoreApi {
     @Volatile private var dataDir: File? = null
     @Volatile private var cachedToken: String? = null
 
+    /** 应用上下文弱引用：代理密码保险柜（SecretVault）要用，不持有 Activity。 */
+    @Volatile private var appContextRef: java.lang.ref.WeakReference<Context>? = null
+    private val appContext: Context? get() = appContextRef?.get()
+
+    /** 已迁移进保险柜的代理密码（内存缓存，避免服务每秒轮询反复加解密）。 */
+    @Volatile private var migratedProxyPassword: String? = null
+
     /** 核心启动前/后都可调用：记住 data_dir，令牌文件在它下面。 */
     fun init(context: Context) {
         dataDir = context.filesDir
+        appContextRef = java.lang.ref.WeakReference(context.applicationContext)
     }
 
     fun init(dataDirPath: String) {
@@ -188,6 +196,8 @@ object CoreApi {
         val fixedSegments: Int = 8,
         /** 智能选择线程：连接上限自动调整，默认开；关掉用 threads 手动固定。 */
         val threadsAuto: Boolean = true,
+        /** 代理密码在保险柜里解不开（换机/密钥失效），界面提示重填，不崩。 */
+        val proxyPasswordNeedsRefill: Boolean = false,
     )
 
     fun categoryOf(filename: String): String {
@@ -498,6 +508,38 @@ object CoreApi {
                 }
                 Category(name, exts, c.optString("dir").takeIf { it != "null" } ?: "")
             }.ifEmpty { defaultCategories() }
+            // 代理密码保险柜（v0.2.10）：核心回带密码 = 旧明文，迁移进 Keystore 加密存；
+            // 核心回脱敏版（新核心落盘脱敏）= 从保险柜拼回给界面/运行时；
+            // 保险柜解不开 = 标记让用户重填。
+            val rawProxy = o.optString("proxy_url").takeIf { it != "null" } ?: ""
+            var proxyNeedsRefill = false
+            val effectiveProxy = run {
+                val ctx = appContext
+                val pw = SecretVault.proxyPassword(rawProxy)
+                when {
+                    ctx == null -> rawProxy
+                    pw != null -> {
+                        if (migratedProxyPassword != pw) {
+                            if (SecretVault.storeProxyPassword(ctx, pw)) {
+                                migratedProxyPassword = pw
+                            }
+                        }
+                        rawProxy
+                    }
+                    rawProxy.contains("@") -> {
+                        val stored = SecretVault.loadProxyPassword(ctx)
+                        when {
+                            stored == null -> rawProxy
+                            stored.isEmpty() -> {
+                                proxyNeedsRefill = true
+                                rawProxy
+                            }
+                            else -> SecretVault.withProxyPassword(rawProxy, stored)
+                        }
+                    }
+                    else -> rawProxy
+                }
+            }
             Settings(
                 threads = o.optInt("threads", 8),
                 classify = o.optBoolean("classify", true),
@@ -505,7 +547,8 @@ object CoreApi {
                 downloadDir = o.optString("download_dir").takeIf { it != "null" } ?: "",
                 maxConcurrent = o.optInt("max_concurrent", 3),
                 speedLimitKbps = o.optLong("speed_limit_kbps", 0),
-                proxyUrl = o.optString("proxy_url").takeIf { it != "null" } ?: "",
+                proxyUrl = effectiveProxy,
+                proxyPasswordNeedsRefill = proxyNeedsRefill,
                 connectTimeoutSecs = o.optInt("connect_timeout_secs", 15),
                 retryCount = o.optInt("retry_count", 5),
                 notifyOnComplete = o.optBoolean("notify_on_complete", true),
@@ -556,6 +599,31 @@ object CoreApi {
         }
         val clipExts = s.clipboardExtensions.split(',', ' ', ';', '\n')
             .map { it.trim().trimStart('.').lowercase() }.filter { it.isNotEmpty() }
+        // 代理密码先入保险柜（Keystore AES-256-GCM），再把完整 proxy_url 给核心运行时用，
+        // 并带 proxy_url_runtime_only 请核心落盘时脱敏（核心契约，旧核心忽略标记）。
+        var effectiveProxy = s.proxyUrl
+        var proxyRuntimeOnly = false
+        appContext?.let { ctx ->
+            val pw = SecretVault.proxyPassword(effectiveProxy)
+            when {
+                pw != null -> {
+                    if (SecretVault.storeProxyPassword(ctx, pw)) migratedProxyPassword = pw
+                    proxyRuntimeOnly = true
+                }
+                effectiveProxy.contains("@") -> {
+                    val stored = SecretVault.loadProxyPassword(ctx)
+                    if (!stored.isNullOrEmpty()) {
+                        effectiveProxy = SecretVault.withProxyPassword(effectiveProxy, stored)
+                        proxyRuntimeOnly = true
+                    }
+                }
+                else -> {
+                    // 代理清空/换成无账号代理：旧密码一并清掉，不留孤儿密文
+                    SecretVault.clearProxyPassword(ctx)
+                    migratedProxyPassword = null
+                }
+            }
+        }
         val body = JSONObject()
             .put("threads", s.threads.coerceIn(1, 128))
             .put("classify", s.classify)
@@ -563,7 +631,8 @@ object CoreApi {
             .put("download_dir", s.downloadDir)
             .put("max_concurrent", s.maxConcurrent)
             .put("speed_limit_kbps", s.speedLimitKbps)
-            .put("proxy_url", s.proxyUrl)
+            .put("proxy_url", effectiveProxy)
+            .put("proxy_url_runtime_only", proxyRuntimeOnly)
             .put("connect_timeout_secs", s.connectTimeoutSecs)
             .put("retry_count", s.retryCount)
             .put("notify_on_complete", s.notifyOnComplete)
@@ -679,7 +748,7 @@ object CoreApi {
         request("POST", "/api/clipboard/dismiss", JSONObject())
     }
 
-    fun clipboardReport(text: String) {
-        request("POST", "/api/clipboard/report", JSONObject().put("text", text))
-    }
+    /** 上报剪贴板链接给核心；返回是否送达（失败时调用方清去重标记以便重试）。 */
+    fun clipboardReport(text: String): Boolean =
+        request("POST", "/api/clipboard/report", JSONObject().put("text", text)) != null
 }

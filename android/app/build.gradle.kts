@@ -12,8 +12,8 @@ android {
         applicationId = "com.liubai.downloader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
-        versionName = "0.2.9"
+        versionCode = 14
+        versionName = "0.2.10"
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -74,4 +74,5 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.13.1")
     implementation("androidx.core:core-ktx:1.19.1")
+    testImplementation("junit:junit:4.13.2")
 }
