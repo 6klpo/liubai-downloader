@@ -51,11 +51,17 @@ class ClipboardLogicTest {
     }
 
     @Test
-    fun ignoredBeforeGivesHint() {
+    fun ignoredBeforeSilent() {
+        // v0.2.13 同一链接只识别一次：忽略过/提示过直接静默，不再反复弹
         val link = "https://example.com/app.apk"
         assertEquals(
-            ClipboardLogic.Decision.IGNORED_BEFORE,
+            ClipboardLogic.Decision.DUPLICATE,
             ClipboardLogic.decide(link, "", false, true, true, emptySet()),
+        )
+        // 已下过且提示过（已记忽略）：也不能再弹「已经下过了」
+        assertEquals(
+            ClipboardLogic.Decision.DUPLICATE,
+            ClipboardLogic.decide(link, "", false, true, true, setOf(link)),
         )
     }
 

@@ -369,9 +369,9 @@ fun DownloadScreen(
                     .shadow(8.dp, RoundedCornerShape(28.dp))
                     .clip(RoundedCornerShape(28.dp))
                     .background(
-                        // v0.2.10 吞吐卡跟随透明：有背景时主色只留淡底，文字靠强阴影+衬底可读，
-                        // 不再整块实心蓝和下面不一致
-                        if (UiPrefs.hasBg) gradientOf(pal.primary.copy(alpha = 0.18f))
+                        // v0.2.13 有背景时吞吐卡局部底加实到 0.80，白字才看得清；
+                        // 只实这一张卡，整屏背景不遮。
+                        if (UiPrefs.hasBg) gradientOf(pal.primary.copy(alpha = 0.80f))
                         else gradientOf(pal.primary),
                     )
                     .clickable { throughputExpanded = !throughputExpanded }
@@ -1154,7 +1154,9 @@ fun openTaskFile(context: Context, task: CoreApi.Task, direct: Boolean = false) 
             "先允许 BlankDown 安装未知应用，打开后回来再点打开文件。",
             Toast.LENGTH_LONG,
         ).show()
-        if (direct) return // 自动拉起时不突然跳设置页，用户点通知/按钮再引导
+        // v0.2.13 自动安装是用户自己开的开关：没权限就明确跳去授权，
+        // 旧版 direct 时静默返回，用户只看到「没触发」不知道卡在哪。
+        logLine(context, "自动安装未触发：未授予安装未知应用权限，已引导授权")
         try {
             context.startActivity(
                 Intent(

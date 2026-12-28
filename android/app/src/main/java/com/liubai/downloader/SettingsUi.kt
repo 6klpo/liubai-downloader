@@ -165,21 +165,14 @@ fun SettingsScreen(
             BdIcons.Magnet,
         ),
         SettingItem(
-            "notify", "系统", "通知",
+            "system", "系统", "系统与后台",
+            // v0.2.13 通知与系统后台整成一块，通知单独一页删掉
             listOfNotNull(
                 if (settings.notifyProgress) "常驻进度" else null,
                 if (settings.notifyOnComplete) "完成提醒" else null,
-                if (settings.notifyOnError) "失败提醒" else null,
-            ).joinToString(" · ").ifEmpty { "已全部关闭" },
-            BdIcons.Check,
-        ),
-        SettingItem(
-            "system", "系统", "系统与后台",
-            listOfNotNull(
                 if (settings.wifiOnly) "仅 WiFi" else null,
                 if (settings.lowBatteryPercent > 0) "低电量 ${settings.lowBatteryPercent}% 停" else null,
-                if (settings.resumeOnStart) "启动继续未完成" else null,
-            ).joinToString(" · ").ifEmpty { "保活 / 通知权限 / 电池优化 / 保持唤醒 / 仅 WiFi" },
+            ).joinToString(" · ").ifEmpty { "通知 / 保活 / 电池优化 / 仅 WiFi" },
             BdIcons.Settings,
         ),
         SettingItem(
@@ -187,7 +180,7 @@ fun SettingsScreen(
             "导出/恢复任务与设置 · 清理已完成记录",
             BdIcons.File,
         ),
-        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.12 · AGPL-3.0", BdIcons.Search),
+        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.13 · AGPL-3.0", BdIcons.Search),
     ).filter {
         query.isBlank() || it.title.contains(query) || it.subtitle.contains(query) || it.group.contains(query)
     }
@@ -278,7 +271,6 @@ fun SettingsSubPage(
     val title = when (page) {
         "appearance" -> "外观"
         "clipboard" -> "剪贴板识别"
-        "notify" -> "通知"
         "download" -> "下载设置"
         "classify" -> "分类"
         "storage" -> "存储"
@@ -307,37 +299,12 @@ fun SettingsSubPage(
                 when (page) {
                     "appearance" -> AppearancePage(pal, themeMode, accent, onThemeModeChange, onAccentChange)
                     "clipboard" -> ClipboardPage(pal, settings, onSettingsChange)
-                    "notify" -> {
-                        SwitchRow(pal, "常驻进度通知", "下载中在通知栏常驻显示总进度和速度；关掉只留系统要求的最低保活通知，完成/失败提醒照常。", settings.notifyProgress) {
-                            onSettingsChange(settings.copy(notifyProgress = it))
-                            if (it && hasActiveTasks) DownloadService.ensureRunning(context)
-                        }
-                        SwitchRow(pal, "下载完成通知", "任务下完时发一条系统通知，应用在后台也能收到；关掉就只能打开应用看。", settings.notifyOnComplete) {
-                            onSettingsChange(settings.copy(notifyOnComplete = it))
-                        }
-                        SwitchRow(pal, "下完自动打开", "普通文件下完自动用对应应用打开。只在 BlankDown 前台时跳，后台下完只在通知里给「打开」按钮，不打断你。默认关。", settings.autoOpenOnComplete) {
-                            onSettingsChange(settings.copy(autoOpenOnComplete = it))
-                        }
-                        SwitchRow(pal, "APK 下完自动安装", "APK 下完自动拉起系统安装器，最后一步仍由你在系统界面确认，不会静默安装。后台下完只在通知里给「安装」按钮。默认关。", settings.autoInstallApk) {
-                            onSettingsChange(settings.copy(autoInstallApk = it))
-                        }
-                        SwitchRow(pal, "下载失败通知", "任务失败时发一条系统通知并带失败原因，方便及时重试；关掉失败了也不提醒。", settings.notifyOnError) {
-                            onSettingsChange(settings.copy(notifyOnError = it))
-                        }
-                        SwitchRow(pal, "提示音", "完成/失败通知响一声（常驻进度不响）；关掉只弹通知不响。", UiPrefs.notifySound) {
-                            UiPrefs.notifySound = it; UiPrefs.save(context)
-                        }
-                        SwitchRow(pal, "震动", "完成/失败通知震一下；关掉不震。", UiPrefs.notifyVibrate) {
-                            UiPrefs.notifyVibrate = it; UiPrefs.save(context)
-                        }
-                        Text("第一次打开应用时会请求通知权限；如果拒绝了，去系统设置里给 BlankDown 打开通知。", color = pal.sub, fontSize = 13.sp)
-                    }
                     "download" -> DownloadSettingsPage(pal, settings, onSettingsChange)
                     "classify" -> ClassifyPage(pal, settings, onSettingsChange)
                     "storage" -> StoragePage(pal, settings, onSettingsChange)
                     "network" -> NetworkPage(pal, settings, onSettingsChange)
                     "torrent" -> TorrentPage(pal, settings, onSettingsChange)
-                    "system" -> SystemPage(pal, settings, onSettingsChange)
+                    "system" -> SystemPage(pal, settings, hasActiveTasks, onSettingsChange)
                     "keepalive" -> KeepAlivePage(pal)
                     "backup" -> BackupPage(pal, tasks, settings, onSettingsChange, onRefresh)
                     else -> AboutPage(pal)
@@ -1173,9 +1140,9 @@ private fun TorrentPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
 }
 
 @Composable
-private fun SystemPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: (CoreApi.Settings) -> Unit) {
+private fun SystemPage(pal: Pal, settings: CoreApi.Settings, hasActiveTasks: Boolean, onSettingsChange: (CoreApi.Settings) -> Unit) {
     val context = LocalContext.current
-    SwitchRow(pal, "下载时保持唤醒", "打开后下载中屏幕不自动熄、切后台也持有唤醒锁防系统休眠断下载；代价是明显费电。", settings.keepAwake) {
+    SwitchRow(pal, "下载时保持屏幕常亮", "打开后下载中屏幕不自动熄；锁屏/后台防休眠的唤醒锁下载中始终持有，不用开这个。代价是明显费电。", settings.keepAwake) {
         onSettingsChange(settings.copy(keepAwake = it))
     }
     SwitchRow(pal, "仅 WiFi 下载", "打开后切到移动数据自动暂停、连回 WiFi 自动继续（只继续被它暂停的，你手动操作的不会被覆盖）；代价是没 WiFi 时下不了。", settings.wifiOnly) {
@@ -1238,6 +1205,75 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: (
     }
 
 
+
+    // v0.2.13 通知开关并入系统与后台（通知单独一页已删）
+    Text("通知与自动打开", color = pal.text, fontWeight = FontWeight.SemiBold)
+    val notifyGranted = remember(tick) {
+        Build.VERSION.SDK_INT < 33 ||
+            context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                if (notifyGranted) "通知权限：已允许" else "通知权限：未允许",
+                color = pal.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                if (notifyGranted) "下载中常驻进度和完成提醒能正常显示。"
+                else "没允许的话通知栏什么都看不到，点右边去允许。",
+                color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+        if (!notifyGranted) {
+            Button(
+                onClick = {
+                    val act = context as? android.app.Activity
+                    if (act != null && Build.VERSION.SDK_INT >= 33) {
+                        act.requestPermissions(
+                            arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1,
+                        )
+                    } else {
+                        openNotificationSettings(context)
+                    }
+                },
+                shape = RoundedCornerShape(14.dp),
+            ) { Text("允许通知") }
+        }
+    }
+    SwitchRow(pal, "常驻进度通知", "下载中在通知栏常驻显示总进度和速度；关掉只留系统要求的最低保活通知，完成/失败提醒照常。", settings.notifyProgress) {
+        onSettingsChange(settings.copy(notifyProgress = it))
+        if (it && hasActiveTasks) DownloadService.ensureRunning(context)
+    }
+    SwitchRow(pal, "下载完成通知", "任务下完时发一条系统通知，应用在后台也能收到；关掉就只能打开应用看。", settings.notifyOnComplete) {
+        onSettingsChange(settings.copy(notifyOnComplete = it))
+    }
+    SwitchRow(pal, "下完自动打开", "普通文件下完自动用对应应用打开。只在 BlankDown 前台时跳，后台下完只在通知里给「打开」按钮，不打断你。默认关。", settings.autoOpenOnComplete) {
+        onSettingsChange(settings.copy(autoOpenOnComplete = it))
+    }
+    SwitchRow(pal, "APK 下完自动安装", "APK 下完自动拉起系统安装器，最后一步仍由你在系统界面确认，不会静默安装。后台下完只在通知里给「安装」按钮。默认关。", settings.autoInstallApk) {
+        onSettingsChange(settings.copy(autoInstallApk = it))
+        // 打开时就查安装权限，没给当场引导，别等下完才发现没触发（v0.2.13）
+        if (it && Build.VERSION.SDK_INT >= 26 && !context.packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(context, "还要允许 BlankDown 安装未知应用，自动安装才能拉起安装器", Toast.LENGTH_LONG).show()
+            try {
+                context.startActivity(
+                    Intent(AndroidSettings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            } catch (e: Exception) { openAppDetails(context) }
+        }
+    }
+    SwitchRow(pal, "下载失败通知", "任务失败时发一条系统通知并带失败原因，方便及时重试；关掉失败了也不提醒。", settings.notifyOnError) {
+        onSettingsChange(settings.copy(notifyOnError = it))
+    }
+    SwitchRow(pal, "提示音", "完成/失败通知响一声（常驻进度不响）；关掉只弹通知不响。", UiPrefs.notifySound) {
+        UiPrefs.notifySound = it; UiPrefs.save(context)
+    }
+    SwitchRow(pal, "震动", "完成/失败通知震一下；关掉不震。", UiPrefs.notifyVibrate) {
+        UiPrefs.notifyVibrate = it; UiPrefs.save(context)
+    }
+
     Text("后台保活", color = pal.text, fontWeight = FontWeight.SemiBold)
     KeepAlivePage(pal)
 
@@ -1270,112 +1306,92 @@ private fun KeepAlivePage(pal: Pal) {
             false
         }
     }
-    // v0.2.11 纯血鸿蒙（HarmonyOS 5/7，卓易通底层）已无「应用启动管理」入口，
-    // 三开关步骤对它不成立、按钮还会跳错节电助手；这类设备只保留电池优化+加锁+通知。
-    // 判断：华为/荣耀且系统版本串含 HarmonyOS 且大版本>=5，或拿不到安卓式启动管理组件。
     val harmonyProp = try {
         val sp = Class.forName("android.os.SystemProperties")
         val get = sp.getMethod("get", String::class.java, String::class.java)
         listOf("ro.build.version.harmony", "ro.build.ohos.version")
             .firstNotNullOfOrNull { k -> (get.invoke(null, k, "") as? String)?.takeIf { it.isNotBlank() } } ?: ""
     } catch (e: Exception) { "" }
-    // v0.2.12 防误判：版本串必须带 HarmonyOS/OHOS 字样才认大版本，
-    // 否则 EMUI 12 这类老华为安卓机会被误判纯血鸿蒙、藏掉三开关。
-    // 系统属性 harmonyProp 本身就是鸿蒙版本，单独解析。
     val harmonyMajor = Regex("""([0-9]+)""").find(harmonyProp)?.groupValues?.get(1)?.toIntOrNull()
         ?: listOf(Build.DISPLAY ?: "", Build.VERSION.INCREMENTAL ?: "")
             .firstNotNullOfOrNull { v ->
                 Regex("""(?:HarmonyOS|OHOS)[^0-9]*([0-9]+)""").find(v)?.groupValues?.get(1)?.toIntOrNull()
             }
     val pureHarmony = isHuaweiLike && (harmonyMajor ?: 0) >= 5
+    // v0.2.13 保活条目逐个审计：只留真能跳转的。启动管理组件探不到就不显示这步
+    // （鸿蒙 7 没有此入口、旧按钮还会跳错节电助手）；纯文字没按钮的步骤
+    // （最近任务加锁、休眠保持网络）点了没反应，已删。
+    val canOpenStartup = remember {
+        !pureHarmony && listOf(
+            Intent().setClassName(
+                "com.huawei.systemmanager",
+                "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+            ),
+            Intent().setClassName(
+                "com.huawei.systemmanager",
+                "com.huawei.systemmanager.optimize.process.ProtectActivity",
+            ),
+            Intent().setClassName(
+                "com.hihonor.systemmanager",
+                "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+            ),
+        ).any { it.resolveActivity(context.packageManager) != null }
+    }
     Text(
         when {
-            pureHarmony -> "检测到纯血鸿蒙设备：这个系统没有「应用启动管理」入口，不用找三开关。按下面开电池优化放行、最近任务加锁、通知权限，后台下载就稳了。"
-            isHuaweiLike -> "检测到华为/鸿蒙设备：系统后台管理很严，不开下面三开关，下载切到后台可能被杀掉、进度停住。按顺序开完，后台下载就稳了。"
-            else -> "后台下载被系统杀掉时，按下面步骤给 BlankDown 放行。华为/鸿蒙旧版尤其要开三开关，其他品牌开电池优化放行一般就够。"
+            pureHarmony -> "检测到纯血鸿蒙设备：这个系统没有「应用启动管理」入口，不用找三开关。开下面电池优化放行和通知权限，后台下载就稳了。"
+            isHuaweiLike -> "检测到华为/鸿蒙设备：系统后台管理很严，不开下面几项，下载切到后台可能被杀掉、进度停住。"
+            else -> "后台下载被系统杀掉时，按下面步骤给 BlankDown 放行。其他品牌开电池优化放行一般就够。"
         },
         color = pal.sub, fontSize = 13.sp,
     )
 
-    if (!pureHarmony) {
-    Text("第一步：应用启动管理三开关（华为/鸿蒙旧版）", color = pal.text, fontWeight = FontWeight.SemiBold)
+    if (canOpenStartup) {
+        Text("应用启动管理三开关（华为/鸿蒙旧版）", color = pal.text, fontWeight = FontWeight.SemiBold)
+        Text(
+            "找到 BlankDown，关掉「自动管理」，把自启动、关联启动、后台活动三个开关全打开。" +
+                "代价：后台更费电一点；下完服务会自动停，不会一直耗电。",
+            color = pal.sub, fontSize = 13.sp,
+        )
+        Button(
+            onClick = { openHuaweiStartupManager(context) },
+            shape = RoundedCornerShape(14.dp),
+        ) { Text("打开应用启动管理") }
+    }
+
+    Text("电池优化放行", color = pal.text, fontWeight = FontWeight.SemiBold)
     Text(
-        "路径：系统设置 → 电池 → 应用启动管理 → 找到 BlankDown → 关掉「自动管理」，然后把三个开关全打开：\n" +
-            "① 自启动：允许应用自己在后台拉起下载服务；不开的话被杀后没法自己恢复。\n" +
-            "② 关联启动：允许被通知/闹钟等关联唤醒；不开的话定时下载到点可能叫不醒。\n" +
-            "③ 后台活动：允许在后台持续运行；不开的话切后台下载就会被停。\n" +
-            "代价：后台更费电一点，这是下载器保活的必要开销；下完服务会自动停，不会一直耗电。",
+        if (ignoringBattery) "当前状态：已放行，系统不会因省电杀掉后台下载。"
+        else "当前状态：未放行。放行后系统省电策略不会杀后台下载；代价同样是后台费电一点。",
+        color = pal.sub, fontSize = 13.sp,
+    )
+    Button(onClick = { openBatterySettings(context) }, shape = RoundedCornerShape(14.dp)) {
+        Text("打开电池优化设置")
+    }
+
+    Text("通知权限", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        "下载中常驻通知是前台服务的系统要求，也是保活的一部分；关掉通知权限完成/失败提醒收不到，通知栏也看不到进度。",
         color = pal.sub, fontSize = 13.sp,
     )
     Button(
-        onClick = { openHuaweiStartupManager(context) },
+        onClick = { openNotificationSettings(context) },
         shape = RoundedCornerShape(14.dp),
-    ) { Text("打开应用启动管理") }
-    Text(
-        "按钮直达不了时（不同版本入口不一样），按上面的路径手动找：「电池」里没有就搜系统设置顶部的搜索框，搜「应用启动管理」。搜不到说明你的系统已无此入口，跳过这步，开下面几项即可。",
-        color = pal.sub, fontSize = 12.sp,
-    )
-    }
+    ) { Text("打开通知设置") }
 
-    Text(if (pureHarmony) "第一步：电池优化放行" else "第二步：电池优化放行", color = pal.text, fontWeight = FontWeight.SemiBold)
-    Text(
-        if (ignoringBattery) {
-            "当前状态：已放行，系统不会因省电杀掉后台下载。"
-        } else {
-            "当前状态：未放行。放行后系统省电策略不会杀后台下载；代价同样是后台费电一点。"
-        },
-        color = pal.sub, fontSize = 13.sp,
-    )
-    if (!ignoringBattery) {
-        Button(onClick = { openBatterySettings(context) }, shape = RoundedCornerShape(14.dp)) {
-            Text("打开电池优化设置")
-        }
-    }
-
-    Text(if (pureHarmony) "第二步：最近任务加锁（可选）" else "第三步：最近任务加锁（可选）", color = pal.text, fontWeight = FontWeight.SemiBold)
-    Text(
-        "打开最近任务列表，找到 BlankDown 卡片，下拉或点锁图标加锁。这样一键清理时不会被清掉；代价是它会一直占着最近任务位置，下完手动划掉即可。",
-        color = pal.sub, fontSize = 13.sp,
-    )
-
-    Text(if (pureHarmony) "第三步：通知权限" else "第四步：通知权限", color = pal.text, fontWeight = FontWeight.SemiBold)
-    Text(
-        "下载中常驻通知是前台服务的系统要求，也是保活的一部分；关掉通知权限不影响下载，但完成/失败提醒和暂停提醒收不到。",
-        color = pal.sub, fontSize = 13.sp,
-    )
     if (pureHarmony) {
-        Text("第四步：休眠保持网络", color = pal.text, fontWeight = FontWeight.SemiBold)
+        Text("应用详情（耗电管理在里面）", color = pal.text, fontWeight = FontWeight.SemiBold)
         Text(
-            "系统设置 → 电池 → 更多电池设置 → 休眠时始终保持网络连接，打开它。锁屏久了网络被断，下载会停在原地；这步就是防这个。找不到就搜「休眠」。",
-            color = pal.sub, fontSize = 13.sp,
-        )
-        Text("第五步：耗电管理允许后台活动", color = pal.text, fontWeight = FontWeight.SemiBold)
-        Text(
-            "系统设置 → 应用 → BlankDown → 耗电管理，允许后台活动/后台运行。纯血鸿蒙没有启动管理三开关，这五步就是它给的全部保活能力，开完就是最大限度。",
+            "系统设置 → 应用 → BlankDown → 耗电管理，允许后台活动/后台运行。点下面按钮直达应用详情。",
             color = pal.sub, fontSize = 13.sp,
         )
         Button(onClick = { openAppDetails(context) }, shape = RoundedCornerShape(14.dp)) {
-            Text("打开应用详情（耗电管理在里面）")
+            Text("打开应用详情")
         }
-        // 能力探测：系统放多少能力就用多少，探测不到就降级不崩
         val caps = remember(tick) { harmonyCaps(context) }
         Text("当前能力探测", color = pal.text, fontWeight = FontWeight.SemiBold)
         Text(caps, color = pal.sub, fontSize = 13.sp)
     }
-    Button(
-        onClick = {
-            try {
-                context.startActivity(
-                    Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS)
-                        .putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
-            } catch (e: Exception) {
-                openAppDetails(context)
-            }
-        },
-        shape = RoundedCornerShape(14.dp),
-    ) { Text("打开通知设置") }
 }
 
 /** 鸿蒙/安卓能力探测：逐项试，试不到就报不可用，界面据此降级，绝不崩。 */
@@ -1444,6 +1460,18 @@ fun openHuaweiStartupManager(context: Context) {
         "直达不了启动管理，去系统设置搜「应用启动管理」，找到 BlankDown 关自动管理、开三开关",
         Toast.LENGTH_LONG,
     ).show()
+}
+
+fun openNotificationSettings(context: Context) {
+    try {
+        context.startActivity(
+            Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    } catch (e: Exception) {
+        openAppDetails(context)
+    }
 }
 
 fun openAppDetails(context: Context) {
@@ -1702,7 +1730,7 @@ private fun BackupPage(
 private fun AboutPage(pal: Pal) {
     val context = LocalContext.current
     Text("BlankDown", color = pal.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-    Text("版本 0.2.12（测试版）", color = pal.sub, fontSize = 13.sp)
+    Text("版本 0.2.13（测试版）", color = pal.sub, fontSize = 13.sp)
     InfoLine(pal, "开发者", "留白（6klpo）")
     InfoLine(pal, "许可证", "AGPL-3.0")
     Text("项目地址", color = pal.sub, fontSize = 12.sp)

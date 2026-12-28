@@ -22,7 +22,7 @@ import androidx.compose.ui.unit.dp
 /**
  * 分段进度（v0.2.11 改显示）：一条连续进度条按字节位置涂色，
  * 每段之间画一道明显分隔线看清段界，不再一格一段等宽排格子（太死）。
- * 三色保留：已完成浅蓝 / 下载中深蓝（已下部分实色、未下部分浅色）/ 未开始灰底。
+ * 三色（v0.2.13 用户定）：灰色未下载 / 浅蓝色下载中（已下部分浅蓝实色、未下部分淡蓝底）/ 深蓝色下载完，浅蓝与深蓝拉开差距。
  * 计数文字由调用方用 [SegmentCellsLogic.summarize] 显示，不变。
  */
 object SegmentCellsLogic {
@@ -94,10 +94,11 @@ fun SegmentCells(
     val sorted = segments.sortedBy { it.start }
     val total = sorted.maxOfOrNull { it.end } ?: 0L
     if (sorted.isEmpty() || total <= 0) return
-    val doneColor = Color(0xFF38BDF8)
-    val activeColor = pal.primary
-    val pendingColor = pal.chipBg
-    val dividerColor = pal.line
+    // v0.2.13 用户定三色：灰色未下载 / 浅蓝色下载中 / 深蓝色下载完
+    val doneColor = Color(0xFF1D4ED8) // 深蓝：下载完
+    val activeColor = Color(0xFF38BDF8) // 浅蓝：下载中
+    val pendingColor = Color(0xFF9CA3AF).copy(alpha = 0.55f) // 灰：未下载
+    val dividerColor = pal.text.copy(alpha = 0.35f)
     Canvas(
         modifier = modifier
             .fillMaxWidth()
@@ -118,8 +119,8 @@ fun SegmentCells(
                 SegmentCellsLogic.CellState.DONE ->
                     drawRect(doneColor, Offset(x0, 0f), Size((x1 - x0).coerceAtLeast(1f), h))
                 SegmentCellsLogic.CellState.ACTIVE -> {
-                    // 未下部分浅蓝底，已下部分深蓝实色
-                    drawRect(activeColor.copy(alpha = 0.30f), Offset(x0, 0f), Size((x1 - x0).coerceAtLeast(1f), h))
+                    // 未下部分淡蓝底，已下部分浅蓝实色
+                    drawRect(activeColor.copy(alpha = 0.18f), Offset(x0, 0f), Size((x1 - x0).coerceAtLeast(1f), h))
                     val frac = (seg.done.toFloat() / len).coerceIn(0f, 1f)
                     if (frac > 0f) {
                         drawRect(activeColor, Offset(x0, 0f), Size(((x1 - x0) * frac).coerceAtLeast(1f), h))

@@ -125,3 +125,17 @@
 - 坑：R8 触发新依赖 compose-group-mapping，本地代理 TLS 证书校验失败下不来；curl 预下载到 ~/workspace/tools/m2 + gradle-home/init.d/local-m2.gradle 本地仓库，构建加 --offline。junit/hamcrest 同法预下载。
 - Gradle 单测执行器在本机崩（worker TCP 被拦同类），单测改手动 java JUnitCore 跑：20 tests OK。
 - 真机未验：启动/设置/剪贴板 UI 观感与按钮手感（无模拟器），用户装试验版验。
+
+## v0.2.13 备注
+- 真机九条：剪贴板重复弹（决策顺序已下过在忽略前+标记只存内存）、分段色太接近、
+  详情页暂停图标写死、通知页合并、保活没反应条目删、通知栏没通知、
+  自动打开/安装没触发、锁屏没动静、字泛光看不清。
+- 根源记录：唤醒锁被默认关的 keepAwake 门控（锁屏停）；通知渠道 IMPORTANCE_LOW
+  创建后改不了重要性，换渠道 ID download_progress_v2+DEFAULT；服务只在任务集合
+  变化时被界面拉起，中途死了拉不回来，加心跳 lastLoopAt 过期重拉；
+  自动安装无权限 direct 静默返回，改明确引导；完成检测界面+服务双路共用去重表加锁。
+- 卡片底白0.62/黑0.55 局部加实、去文字泛光阴影，不整屏遮背景（用户明确）。
+- 分段颜色用户定版：灰色未下载 / 浅蓝色下载中 / 深蓝色下载完（本地包构建后改定，云端构建含新配色）。
+- 构建证据：assembleRelease 成功 R8 开，APK 5,588,181 字节 versionCode17；
+  Kotlin 单测 10+11 OK，Rust 40 passed，功能真测 7/7，20 任务压力 21/21 哈希一致。
+  代码推送走云端构建验证，未发 Release，等用户批准。真机待验通知/锁屏/自动打开/保活跳转。

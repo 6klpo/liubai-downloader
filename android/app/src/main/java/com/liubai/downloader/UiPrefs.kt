@@ -147,6 +147,7 @@ object ClipboardGuard {
     private const val KEY_EXTS_SET = "clip_watch_exts_set"
     private const val KEY_IGNORED = "clip_ignored_links"
     private const val KEY_SELF = "clip_self_copied"
+    private const val KEY_LAST_CLIP_FP = "clip_last_fingerprint"
     private const val SELF_TTL_MS = 10 * 60_000L
     private const val MAX_IGNORED = 200
 
@@ -196,6 +197,22 @@ object ClipboardGuard {
     }
 
     fun isIgnored(context: Context, link: String): Boolean = link in ignored(context)
+
+    /**
+     * 上次处理过的剪贴板内容指纹（持久化，v0.2.13）。
+     * 界面重建/进程重启后内存标记没了，靠它认出「还是刚才那份剪贴板」不重复弹；
+     * 只存哈希+长度，不存原文。
+     */
+    fun lastClipFingerprint(context: Context): String =
+        prefs(context).getString(KEY_LAST_CLIP_FP, "") ?: ""
+
+    fun saveClipFingerprint(context: Context, text: String?) {
+        val fp = if (text.isNullOrEmpty()) "" else "${text.hashCode()}:${text.length}"
+        prefs(context).edit().putString(KEY_LAST_CLIP_FP, fp).apply()
+    }
+
+    fun clipFingerprint(text: String?): String =
+        if (text.isNullOrEmpty()) "" else "${text.hashCode()}:${text.length}"
 
     /** 应用内复制链接前调用，剪贴板监听见到它不反弹。 */
     fun markSelfCopied(context: Context, link: String) {

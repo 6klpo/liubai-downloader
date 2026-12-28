@@ -223,17 +223,12 @@ class MainActivity : ComponentActivity() {
             // v0.2.11 正文小字固定无衬线正常字体，不跟随系统书法体（小字难认）；
             // 标题大字在各处显式用 FontFamily.Cursive 保留书法感。
             // 卡片接近全透后靠加粗+适度描边阴影保可读，不靠衬底。
+            // v0.2.13 去掉文字泛光阴影（真机反馈字发虚）：可读性靠卡片局部实底+加粗，
+            // 不再靠大模糊阴影描边。
             LocalTextStyle provides if (UiPrefs.hasBg) {
-                val darkTextOnBg = UiPrefs.bgLuminance >= 0.55f
                 TextStyle(
                     fontFamily = FontFamily.SansSerif,
                     fontWeight = FontWeight.SemiBold,
-                    shadow = Shadow(
-                        color = if (darkTextOnBg) Color.White.copy(alpha = 0.90f)
-                        else Color.Black.copy(alpha = 0.90f),
-                        offset = GeoOffset(0f, 1f),
-                        blurRadius = 4f,
-                    ),
                 )
             } else TextStyle(fontFamily = FontFamily.SansSerif),
             LocalDensity provides Density(
@@ -461,7 +456,15 @@ class MainActivity : ComponentActivity() {
 
     private fun onClipContentChanged(text: String?) {
         if (text == lastRawClip) return // 同一内容重复读到，不重复弹
+        // v0.2.13 界面重建/进程重启后内存标记丢失：持久化指纹认出同一份剪贴板，不重复弹
+        if (lastRawClip == null && !text.isNullOrEmpty() &&
+            ClipboardGuard.clipFingerprint(text) == ClipboardGuard.lastClipFingerprint(this)
+        ) {
+            lastRawClip = text
+            return
+        }
         lastRawClip = text
+        ClipboardGuard.saveClipFingerprint(this, text)
         // 内容换过：同一链接再复制回来要能重新提示，先清已处理标记
         lastHandledLink = ""
         if (text.isNullOrEmpty()) return
@@ -480,6 +483,8 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     if (lastRawClip != text || usable.isEmpty()) return@runOnUiThread
                     lastHandledLink = usable.first()
+                    // 提示过就记忽略，同一批链接不再重复弹（v0.2.13）
+                    usable.forEach { ClipboardGuard.ignore(this@MainActivity, it) }
                     clipLocalNotice = ClipLocalNotice(usable.first(), ClipboardLogic.Decision.REPORT, usable)
                 }
             }.start()
@@ -524,6 +529,8 @@ class MainActivity : ComponentActivity() {
                     ClipboardLogic.Decision.EXT_BLOCKED,
                     ClipboardLogic.Decision.IGNORED_BEFORE -> {
                         lastHandledLink = link
+                        // 提示一出就记忽略：不管点不点「知道了」，同一链接不再反复弹（v0.2.13）
+                        ClipboardGuard.ignore(this@MainActivity, link)
                         clipLocalNotice = ClipLocalNotice(link, decision)
                     }
                     else -> {
@@ -590,28 +597,28 @@ fun palette(dark: Boolean, accent: Int = 0): Pal {
         else -> pack.primary
     }
     if (UiPrefs.hasBg) {
-        // v0.2.11 卡片接近全透（用户要只看到字）：card 只留极淡一层 alpha 0.10，
-        // 可读性靠正文正常字体+加粗+描边阴影（LocalTextStyle），不靠衬底。
-        // 按钮/标签 chipBg 保留淡底保可点感。字色仍按背景明暗自动切。
+        // v0.2.13 真机反馈字看不清、泛光：卡片局部底加实（白 0.62/黑 0.55），
+        // 字不再直接压在背景图上；但不整屏遮罩，卡片之间和边缘背景仍露得出来
+        // （用户明确：不能把背景全遮住）。字色仍按背景明暗自动切。
         val lum = UiPrefs.bgLuminance
         return if (lum >= 0.55f) {
             Pal(
                 bg = pack.lightBg,
-                card = Color.White.copy(alpha = 0.10f),
+                card = Color.White.copy(alpha = 0.62f),
                 text = Color(0xFF0B1526),
-                sub = Color(0xFF2C3E55),
+                sub = Color(0xFF1C3049),
                 line = Color.Black.copy(alpha = 0.22f),
-                chipBg = Color.White.copy(alpha = 0.38f),
+                chipBg = Color.White.copy(alpha = 0.72f),
                 primary = primary,
             )
         } else {
             Pal(
                 bg = pack.darkBg,
-                card = Color.Black.copy(alpha = 0.10f),
+                card = Color.Black.copy(alpha = 0.55f),
                 text = Color(0xFFF4F7FC),
                 sub = Color(0xFFD7E1EF),
                 line = Color.White.copy(alpha = 0.28f),
-                chipBg = Color.Black.copy(alpha = 0.40f),
+                chipBg = Color.Black.copy(alpha = 0.62f),
                 primary = primary,
             )
         }
@@ -725,6 +732,8 @@ fun BlankDownApp(
     var clipNotice by remember { mutableStateOf<String?>(null) }
     val dismissedNotices = remember { mutableSetOf<String>() }
     var coreReady by remember { mutableStateOf(false) }
+    var settingsLoaded by remember { mutableStateOf(false) }
+    var lastEnsureAt by remember { mutableStateOf(0L) }
     // 外部分享先确认：链接先存这里弹窗，用户点了添加才下；核心未就绪不丢
     var shareConfirmLink by remember { mutableStateOf<String?>(null) }
     var shareConfirmTorrent by remember { mutableStateOf<TorrentMagnet.TorrentInfo?>(null) }
@@ -787,6 +796,21 @@ fun BlankDownApp(
                     if (t != null) {
                         coreReady = true
                         if (t != tasks) tasks = t
+                        // v0.2.13 界面侧也做完成检测（与服务共用去重表+锁，不会双弹）：
+                        // 服务被系统杀掉时，自动打开/安装和完成通知在前台仍能触发，
+                        // 不再只靠服务轮询这一条路。
+                        if (settingsLoaded) {
+                            try { notifyTransitions(context, t, settings) } catch (e: Exception) { }
+                        }
+                        // 服务心跳过期且有活跃任务：重新拉起（旧版只在任务集合变化时拉，
+                        // 服务中途死了状态不变就再也拉不回来，通知/保活一起没）
+                        if (t.any { it.active } &&
+                            System.currentTimeMillis() - DownloadService.lastLoopAt > 6000 &&
+                            System.currentTimeMillis() - lastEnsureAt > 6000
+                        ) {
+                            lastEnsureAt = System.currentTimeMillis()
+                            DownloadService.ensureRunning(context)
+                        }
                         // 速度历史只给活跃任务记，暂停/完成的不陪跑
                         for (task in t) {
                             if (!task.active) continue
@@ -828,6 +852,7 @@ fun BlankDownApp(
             val s = withContext(Dispatchers.IO) { CoreApi.fetchSettings() }
             if (s != null) {
                 settings = s
+                settingsLoaded = true
                 coreReady = true
                 ClipboardGuard.syncFromSettings(context, s)
                 (context as? MainActivity)?.setClipboardWatchEnabled(s.clipboardWatch)
@@ -1517,7 +1542,11 @@ fun DetailScreen(
                 }
                 Spacer(Modifier.height(18.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    DetailButton(pal, if (task.state == "done") BdIcons.File else BdIcons.Pause,
+                    DetailButton(pal, when (task.state) {
+                            "done" -> BdIcons.File
+                            "paused", "error" -> BdIcons.Play
+                            else -> BdIcons.Pause
+                        },
                         when (task.state) {
                             "done" -> "打开文件"
                             "paused", "error" -> "继续"
@@ -1646,9 +1675,9 @@ fun DetailScreen(
                                 modifier = Modifier.padding(top = 6.dp),
                                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
-                                LegendDot(Color(0xFF38BDF8), "已完成", pal)
-                                LegendDot(pal.primary, "下载中", pal)
-                                LegendDot(pal.chipBg, "未开始", pal)
+                                LegendDot(Color(0xFF1D4ED8), "已完成", pal)
+                                LegendDot(Color(0xFF38BDF8), "下载中", pal)
+                                LegendDot(Color(0xFF9CA3AF), "未开始", pal)
                             }
                             Text(
                                 "段会边下边自动切细，哪慢补哪，所以段数会变多。",

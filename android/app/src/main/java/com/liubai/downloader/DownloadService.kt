@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
@@ -56,10 +57,18 @@ class DownloadService : Service() {
                 startForeground(NOTIF_PROGRESS, notif)
             }
         } catch (e: Exception) {
-            // 前台服务起不来（如系统限制）就别硬撑，下载本身不受影响
-            stopSelf()
-            return START_NOT_STICKY
+            // v0.2.13 不再静默失败：记日志，并退一步不带类型再试（部分容器对
+            // dataSync 类型校验异常）；两次都失败才停，日志里能查到原因。
+            logLine(this, "前台服务启动失败（带类型）：${e.javaClass.simpleName} ${e.message ?: ""}")
+            try {
+                startForeground(NOTIF_PROGRESS, notif)
+            } catch (e2: Exception) {
+                logLine(this, "前台服务启动失败（无类型）：${e2.javaClass.simpleName} ${e2.message ?: ""}")
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
+        logLine(this, "前台服务已启动，常驻通知已挂")
         if (!running) {
             running = true
             worker = Thread { loop() }.apply { isDaemon = true; start() }
@@ -111,22 +120,34 @@ class DownloadService : Service() {
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
-    /** 保持唤醒真生效：下载中持有 partial wake lock，切后台 CPU 不睡；无活跃任务释放。 */
-    private fun updateWakeLock(keepAwake: Boolean, hasActive: Boolean) {
+    /**
+     * v0.2.13 锁屏下载没反应根源之一：旧版唤醒锁被「保持唤醒」开关门控且默认关，
+     * 锁屏后 CPU 休眠下载就停。现在只要有活跃任务就持有 partial wake lock + WiFi 锁
+     * （下载器标准做法），无活跃任务立刻释放；「保持唤醒」开关只管屏幕常亮。
+     */
+    private fun updateWakeLock(hasActive: Boolean) {
         try {
-            if (keepAwake && hasActive) {
+            if (hasActive) {
                 if (wakeLock?.isHeld != true) {
                     val pm = getSystemService(PowerManager::class.java)
                     wakeLock = pm?.newWakeLock(
                         PowerManager.PARTIAL_WAKE_LOCK, "BlankDown:download",
                     )?.apply { setReferenceCounted(false); acquire(6 * 60 * 60 * 1000L) }
                 }
+                if (wifiLock?.isHeld != true) {
+                    val wm = applicationContext.getSystemService(WifiManager::class.java)
+                    @Suppress("DEPRECATION")
+                    wifiLock = wm?.createWifiLock(
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF, "BlankDown:download",
+                    )?.apply { setReferenceCounted(false); acquire() }
+                }
             } else {
                 releaseWakeLock()
             }
         } catch (e: Exception) {
-            // 拿不到唤醒锁不影响下载本身
+            logLine(this, "唤醒锁获取失败：${e.javaClass.simpleName} ${e.message ?: ""}")
         }
     }
 
@@ -135,6 +156,10 @@ class DownloadService : Service() {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (e: Exception) { }
         wakeLock = null
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (e: Exception) { }
+        wifiLock = null
     }
 
     private fun loop() {
@@ -142,6 +167,7 @@ class DownloadService : Service() {
         CoreApi.init(this)
         var idleRounds = 0
         while (running) {
+            lastLoopAt = System.currentTimeMillis()
             try {
                 val settings = CoreApi.fetchSettings()
                 if (settings != null) ClipboardGuard.syncFromSettings(this, settings)
@@ -152,7 +178,7 @@ class DownloadService : Service() {
                 // 完成/失败通知：服务侧轮询发出（界面不在前台也不漏），与界面共用去重表
                 // 核心没响应时不碰通知/守护状态表，避免把历史状态误清后补弹
                 if (settings != null && fetchedTasks != null) notifyTransitions(this, tasks, settings)
-                updateWakeLock(settings?.keepAwake == true, active.isNotEmpty())
+                updateWakeLock(active.isNotEmpty())
                 // 定时闹钟跟核心 scheduled_at + 本地遗留条目对齐
                 if (fetchedTasks != null) {
                     ScheduleAlarm.scheduleNext(
@@ -282,7 +308,12 @@ class DownloadService : Service() {
 
     companion object {
         const val NOTIF_PROGRESS = 1001
-        const val CHANNEL_PROGRESS = "download_progress"
+        // v0.2.13 换新渠道 ID：旧渠道 IMPORTANCE_LOW 在部分系统/容器里被折叠进
+        // 静默区甚至通知栏看不见，且渠道重要性创建后改不了，只能换 ID 重建。
+        const val CHANNEL_PROGRESS = "download_progress_v2"
+
+        /** 服务轮询心跳（同进程）：界面发现心跳过期且有活跃任务就重新拉起服务。 */
+        @Volatile var lastLoopAt: Long = 0L
 
         /** 有活跃任务/守护待办/定时待办时由界面或设置页拉起；重复调用无害。 */
         fun ensureRunning(context: Context) {
@@ -291,7 +322,8 @@ class DownloadService : Service() {
                     context, Intent(context, DownloadService::class.java),
                 )
             } catch (e: Exception) {
-                // 后台启动前台服务被系统拦时静默：回到应用界面轮询会再拉
+                // v0.2.13 不再静默：记日志，界面轮询发现心跳过期会再拉
+                logLine(context, "拉起前台服务失败：${e.javaClass.simpleName} ${e.message ?: ""}")
             }
         }
 
@@ -299,9 +331,11 @@ class DownloadService : Service() {
             if (Build.VERSION.SDK_INT < 26) return
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_PROGRESS, "下载进度", NotificationManager.IMPORTANCE_LOW).apply {
+                NotificationChannel(CHANNEL_PROGRESS, "下载进度", NotificationManager.IMPORTANCE_DEFAULT).apply {
                     description = "下载中常驻显示进度和速度"
                     setShowBadge(false)
+                    setSound(null, null) // 重要性保可见，声音/震动关掉不吵人
+                    enableVibration(false)
                 },
             )
         }
@@ -321,7 +355,9 @@ class DownloadService : Service() {
                 .setContentIntent(pending)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+                .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             if (percent in 0..100) builder.setProgress(100, percent, false)
             else builder.setProgress(0, 0, true)
             return builder.build()
@@ -440,6 +476,7 @@ object NotifyStateStore {
     private const val KEY = "notify_last_states"
     private const val KEY_SEEDED = "notify_seeded"
 
+    @Synchronized
     fun checkTransitions(
         context: Context,
         tasks: List<CoreApi.Task>,

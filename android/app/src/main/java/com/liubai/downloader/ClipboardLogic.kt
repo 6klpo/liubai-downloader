@@ -71,8 +71,11 @@ object ClipboardLogic {
         if (link.isNullOrEmpty()) return Decision.NOT_LINK
         if (link == lastHandledLink) return Decision.DUPLICATE
         if (selfCopied) return Decision.SELF_COPIED
+        // v0.2.13 同一链接只识别一次：提示过/忽略过的直接静默，
+        // 且忽略判断排在「已经下过了」前面——旧顺序导致点完「知道了」
+        // 下次读到同一链接还反复弹「已经下过了」（真机反馈）。
+        if (ignored) return Decision.DUPLICATE
         if (link in knownTaskUrls) return Decision.ALREADY_USED
-        if (ignored) return Decision.IGNORED_BEFORE
         if (!extAllowed) return Decision.EXT_BLOCKED
         return Decision.REPORT
     }
