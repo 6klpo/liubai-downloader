@@ -1,5 +1,6 @@
 package com.liubai.downloader
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -12,18 +13,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /**
- * 分段进度格子（v0.2.10）：一段一格、格间留缝，数得清到底分了多少段。
- * 旧画法按字节位置连续涂色，段与段糊在一起只能看数字猜。
- * - 每格等宽（按段数分，不按字节），格子数 = 段数，数字对得上；
- * - 三色：已完成（浅蓝实心）/ 下载中（深蓝，按该段完成比例填充）/ 未开始（灰底描边）；
- *   暂停中的半截段按「下载中」色显示填充比例，不另设颜色；
- * - 段数超过 [MAX_CELLS] 时相邻段合并成一格（每格代表约 n 段），保留刻度感，
- *   合并格状态：全完成=已完成，有活跃/半截=下载中，全未开始=未开始。
+ * 分段进度（v0.2.11 改显示）：一条连续进度条按字节位置涂色，
+ * 每段之间画一道明显分隔线看清段界，不再一格一段等宽排格子（太死）。
+ * 三色保留：已完成浅蓝 / 下载中深蓝（已下部分实色、未下部分浅色）/ 未开始灰底。
+ * 计数文字由调用方用 [SegmentCellsLogic.summarize] 显示，不变。
  */
 object SegmentCellsLogic {
     const val MAX_CELLS = 48
@@ -91,44 +91,53 @@ fun SegmentCells(
     modifier: Modifier = Modifier,
     height: Dp = 16.dp,
 ) {
-    val cells = SegmentCellsLogic.cells(segments)
-    if (cells.isEmpty()) return
+    val sorted = segments.sortedBy { it.start }
+    val total = sorted.maxOfOrNull { it.end } ?: 0L
+    if (sorted.isEmpty() || total <= 0) return
     val doneColor = Color(0xFF38BDF8)
     val activeColor = pal.primary
     val pendingColor = pal.chipBg
-    Row(
-        modifier = modifier.fillMaxWidth().height(height),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    val dividerColor = pal.line
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(height)
+            .clip(RoundedCornerShape(8.dp))
+            .background(pendingColor)
+            .border(1.dp, pal.line, RoundedCornerShape(8.dp)),
     ) {
-        for (cell in cells) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(3.dp))
-                    .background(pendingColor)
-                    .border(1.dp, pal.line, RoundedCornerShape(3.dp)),
-            ) {
-                val fill = when (cell.state) {
-                    SegmentCellsLogic.CellState.DONE -> 1f
-                    SegmentCellsLogic.CellState.ACTIVE -> cell.fraction.coerceAtLeast(0.12f)
-                    SegmentCellsLogic.CellState.PENDING -> 0f
+        val w = size.width
+        val h = size.height
+        for (seg in sorted) {
+            val len = (seg.end - seg.start).coerceAtLeast(0)
+            if (len <= 0) continue
+            val x0 = seg.start.toFloat() / total * w
+            val x1 = seg.end.toFloat() / total * w
+            val state = SegmentCellsLogic.stateOf(seg)
+            when (state) {
+                SegmentCellsLogic.CellState.DONE ->
+                    drawRect(doneColor, Offset(x0, 0f), Size((x1 - x0).coerceAtLeast(1f), h))
+                SegmentCellsLogic.CellState.ACTIVE -> {
+                    // 未下部分浅蓝底，已下部分深蓝实色
+                    drawRect(activeColor.copy(alpha = 0.30f), Offset(x0, 0f), Size((x1 - x0).coerceAtLeast(1f), h))
+                    val frac = (seg.done.toFloat() / len).coerceIn(0f, 1f)
+                    if (frac > 0f) {
+                        drawRect(activeColor, Offset(x0, 0f), Size(((x1 - x0) * frac).coerceAtLeast(1f), h))
+                    }
                 }
-                if (fill > 0f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(fill)
-                            .fillMaxHeight()
-                            .background(
-                                if (cell.state == SegmentCellsLogic.CellState.DONE) {
-                                    doneColor
-                                } else {
-                                    activeColor
-                                },
-                            ),
-                    )
-                }
+                SegmentCellsLogic.CellState.PENDING -> Unit // 灰底已画
             }
+        }
+        // 段界分隔线：每段起点一道明显竖线（首段除外）
+        val dividerWidth = 1.5.dp.toPx()
+        for (seg in sorted.drop(1)) {
+            val x = seg.start.toFloat() / total * w
+            drawLine(
+                color = dividerColor,
+                start = Offset(x, 0f),
+                end = Offset(x, h),
+                strokeWidth = dividerWidth,
+            )
         }
     }
 }

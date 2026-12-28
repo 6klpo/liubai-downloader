@@ -90,6 +90,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -150,7 +151,7 @@ object CoreBootstrap {
 }
 
 /** 剪贴板本地轻提示：和「没识别」区分开，让用户知道链接被认出来了、只是不重复弹下载框。 */
-data class ClipLocalNotice(val link: String, val kind: ClipboardLogic.Decision)
+data class ClipLocalNotice(val link: String, val kind: ClipboardLogic.Decision, val links: List<String> = listOf(link))
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -217,17 +218,22 @@ class MainActivity : ComponentActivity() {
           CompositionLocalProvider(
             // v0.2.10 背景下文字强阴影/描边感：阴影色与字色反着来（深字配白影、白字配黑影），
             // 双层感靠大模糊+偏移；衬底和字色自适应在 palette() 里。
+            // v0.2.11 正文小字固定无衬线正常字体，不跟随系统书法体（小字难认）；
+            // 标题大字在各处显式用 FontFamily.Cursive 保留书法感。
+            // 卡片接近全透后靠加粗+适度描边阴影保可读，不靠衬底。
             LocalTextStyle provides if (UiPrefs.hasBg) {
                 val darkTextOnBg = UiPrefs.bgLuminance >= 0.55f
                 TextStyle(
+                    fontFamily = FontFamily.SansSerif,
+                    fontWeight = FontWeight.SemiBold,
                     shadow = Shadow(
-                        color = if (darkTextOnBg) Color.White.copy(alpha = 0.95f)
-                        else Color.Black.copy(alpha = 0.95f),
-                        offset = GeoOffset(0f, 1.5f),
-                        blurRadius = 7f,
+                        color = if (darkTextOnBg) Color.White.copy(alpha = 0.90f)
+                        else Color.Black.copy(alpha = 0.90f),
+                        offset = GeoOffset(0f, 1f),
+                        blurRadius = 4f,
                     ),
                 )
-            } else TextStyle.Default,
+            } else TextStyle(fontFamily = FontFamily.SansSerif),
             LocalDensity provides Density(
                 baseDensity.density * UiPrefs.uiScale,
                 baseDensity.fontScale * UiPrefs.fontScale,
@@ -456,7 +462,18 @@ class MainActivity : ComponentActivity() {
         lastHandledLink = ""
         if (text.isNullOrEmpty()) return
         // 带标题文本提取链接；普通文本不看、不上报
-        val link = CoreApi.extractLink(text) ?: return
+        val links = CoreApi.extractLinks(text)
+        if (links.size > 1) {
+            // v0.2.11 多链接批量：过滤自己复制/忽略过的，其余一条轻提示批量添加
+            val usable = links.filter {
+                !ClipboardGuard.isSelfCopied(this, it) && !ClipboardGuard.isIgnored(this, it)
+            }
+            if (usable.isEmpty()) return
+            lastHandledLink = usable.first()
+            clipLocalNotice = ClipLocalNotice(usable.first(), ClipboardLogic.Decision.REPORT, usable)
+            return
+        }
+        val link = links.firstOrNull() ?: return
         val (exts, extsSet) = ClipboardGuard.extConfig(this)
         val extAllowed = ClipboardLogic.extAllowed(link, exts, extsSet)
         val selfCopied = ClipboardGuard.isSelfCopied(this, link)
@@ -561,28 +578,28 @@ fun palette(dark: Boolean, accent: Int = 0): Pal {
         else -> pack.primary
     }
     if (UiPrefs.hasBg) {
-        // v0.2.10 背景下可读性：透明保留，但文字区衬一层淡底、字色按背景明暗自动切。
-        // 背景偏亮（平均亮度>=0.55）-> 深字 + 淡亮衬底；偏暗/视频未知 -> 白字 + 淡暗衬底。
-        // 衬底只衬卡片/标签这些文字区（pal.card/chipBg），不整屏压暗，背景照样透出来。
+        // v0.2.11 卡片接近全透（用户要只看到字）：card 只留极淡一层 alpha 0.10，
+        // 可读性靠正文正常字体+加粗+描边阴影（LocalTextStyle），不靠衬底。
+        // 按钮/标签 chipBg 保留淡底保可点感。字色仍按背景明暗自动切。
         val lum = UiPrefs.bgLuminance
         return if (lum >= 0.55f) {
             Pal(
                 bg = pack.lightBg,
-                card = Color.White.copy(alpha = 0.42f),
+                card = Color.White.copy(alpha = 0.10f),
                 text = Color(0xFF0B1526),
                 sub = Color(0xFF2C3E55),
                 line = Color.Black.copy(alpha = 0.22f),
-                chipBg = Color.White.copy(alpha = 0.58f),
+                chipBg = Color.White.copy(alpha = 0.38f),
                 primary = primary,
             )
         } else {
             Pal(
                 bg = pack.darkBg,
-                card = Color.Black.copy(alpha = 0.40f),
+                card = Color.Black.copy(alpha = 0.10f),
                 text = Color(0xFFF4F7FC),
                 sub = Color(0xFFD7E1EF),
                 line = Color.White.copy(alpha = 0.28f),
-                chipBg = Color.Black.copy(alpha = 0.50f),
+                chipBg = Color.Black.copy(alpha = 0.40f),
                 primary = primary,
             )
         }
@@ -1002,6 +1019,8 @@ fun BlankDownApp(
                                 DownloadService.ensureRunning(context)
                             },
                             onDeleteTask = { id, deleteFile ->
+                                // v0.2.11 乐观更新：点删除立刻从列表消失，不等核心回话
+                                tasks = tasks.filter { it.id != id }
                                 act { CoreApi.deleteTask(id, deleteFile) }
                             },
                             onAct = { block -> act(block) },
@@ -1094,7 +1113,10 @@ fun BlankDownApp(
                 if (clipLocalNotice != null && pendingClip == null && detailTask == null) {
                     val notice = clipLocalNotice
                     val ext = ClipboardLogic.extensionOf(notice.link)
-                    val (title, body) = when (notice.kind) {
+                    val (title, body) = if (notice.links.size > 1) {
+                        "检测到 ${notice.links.size} 条链接" to
+                            "点「全部下载」批量添加（已下过的会自动跳过，旧文件保留）；不想下点「知道了」。"
+                    } else when (notice.kind) {
                         ClipboardLogic.Decision.ALREADY_USED ->
                             "这个链接已经下过了" to "任务列表里已经有它了，所以没再弹添加框。想再下一份点「再下一份」。"
                         ClipboardLogic.Decision.EXT_BLOCKED ->
@@ -1117,7 +1139,9 @@ fun BlankDownApp(
                         Column(modifier = Modifier.padding(16.dp)) {
                             Text(title, color = pal.text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                             Text(
-                                notice.link, color = pal.sub, fontSize = 12.sp, maxLines = 2,
+                                notice.links.take(3).joinToString("\n") +
+                                    if (notice.links.size > 3) "\n…" else "",
+                                color = pal.sub, fontSize = 12.sp, maxLines = 4,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(top = 4.dp),
                             )
@@ -1128,29 +1152,41 @@ fun BlankDownApp(
                             ) {
                                 TextButton(onClick = {
                                     // 点知道了就记忽略，同一链接不再反复提醒；重新复制会再轻提示
-                                    ClipboardGuard.ignore(context, notice.link)
+                                    notice.links.forEach { ClipboardGuard.ignore(context, it) }
                                     onClipLocalNoticeConsumed()
                                 }) { Text("知道了") }
                                 Spacer(Modifier.width(8.dp))
                                 Button(
                                     onClick = {
-                                        val link = notice.link
-                                        ClipboardGuard.ignore(context, link)
+                                        val batch = notice.links
+                                        batch.forEach { ClipboardGuard.ignore(context, it) }
                                         onClipLocalNoticeConsumed()
                                         scope.launch {
-                                            val err = withContext(Dispatchers.IO) { CoreApi.add(link) }
-                                            Toast.makeText(
-                                                context, err ?: "已开始下载",
-                                                if (err == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
-                                            ).show()
-                                            if (err == null) DownloadService.ensureRunning(context)
+                                            if (batch.size > 1) {
+                                                val okCount = withContext(Dispatchers.IO) {
+                                                    batch.count { CoreApi.add(it) == null }
+                                                }
+                                                Toast.makeText(
+                                                    context, "已添加 $okCount/${batch.size} 条（重复的已跳过）",
+                                                    Toast.LENGTH_LONG,
+                                                ).show()
+                                                if (okCount > 0) DownloadService.ensureRunning(context)
+                                            } else {
+                                                // 已下过/类型不在范围点仍然下载：新建一份，旧任务旧文件保留、冲突自动加后缀
+                                                val err = withContext(Dispatchers.IO) { CoreApi.addDuplicate(batch.first()) }
+                                                Toast.makeText(
+                                                    context, err ?: "已开始下载（旧文件保留）",
+                                                    if (err == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
+                                                ).show()
+                                                if (err == null) DownloadService.ensureRunning(context)
+                                            }
                                             refresh()
                                         }
                                     },
                                     shape = RoundedCornerShape(14.dp),
                                 ) {
                                     Text(
-                                        when (notice.kind) {
+                                        if (notice.links.size > 1) "全部下载" else when (notice.kind) {
                                             ClipboardLogic.Decision.ALREADY_USED -> "再下一份"
                                             ClipboardLogic.Decision.EXT_BLOCKED -> "仍然下载"
                                             else -> "添加下载"
@@ -1382,7 +1418,7 @@ fun DetailScreen(
                 }
             }
             Spacer(Modifier.width(12.dp))
-            Text("任务详情", color = pal.text, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Text("任务详情", color = pal.text, fontSize = 22.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Cursive)
         }
 
         Surface(shape = RoundedCornerShape(28.dp), color = pal.card, modifier = Modifier.fillMaxWidth()) {

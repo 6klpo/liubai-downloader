@@ -52,6 +52,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -303,7 +304,11 @@ fun DownloadScreen(
         "已暂停" -> tasks.count { it.state == "paused" }
         else -> 0
     }
-    val categories = listOf("全部") + tasks.map { it.category }.distinct()
+    // v0.2.11 分类动态：只显示列表实际存在的类型；只有一类时只显该类（不摆「全部」），
+    // 多类才加「全部」。选中类消失（任务删光）时回落全部，不卡空列表。
+    val actualCategories = tasks.map { it.category }.distinct()
+    val categories = if (actualCategories.size > 1) listOf("全部") + actualCategories else actualCategories
+    val effectiveCategory = if (categoryFilter in categories) categoryFilter else "全部"
     val shown = tasks.filter { t ->
         val stateOk = when (stateFilter) {
             "全部" -> true
@@ -314,7 +319,7 @@ fun DownloadScreen(
             "已暂停" -> t.state == "paused"
             else -> true
         }
-        val catOk = categoryFilter == "全部" || t.category == categoryFilter
+        val catOk = effectiveCategory == "全部" || t.category == effectiveCategory
         stateOk && catOk
     }.let { list ->
         val sorted = when (UiPrefs.sortMode) {
@@ -332,7 +337,7 @@ fun DownloadScreen(
     ) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("下载", color = pal.text, fontSize = 34.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text("下载", color = pal.text, fontSize = 34.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Cursive, modifier = Modifier.weight(1f))
                 Surface(
                     shape = CircleShape, color = pal.card,
                     modifier = Modifier.size(44.dp).shadow(4.dp, CircleShape),
@@ -366,7 +371,7 @@ fun DownloadScreen(
                     .background(
                         // v0.2.10 吞吐卡跟随透明：有背景时主色只留淡底，文字靠强阴影+衬底可读，
                         // 不再整块实心蓝和下面不一致
-                        if (UiPrefs.hasBg) gradientOf(pal.primary.copy(alpha = 0.45f))
+                        if (UiPrefs.hasBg) gradientOf(pal.primary.copy(alpha = 0.18f))
                         else gradientOf(pal.primary),
                     )
                     .clickable { throughputExpanded = !throughputExpanded }
@@ -375,10 +380,6 @@ fun DownloadScreen(
                 Column {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("实时吞吐", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp, modifier = Modifier.weight(1f))
-                        Text(
-                            if (throughputExpanded) "点按收起" else "点按看详情",
-                            color = Color.White.copy(alpha = 0.75f), fontSize = 12.sp,
-                        )
                     }
                     Row(verticalAlignment = Alignment.Bottom) {
                         val parts = fmtSpeed(totalSpeed).split(" ")
@@ -534,7 +535,6 @@ fun DownloadScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("排序", color = pal.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 listOf("time" to "时间", "size" to "大小", "name" to "名称").forEach { (mode, label) ->
                     val selected = UiPrefs.sortMode == mode
                     Surface(
@@ -559,10 +559,10 @@ fun DownloadScreen(
                         )
                     }
                 }
-                if (categories.size > 1) {
-                    Text("分类", color = pal.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 6.dp))
+                if (categories.isNotEmpty()) {
+                    Text("|", color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 2.dp))
                     for (cat in categories) {
-                        val selected = categoryFilter == cat
+                        val selected = effectiveCategory == cat || (categories.size == 1)
                         Surface(
                             shape = RoundedCornerShape(16.dp),
                             color = if (selected) pal.primary.copy(alpha = if (UiPrefs.hasBg) 0.35f else 0.12f) else pal.chipBg,
@@ -1284,7 +1284,7 @@ fun SearchScreen(
                     }
                 }
                 Spacer(Modifier.width(12.dp))
-                Text("搜索下载", color = pal.text, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text("搜索下载", color = pal.text, fontSize = 24.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Cursive)
             }
         }
         item {

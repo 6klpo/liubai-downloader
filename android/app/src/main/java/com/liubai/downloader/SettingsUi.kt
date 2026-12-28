@@ -65,6 +65,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -136,15 +137,6 @@ fun SettingsScreen(
             BdIcons.Check,
         ),
         SettingItem(
-            "notify", "通用", "通知",
-            listOfNotNull(
-                if (settings.notifyProgress) "常驻进度" else null,
-                if (settings.notifyOnComplete) "完成提醒" else null,
-                if (settings.notifyOnError) "失败提醒" else null,
-            ).joinToString(" · ").ifEmpty { "已全部关闭" },
-            BdIcons.Check,
-        ),
-        SettingItem(
             "download", "下载", "下载设置",
             "${when (settings.segmentMode) { "max" -> "极速分段"; "fixed" -> "固定 ${settings.fixedSegments} 段"; else -> "智能分段" }} · 连接上限 ${settings.threads} · 同时 ${settings.maxConcurrent} 个" +
                 if (settings.speedLimitKbps > 0) " · 限速 ${settings.speedLimitKbps} KB/s" else " · 不限速",
@@ -173,25 +165,29 @@ fun SettingsScreen(
             BdIcons.Magnet,
         ),
         SettingItem(
+            "notify", "系统", "通知",
+            listOfNotNull(
+                if (settings.notifyProgress) "常驻进度" else null,
+                if (settings.notifyOnComplete) "完成提醒" else null,
+                if (settings.notifyOnError) "失败提醒" else null,
+            ).joinToString(" · ").ifEmpty { "已全部关闭" },
+            BdIcons.Check,
+        ),
+        SettingItem(
             "system", "系统", "系统与后台",
             listOfNotNull(
                 if (settings.wifiOnly) "仅 WiFi" else null,
                 if (settings.lowBatteryPercent > 0) "低电量 ${settings.lowBatteryPercent}% 停" else null,
                 if (settings.resumeOnStart) "启动继续未完成" else null,
-            ).joinToString(" · ").ifEmpty { "保持唤醒 / 仅 WiFi / 电池优化 / 检查更新" },
+            ).joinToString(" · ").ifEmpty { "保活 / 通知权限 / 电池优化 / 保持唤醒 / 仅 WiFi" },
             BdIcons.Settings,
-        ),
-        SettingItem(
-            "keepalive", "系统", "后台保活设置",
-            "鸿蒙/华为三开关 + 电池优化放行，后台下载不被系统杀",
-            BdIcons.Check,
         ),
         SettingItem(
             "backup", "系统", "备份与清理",
             "导出/恢复任务与设置 · 清理已完成记录",
             BdIcons.File,
         ),
-        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.10 · AGPL-3.0", BdIcons.Search),
+        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.11 · AGPL-3.0", BdIcons.Search),
     ).filter {
         query.isBlank() || it.title.contains(query) || it.subtitle.contains(query) || it.group.contains(query)
     }
@@ -201,7 +197,7 @@ fun SettingsScreen(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item { Text("设置", color = pal.text, fontSize = 34.sp, fontWeight = FontWeight.Bold) }
+        item { Text("设置", color = pal.text, fontSize = 34.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Cursive) }
         item {
             OutlinedTextField(
                 value = query,
@@ -304,7 +300,7 @@ fun SettingsSubPage(
                 }
             }
             Spacer(Modifier.width(12.dp))
-            Text(title, color = pal.text, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+            Text(title, color = pal.text, fontSize = 24.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Cursive)
         }
         Surface(shape = RoundedCornerShape(26.dp), color = pal.card, modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -476,6 +472,10 @@ private fun ClipboardPage(
         "填了类型后，剪贴板里只有对应文件链接才自动弹窗；不在范围内的链接（如 .dat 测试文件）会轻提示一句并给「仍然下载」，不会装作没识别。已经下过的、以前忽略过的链接重新复制也会轻提示。自己在应用里复制的链接不会反弹。",
         color = pal.sub, fontSize = 13.sp,
     )
+    SwitchRow(pal, "静默下载", "打开后剪贴板识别到链接直接开始下、不弹窗确认；代价是复制到不想下的链接也会被下下来。", settings.silentDownload) {
+        onSettingsChange(settings.copy(silentDownload = it))
+    }
+
 }
 
 @Composable
@@ -673,92 +673,6 @@ private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSetting
     )
     Text("限速对直链和种子下载合计生效，滑到最左是不限速；开着能给其他应用留带宽，代价是下得慢。单个任务的限速在任务长按菜单里设。", color = pal.sub, fontSize = 13.sp)
 
-    Text("同名文件已存在时", color = pal.text, fontWeight = FontWeight.SemiBold)
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf("rename" to "自动改名", "overwrite" to "覆盖", "skip" to "跳过").forEach { (value, label) ->
-            val selected = settings.fileExists == value
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = if (selected) pal.primary else pal.chipBg,
-                modifier = Modifier.clickable { onSettingsChange(settings.copy(fileExists = value)) },
-            ) {
-                Text(
-                    label, color = if (selected) Color.White else pal.sub, fontSize = 13.sp,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
-                )
-            }
-        }
-    }
-
-    Text("浏览器标识（User-Agent）", color = pal.text, fontWeight = FontWeight.SemiBold)
-    Text(
-        "有些站点按标识给不同文件或限速。智能适配自带测速：大文件时把 5 个标识并行各拉一小段选最快的，" +
-            "记住这个站点 7 天；小文件不测，不浪费流量。",
-        color = pal.sub, fontSize = 12.sp,
-    )
-    val uaOptions = listOf(
-        "chrome" to "Chrome", "firefox" to "Firefox", "edge" to "Edge",
-        "safari" to "Safari", "blankdown" to "BlankDown", "custom" to "自定义",
-    )
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        // 智能适配置顶整行
-        val smartSelected = settings.userAgent == "smart"
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = if (smartSelected) pal.primary else pal.chipBg,
-            modifier = Modifier.fillMaxWidth().clickable {
-                onSettingsChange(settings.copy(userAgent = "smart"))
-            },
-        ) {
-            Text(
-                "智能适配（推荐）",
-                color = if (smartSelected) Color.White else pal.sub, fontSize = 13.sp,
-                fontWeight = if (smartSelected) FontWeight.Bold else FontWeight.Normal,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
-            )
-        }
-        uaOptions.chunked(3).forEach { rowOptions ->
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                rowOptions.forEach { (value, label) ->
-                    val selected = settings.userAgent == value
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (selected) pal.primary else pal.chipBg,
-                        modifier = Modifier.weight(1f).clickable {
-                            onSettingsChange(settings.copy(userAgent = value))
-                        },
-                    ) {
-                        Text(
-                            label, color = if (selected) Color.White else pal.sub, fontSize = 13.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 9.dp),
-                        )
-                    }
-                }
-            }
-        }
-    }
-    if (settings.userAgent == "custom") {
-        var uaText by remember(settings.userAgentCustom) { mutableStateOf(settings.userAgentCustom) }
-        OutlinedTextField(
-            value = uaText,
-            onValueChange = { uaText = it },
-            placeholder = { Text("粘贴完整的 User-Agent", color = pal.sub, fontSize = 13.sp) },
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Button(
-            onClick = { onSettingsChange(settings.copy(userAgentCustom = uaText.trim())) },
-            shape = RoundedCornerShape(14.dp),
-        ) { Text("保存自定义标识") }
-    }
-
-    SwitchRow(pal, "静默下载", "打开后剪贴板识别到链接直接开始下、不弹窗确认；代价是复制到不想下的链接也会被下下来。", settings.silentDownload) {
-        onSettingsChange(settings.copy(silentDownload = it))
-    }
     SwitchRow(pal, "下载完校验完整性", "下完做哈希校验并和期望值对照，文件损坏会明确提示；代价是大文件要多花一点时间读盘。", settings.hashCheck) {
         onSettingsChange(settings.copy(hashCheck = it))
     }
@@ -940,6 +854,24 @@ private fun StoragePage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
     SwitchRow(pal, "跟随上次目录", "打开后新建下载默认用上次选的保存目录，省得每次选；关掉每次用上面的保存目录。", settings.followLastDir) {
         onSettingsChange(settings.copy(followLastDir = it))
     }
+    Text("同名文件已存在时", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        listOf("rename" to "自动改名", "overwrite" to "覆盖", "skip" to "跳过").forEach { (value, label) ->
+            val selected = settings.fileExists == value
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = if (selected) pal.primary else pal.chipBg,
+                modifier = Modifier.clickable { onSettingsChange(settings.copy(fileExists = value)) },
+            ) {
+                Text(
+                    label, color = if (selected) Color.White else pal.sub, fontSize = 13.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                )
+            }
+        }
+    }
+
     Text("新任务下到新目录，老任务文件不搬家。开启自动分类时文件进类型子文件夹。目录建不了会直接报错，不会偷偷换地方。", color = pal.sub, fontSize = 13.sp)
 }
 
@@ -1065,6 +997,72 @@ private fun NetworkPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
         "关于 WiFi+移动数据双通道（聚合网卡）：安卓应用层没法把两个网络绑成一条连接一起下，那是系统/厂商层的功能，应用里加开关也是假的，所以不加。咱们靠多段并发把单条网络跑满；想双通道加速，开手机系统自带的双通道/网络加速功能即可。",
         color = pal.sub, fontSize = 13.sp,
     )
+    Text("浏览器标识（User-Agent）", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        "有些站点按标识给不同文件或限速。智能适配自带测速：大文件时把 5 个标识并行各拉一小段选最快的，" +
+            "记住这个站点 7 天；小文件不测，不浪费流量。",
+        color = pal.sub, fontSize = 12.sp,
+    )
+    val uaOptions = listOf(
+        "chrome" to "Chrome", "firefox" to "Firefox", "edge" to "Edge",
+        "safari" to "Safari", "blankdown" to "BlankDown", "custom" to "自定义",
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // 智能适配置顶整行
+        val smartSelected = settings.userAgent == "smart"
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = if (smartSelected) pal.primary else pal.chipBg,
+            modifier = Modifier.fillMaxWidth().clickable {
+                onSettingsChange(settings.copy(userAgent = "smart"))
+            },
+        ) {
+            Text(
+                "智能适配（推荐）",
+                color = if (smartSelected) Color.White else pal.sub, fontSize = 13.sp,
+                fontWeight = if (smartSelected) FontWeight.Bold else FontWeight.Normal,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+            )
+        }
+        uaOptions.chunked(3).forEach { rowOptions ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                rowOptions.forEach { (value, label) ->
+                    val selected = settings.userAgent == value
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (selected) pal.primary else pal.chipBg,
+                        modifier = Modifier.weight(1f).clickable {
+                            onSettingsChange(settings.copy(userAgent = value))
+                        },
+                    ) {
+                        Text(
+                            label, color = if (selected) Color.White else pal.sub, fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 9.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    if (settings.userAgent == "custom") {
+        var uaText by remember(settings.userAgentCustom) { mutableStateOf(settings.userAgentCustom) }
+        OutlinedTextField(
+            value = uaText,
+            onValueChange = { uaText = it },
+            placeholder = { Text("粘贴完整的 User-Agent", color = pal.sub, fontSize = 13.sp) },
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Button(
+            onClick = { onSettingsChange(settings.copy(userAgentCustom = uaText.trim())) },
+            shape = RoundedCornerShape(14.dp),
+        ) { Text("保存自定义标识") }
+    }
+
+
 }
 
 @Composable
@@ -1198,22 +1196,6 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: (
     SwitchRow(pal, "启动时继续未完成", "打开后打开应用自动继续上次暂停的任务（失败的不自动重试）；代价是可能一开应用就开始费流量。", settings.resumeOnStart) {
         onSettingsChange(settings.copy(resumeOnStart = it))
     }
-    Text(
-        if (settings.autoCleanDoneDays == 0L) "已完成记录保留：一直保留（记录会越积越多）"
-        else "已完成记录保留：${settings.autoCleanDoneDays} 天后自动删记录，文件保留不动",
-        color = pal.text, fontWeight = FontWeight.SemiBold,
-    )
-    val cleanOptions = listOf(0L, 7L, 30L, 90L, 365L)
-    val cleanIndex = cleanOptions.indexOf(settings.autoCleanDoneDays).coerceAtLeast(0)
-    NiceSlider(pal, 
-        value = cleanIndex.toFloat(),
-        onValueChange = {
-            onSettingsChange(settings.copy(autoCleanDoneDays = cleanOptions[it.toInt().coerceIn(0, cleanOptions.lastIndex)]))
-        },
-        valueRange = 0f..cleanOptions.lastIndex.toFloat(),
-        steps = cleanOptions.size - 2,
-    )
-
     // 电池优化：只显示状态 + 跳转按钮 + 一句说明（用户定：不做整页诊断）
     var tick by remember { mutableStateOf(0) }
     LaunchedEffect(Unit) {
@@ -1249,25 +1231,10 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: (
         }
     }
 
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Button(
-            onClick = {
-                try {
-                    context.startActivity(
-                        Intent(
-                            Intent.ACTION_VIEW,
-                            Uri.parse("https://github.com/6klpo/liubai-downloader/releases"),
-                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                    )
-                } catch (e: Exception) {
-                    Toast.makeText(context, "打不开浏览器，去 GitHub 搜 6klpo/liubai-downloader", Toast.LENGTH_LONG).show()
-                }
-            },
-            shape = RoundedCornerShape(14.dp),
-        ) { Text("检查更新") }
-        TextButton(onClick = { shareLog(context) }) { Text("导出日志") }
-    }
-    Text("检查更新跳到 GitHub 发布页看最新版；导出日志把安卓层运行记录分享出去，排查后台被杀等问题时用。", color = pal.sub, fontSize = 13.sp)
+
+    Text("后台保活", color = pal.text, fontWeight = FontWeight.SemiBold)
+    KeepAlivePage(pal)
+
 }
 
 /**
@@ -1297,16 +1264,31 @@ private fun KeepAlivePage(pal: Pal) {
             false
         }
     }
+    // v0.2.11 纯血鸿蒙（HarmonyOS 5/7，卓易通底层）已无「应用启动管理」入口，
+    // 三开关步骤对它不成立、按钮还会跳错节电助手；这类设备只保留电池优化+加锁+通知。
+    // 判断：华为/荣耀且系统版本串含 HarmonyOS 且大版本>=5，或拿不到安卓式启动管理组件。
+    val harmonyProp = try {
+        val sp = Class.forName("android.os.SystemProperties")
+        val get = sp.getMethod("get", String::class.java, String::class.java)
+        listOf("ro.build.version.harmony", "ro.build.ohos.version")
+            .firstNotNullOfOrNull { k -> (get.invoke(null, k, "") as? String)?.takeIf { it.isNotBlank() } } ?: ""
+    } catch (e: Exception) { "" }
+    val harmonyMajor = listOf(harmonyProp, Build.DISPLAY ?: "", Build.VERSION.INCREMENTAL ?: "")
+        .firstNotNullOfOrNull { v ->
+            Regex("""(?:HarmonyOS|OHOS)?[^0-9]*([0-9]+)\.""").find(v)?.groupValues?.get(1)?.toIntOrNull()
+        }
+    val pureHarmony = isHuaweiLike && (harmonyMajor ?: 0) >= 5
     Text(
-        if (isHuaweiLike) {
-            "检测到华为/鸿蒙设备：系统后台管理很严，不开下面三开关，下载切到后台可能被杀掉、进度停住。按顺序开完，后台下载就稳了。"
-        } else {
-            "后台下载被系统杀掉时，按下面步骤给 BlankDown 放行。华为/鸿蒙尤其要开三开关，其他品牌开电池优化放行一般就够。"
+        when {
+            pureHarmony -> "检测到纯血鸿蒙设备：这个系统没有「应用启动管理」入口，不用找三开关。按下面开电池优化放行、最近任务加锁、通知权限，后台下载就稳了。"
+            isHuaweiLike -> "检测到华为/鸿蒙设备：系统后台管理很严，不开下面三开关，下载切到后台可能被杀掉、进度停住。按顺序开完，后台下载就稳了。"
+            else -> "后台下载被系统杀掉时，按下面步骤给 BlankDown 放行。华为/鸿蒙旧版尤其要开三开关，其他品牌开电池优化放行一般就够。"
         },
         color = pal.sub, fontSize = 13.sp,
     )
 
-    Text("第一步：应用启动管理三开关（华为/鸿蒙）", color = pal.text, fontWeight = FontWeight.SemiBold)
+    if (!pureHarmony) {
+    Text("第一步：应用启动管理三开关（华为/鸿蒙旧版）", color = pal.text, fontWeight = FontWeight.SemiBold)
     Text(
         "路径：系统设置 → 电池 → 应用启动管理 → 找到 BlankDown → 关掉「自动管理」，然后把三个开关全打开：\n" +
             "① 自启动：允许应用自己在后台拉起下载服务；不开的话被杀后没法自己恢复。\n" +
@@ -1320,11 +1302,12 @@ private fun KeepAlivePage(pal: Pal) {
         shape = RoundedCornerShape(14.dp),
     ) { Text("打开应用启动管理") }
     Text(
-        "按钮直达不了时（不同鸿蒙版本入口不一样），按上面的路径手动找：「电池」里没有就搜系统设置顶部的搜索框，搜「应用启动管理」。",
+        "按钮直达不了时（不同版本入口不一样），按上面的路径手动找：「电池」里没有就搜系统设置顶部的搜索框，搜「应用启动管理」。搜不到说明你的系统已无此入口，跳过这步，开下面几项即可。",
         color = pal.sub, fontSize = 12.sp,
     )
+    }
 
-    Text("第二步：电池优化放行", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(if (pureHarmony) "第一步：电池优化放行" else "第二步：电池优化放行", color = pal.text, fontWeight = FontWeight.SemiBold)
     Text(
         if (ignoringBattery) {
             "当前状态：已放行，系统不会因省电杀掉后台下载。"
@@ -1339,13 +1322,13 @@ private fun KeepAlivePage(pal: Pal) {
         }
     }
 
-    Text("第三步：最近任务加锁（可选）", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(if (pureHarmony) "第二步：最近任务加锁（可选）" else "第三步：最近任务加锁（可选）", color = pal.text, fontWeight = FontWeight.SemiBold)
     Text(
         "打开最近任务列表，找到 BlankDown 卡片，下拉或点锁图标加锁。这样一键清理时不会被清掉；代价是它会一直占着最近任务位置，下完手动划掉即可。",
         color = pal.sub, fontSize = 13.sp,
     )
 
-    Text("第四步：通知权限", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(if (pureHarmony) "第三步：通知权限" else "第四步：通知权限", color = pal.text, fontWeight = FontWeight.SemiBold)
     Text(
         "下载中常驻通知是前台服务的系统要求，也是保活的一部分；关掉通知权限不影响下载，但完成/失败提醒和暂停提醒收不到。",
         color = pal.sub, fontSize = 13.sp,
@@ -1382,8 +1365,8 @@ fun openHuaweiStartupManager(context: Context) {
             "com.hihonor.systemmanager",
             "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
         ),
-        // 电池设置页（应用启动管理一般在这里面）
-        Intent(AndroidSettings.ACTION_BATTERY_SAVER_SETTINGS),
+        // 注意：不要用 ACTION_BATTERY_SAVER_SETTINGS 兜底——鸿蒙上它跳「节电助手」，
+        // 不是启动管理（v0.2.10 真机实锤）。直达不了就走手动路径提示。
     )
     for (intent in candidates) {
         try {
@@ -1566,6 +1549,22 @@ private fun BackupPage(
     Button(onClick = { importLauncher.launch("*/*") }, shape = RoundedCornerShape(14.dp)) {
         Text("恢复备份（选 JSON）")
     }
+    Text(
+        if (settings.autoCleanDoneDays == 0L) "已完成记录保留：一直保留（记录会越积越多）"
+        else "已完成记录保留：${settings.autoCleanDoneDays} 天后自动删记录，文件保留不动",
+        color = pal.text, fontWeight = FontWeight.SemiBold,
+    )
+    val cleanOptions = listOf(0L, 7L, 30L, 90L, 365L)
+    val cleanIndex = cleanOptions.indexOf(settings.autoCleanDoneDays).coerceAtLeast(0)
+    NiceSlider(pal, 
+        value = cleanIndex.toFloat(),
+        onValueChange = {
+            onSettingsChange(settings.copy(autoCleanDoneDays = cleanOptions[it.toInt().coerceIn(0, cleanOptions.lastIndex)]))
+        },
+        valueRange = 0f..cleanOptions.lastIndex.toFloat(),
+        steps = cleanOptions.size - 2,
+    )
+
     Text("清理已完成记录", color = pal.text, fontWeight = FontWeight.SemiBold)
     Text(
         "只删已完成任务的记录，下好的文件保留不动。做种中的任务记录也会被清掉并停止做种，清之前想清楚。",
@@ -1641,7 +1640,7 @@ private fun BackupPage(
 private fun AboutPage(pal: Pal) {
     val context = LocalContext.current
     Text("BlankDown", color = pal.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-    Text("版本 0.2.10（测试版）", color = pal.sub, fontSize = 13.sp)
+    Text("版本 0.2.11（测试版）", color = pal.sub, fontSize = 13.sp)
     InfoLine(pal, "开发者", "留白（6klpo）")
     InfoLine(pal, "许可证", "AGPL-3.0")
     Text("项目地址", color = pal.sub, fontSize = 12.sp)
@@ -1667,7 +1666,25 @@ private fun AboutPage(pal: Pal) {
         "声明：本项目界面布局参考 FluxDown 手机版的路子（过渡版），后期会换自己的 UI；下载核心为本项目自写。项目以 AGPL-3.0 许可证开源，使用、修改和分发请遵守该许可证。",
         color = pal.sub, fontSize = 13.sp,
     )
-}
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Button(
+            onClick = {
+                try {
+                    context.startActivity(
+                        Intent(
+                            Intent.ACTION_VIEW,
+                            Uri.parse("https://github.com/6klpo/liubai-downloader/releases"),
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                } catch (e: Exception) {
+                    Toast.makeText(context, "打不开浏览器，去 GitHub 搜 6klpo/liubai-downloader", Toast.LENGTH_LONG).show()
+                }
+            },
+            shape = RoundedCornerShape(14.dp),
+        ) { Text("检查更新") }
+        TextButton(onClick = { shareLog(context) }) { Text("导出日志") }
+    }
+    Text("检查更新跳到 GitHub 发布页看最新版；导出日志把安卓层运行记录分享出去，排查后台被杀等问题时用。", color = pal.sub, fontSize = 13.sp)}
 
 
 /**

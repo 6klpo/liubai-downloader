@@ -324,6 +324,10 @@ object CoreApi {
     /** 返回 null 表示成功，否则是给用户看的失败原因（无效链接不建任务）。 */
     fun add(url: String): String? = addWithOptions(url, null, null)
 
+    /** 再下一份/仍然下载：不删旧任务旧文件，新建任务、文件名冲突自动加后缀。 */
+    fun addDuplicate(url: String): String? =
+        addInternal(url, null, null, 0L, null, allowDuplicate = true)
+
     /**
      * 添加任务，可带保存目录/文件名（核心支持时生效；旧核心忽略多余字段）。
      * 返回 null 成功，否则失败原因。
@@ -345,9 +349,11 @@ object CoreApi {
     private fun addInternal(
         url: String, dir: String?, filename: String?,
         scheduledAtMillis: Long, torrent: TorrentMagnet.TorrentInfo?,
+        allowDuplicate: Boolean = false,
     ): String? {
         if (!isValidLink(url)) return "这不是有效的下载链接（要 http/https 直链或带哈希的磁力链接），没有创建任务。"
         val body = JSONObject().put("url", url.trim())
+        if (allowDuplicate) body.put("allow_duplicate", true)
         if (scheduledAtMillis > 0) {
             body.put("scheduled_at", scheduledAtMillis / 1000)
             body.put("scheduled_at_ms", scheduledAtMillis)
@@ -387,14 +393,19 @@ object CoreApi {
      * 从带标题/说明的分享文本里提取第一条下载链接（外部分享、剪贴板、导入列表都用它）。
      * 提取不到返回 null；www. 开头的补 https://。
      */
-    fun extractLink(text: String): String? {
+    fun extractLink(text: String): String? = extractLinks(text).firstOrNull()
+
+    /** v0.2.11 多链接批量识别：一段文本里所有链接，去重保序，最多 50 条。 */
+    fun extractLinks(text: String): List<String> {
         val regex = Regex("(magnet:\\?[^\\s\"'<>]+|https?://[^\\s\"'<>]+|www\\.[^\\s\"'<>]+)")
+        val out = LinkedHashSet<String>()
         for (m in regex.findAll(text)) {
             var link = m.value.trimEnd(')', ']', '}', '>', '。', '，', '；', '、', '」', '』', '】', '.', ',', ';')
             if (link.startsWith("www.")) link = "https://$link"
-            if (isValidLink(link)) return link
+            if (isValidLink(link)) out.add(link)
+            if (out.size >= 50) break
         }
-        return null
+        return out.toList()
     }
 
     fun isValidLink(raw: String): Boolean {

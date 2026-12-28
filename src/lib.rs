@@ -974,6 +974,7 @@ pub struct HttpTask {
     part_override: Mutex<Option<PathBuf>>,    // 恢复旧版 .part 时沿用旧临时文件
     sidecar_override: Mutex<Option<PathBuf>>,
     conn_cap: AtomicUsize, // 429/503/403限连接后本任务并发上限，0=不限（域名上限另存设置 24 小时）
+    force_new_copy: bool, // v0.2.11 再下一份：强制改名避开旧文件、不续旧 .part、不删旧任务旧文件
     resume_pending: AtomicBool, // 暂停收尾中又点继续：收尾后自动重跑，不丢这次继续
     // v0.2.10 Range 降级 + 慢连接剔除/尾部抢占计数
     range_downgrade_pending: AtomicBool, // 分段请求被回 200：停掉所有 worker 后降级单连接
@@ -1448,6 +1449,7 @@ fn entry_from_saved(st: SavedTask, id_override: Option<u64>) -> Arc<TaskEntry> {
             part_override: Mutex::new(st.part_path.as_ref().map(PathBuf::from)),
             sidecar_override: Mutex::new(None),
         conn_cap: AtomicUsize::new(0),
+        force_new_copy: false,
         resume_pending: AtomicBool::new(false),
             range_downgrade_pending: AtomicBool::new(false),
             sequential_mode: AtomicBool::new(false),
@@ -2038,6 +2040,9 @@ pub struct AddOptions {
     pub speed_limit_kbps: u64,
     pub scheduled_at: u64,
     pub expected_sha256: Option<String>, // 预期 SHA-256（64 位十六进制），下完对照
+    // v0.2.11 用户点「仍然下载/再下一份」：不删旧任务旧文件，新建任务，
+    // 文件名冲突强制自动加后缀（无视同名 overwrite/skip 设置）。
+    pub allow_duplicate: bool,
 }
 /// 校验并规范化预期哈希：必须是 64 位十六进制，统一小写。
 fn normalize_expected_hash(s: &str) -> Option<String> {
@@ -2099,6 +2104,7 @@ pub fn add_http_opts(url: String, headers: Vec<(String, String)>, opts: AddOptio
         part_override: Mutex::new(None),
         sidecar_override: Mutex::new(None),
         conn_cap: AtomicUsize::new(0),
+        force_new_copy: opts.allow_duplicate,
         resume_pending: AtomicBool::new(false),
         range_downgrade_pending: AtomicBool::new(false),
         sequential_mode: AtomicBool::new(false),
@@ -2127,7 +2133,7 @@ pub fn add_link(link: &str, headers: Vec<(String, String)>, opts: AddOptions) ->
         return Err("这不是有效的下载链接（要 http/https 直链或带哈希的磁力链接），没有创建任务。".into());
     }
     let app = app();
-    let dup = app.tasks.lock().unwrap().iter().find_map(|e| {
+    let dup = if opts.allow_duplicate { None } else { app.tasks.lock().unwrap().iter().find_map(|e| {
         let (url, state, file_ok) = match &e.kind {
             TaskKind::Http(t) => (t.url.as_str(), *t.state.lock().unwrap(),
                 t.path.lock().unwrap().as_ref().map(|p| p.exists()).unwrap_or(false)),
@@ -2137,10 +2143,10 @@ pub fn add_link(link: &str, headers: Vec<(String, String)>, opts: AddOptions) ->
             || (state == TaskState::Done && file_ok)) {
             Some((e.id, state))
         } else { None }
-    });
+    }) };
     if let Some((dup_id, st)) = dup {
         let msg = if st == TaskState::Done {
-            format!("这个链接已经下过了（任务 {dup_id}），文件就在下载目录里，没有重复创建任务。想重下先删掉旧任务。")
+            format!("这个链接已经下过了（任务 {dup_id}），文件就在下载目录里，没有重复创建任务。想再下一份点「再下一份」，旧任务和旧文件都保留。")
         } else {
             format!("这个链接正在下载中（任务 {dup_id}），没有重复创建任务。")
         };
@@ -2272,14 +2278,14 @@ fn run_http(task: &Arc<HttpTask>) {
         let candidate = dir.join(&rough_name);
         let has_sidecar = sidecar_path(&candidate).exists() || sidecar_path_for(&candidate, task.id).exists();
         let has_part = part_path(&candidate).exists() || part_path_for(&candidate, task.id).exists();
-        if has_sidecar && has_part {
+        if has_sidecar && has_part && !task.force_new_copy {
             if !resume_from_sidecar(task, &settings, &dir) {
                 return;
             }
         } else {
             // 同名跳过先探测比大小：大小一致才跳过，不一致/探不到改名下
             let mut forced_path: Option<PathBuf> = None;
-            if settings.file_exists == "skip" && candidate.exists() {
+            if !task.force_new_copy && settings.file_exists == "skip" && candidate.exists() {
                 let existing_len = std::fs::metadata(&candidate).map(|m| m.len()).unwrap_or(0);
                 match probe(&task.url, &task.headers) {
                     Ok(p) if p.total == Some(existing_len) => {
@@ -2300,7 +2306,7 @@ fn run_http(task: &Arc<HttpTask>) {
             }
             let path = match forced_path {
                 Some(p) => p,
-                None => match resolve_target(&dir, &rough_name, &task.url, None, &settings.file_exists) {
+                None => match resolve_target(&dir, &rough_name, &task.url, None, if task.force_new_copy { "rename" } else { &settings.file_exists }) {
                     Target::Path(p) => p,
                     Target::Skip(p) => p,
                 },
@@ -2499,7 +2505,7 @@ fn run_http(task: &Arc<HttpTask>) {
                     path.parent().map(|p| p.to_path_buf()).unwrap_or_default()
                 };
                 let tot = task.total.load(Ordering::SeqCst);
-                match resolve_target(&dir, &fname, &task.url, if tot > 0 { Some(tot) } else { None }, &settings_now.file_exists) {
+                match resolve_target(&dir, &fname, &task.url, if tot > 0 { Some(tot) } else { None }, if task.force_new_copy { "rename" } else { &settings_now.file_exists }) {
                     Target::Path(p) => final_path = p,
                     Target::Skip(p) => skip_existing = Some(p),
                 }
@@ -2523,7 +2529,7 @@ fn run_http(task: &Arc<HttpTask>) {
             return;
         }
         match finalize_part(&part, &final_path, &task.url,
-            if total > 0 { Some(total) } else { None }, &settings_now.file_exists) {
+            if total > 0 { Some(total) } else { None }, if task.force_new_copy { "rename" } else { &settings_now.file_exists }) {
             Ok(actual) => {
                 let _ = std::fs::remove_file(task.sidecar_file(&path));
                 *task.path.lock().unwrap() = Some(actual.clone());
@@ -5039,6 +5045,7 @@ fn parse_add_options(body: &serde_json::Value) -> AddOptions {
         speed_limit_kbps: body["speed_limit_kbps"].as_u64().unwrap_or(0),
         scheduled_at: body["scheduled_at"].as_u64().unwrap_or(0),
         expected_sha256: body["expected_sha256"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        allow_duplicate: body["allow_duplicate"].as_bool().unwrap_or(false),
     }
 }
 /// Tracker 更新结果：差异据实回报，界面不再每次都喊「已全部更新」。
