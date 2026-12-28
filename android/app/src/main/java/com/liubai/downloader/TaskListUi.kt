@@ -1133,7 +1133,7 @@ fun TaskRow(
     }
 }
 
-fun openTaskFile(context: Context, task: CoreApi.Task) {
+fun openTaskFile(context: Context, task: CoreApi.Task, direct: Boolean = false) {
     val path = task.path
     if (path.isNullOrEmpty() || path == "null") {
         Toast.makeText(context, "还没拿到文件路径，文件在 Download/LiubaiDownloads 里找。", Toast.LENGTH_LONG).show()
@@ -1154,6 +1154,7 @@ fun openTaskFile(context: Context, task: CoreApi.Task) {
             "先允许 BlankDown 安装未知应用，打开后回来再点打开文件。",
             Toast.LENGTH_LONG,
         ).show()
+        if (direct) return // 自动拉起时不突然跳设置页，用户点通知/按钮再引导
         try {
             context.startActivity(
                 Intent(
@@ -1180,9 +1181,19 @@ fun openTaskFile(context: Context, task: CoreApi.Task) {
         }
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mime)
+            // ClipData 带 URI，授权能跟到最终打开的应用（选择器场景更稳）
+            clipData = android.content.ClipData.newUri(context.contentResolver, file.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(Intent.createChooser(intent, "打开文件").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        if (direct) {
+            try {
+                context.startActivity(intent) // 先直达默认应用，少打断
+            } catch (e: Exception) {
+                context.startActivity(Intent.createChooser(intent, "打开文件").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        } else {
+            context.startActivity(Intent.createChooser(intent, "打开文件").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
     } catch (e: Exception) {
         Toast.makeText(
             context,

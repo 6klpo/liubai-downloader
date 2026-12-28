@@ -118,3 +118,10 @@
 - 构建证据：assembleRelease 成功，核心单测 39 passed，APK 13,614,196 字节。
   未真机验：剪贴板、背景文字、分段格子、鸿蒙引导、Keystore 往返、分享入口、
   种子公网、通知保活、Windows exe。
+
+## R8 试验（2026-12-28，v0.2.11 底，只开优化未推送）
+- release 开 isMinifyEnabled+isShrinkResources，新增 android/app/proguard-rules.pro 保 MainActivity.nativeStart（JNI 名字，dex strings 与 .so 符号核对一致）。
+- 包 13,616,992 -> 5,578,361 字节（dex 25.6MB->2.4MB，resources.arsc 500KB->101KB），同签名可覆盖升级。
+- 坑：R8 触发新依赖 compose-group-mapping，本地代理 TLS 证书校验失败下不来；curl 预下载到 ~/workspace/tools/m2 + gradle-home/init.d/local-m2.gradle 本地仓库，构建加 --offline。junit/hamcrest 同法预下载。
+- Gradle 单测执行器在本机崩（worker TCP 被拦同类），单测改手动 java JUnitCore 跑：20 tests OK。
+- 真机未验：启动/设置/剪贴板 UI 观感与按钮手感（无模拟器），用户装试验版验。

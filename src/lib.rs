@@ -177,6 +177,11 @@ pub struct Settings {
     // ---- v0.2.9 新增 ----
     #[serde(default = "d_true")]
     pub threads_auto: bool, // 智能选择线程：连接上限自动爬坡到 16 按速度调整；关掉用 threads 手动固定
+    // ---- v0.2.12 新增 ----
+    #[serde(default)]
+    pub auto_open_on_complete: bool, // 普通文件下完自动打开（安卓层执行，默认关）
+    #[serde(default)]
+    pub auto_install_apk: bool, // APK 下完自动拉起系统安装器（安卓层执行，默认关，不静默安装）
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct HostConnCap {
@@ -230,6 +235,8 @@ impl Default for Settings {
             ua_host_memory_at: std::collections::HashMap::new(),
             host_conn_caps: std::collections::HashMap::new(),
             threads_auto: true,
+            auto_open_on_complete: false,
+            auto_install_apk: false,
         }
     }
 }
@@ -560,7 +567,16 @@ fn sanitize_filename(name: &str) -> String {
 }
 /// 从链接里提取可区分信息：版本号（v0.2.1 / 0.2.1）优先，其次日期。
 fn distinguishing_tag(url: &str) -> Option<String> {
-    let decoded = percent_decode(url);
+    // 只在路径/查询里找版本号：主机是 IP 时 127.0.0.1 会被误认成版本 v127.0.0.1
+    // （2026-12-28 复测实测 file-v127.0.0.1.bin），先剥掉 scheme://host[:port]
+    let after_host = match url.split_once("://") {
+        Some((_, rest)) => match rest.find('/') {
+            Some(i) => &rest[i..],
+            None => "",
+        },
+        None => url,
+    };
+    let decoded = percent_decode(after_host);
     let bytes: Vec<char> = decoded.chars().collect();
     // 版本号：数字.数字(.数字){0,2}，前面可带 v
     let mut i = 0;
@@ -5378,6 +5394,8 @@ fn handle_request(mut req: tiny_http::Request) {
                 if let Some(v) = body["follow_last_dir"].as_bool() { s.follow_last_dir = v; }
                 if let Some(v) = body["last_save_dir"].as_str() { s.last_save_dir = v.trim().to_string(); }
                 if let Some(v) = body["silent_download"].as_bool() { s.silent_download = v; }
+                if let Some(v) = body["auto_open_on_complete"].as_bool() { s.auto_open_on_complete = v; }
+                if let Some(v) = body["auto_install_apk"].as_bool() { s.auto_install_apk = v; }
                 if let Some(v) = body["hash_check"].as_bool() { s.hash_check = v; }
                 if let Some(v) = body["wifi_only"].as_bool() { s.wifi_only = v; }
                 if let Some(v) = body["low_battery_stop"].as_bool() { s.low_battery_stop = v; }
@@ -5828,6 +5846,20 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distinguishing_tag_ignores_ip_host() {
+        // IP 主机不是版本号；路径里的版本仍要认
+        assert_eq!(distinguishing_tag("http://127.0.0.1:8080/file.bin"), None);
+        assert_eq!(
+            distinguishing_tag("http://127.0.0.1:8080/app-1.2.3.apk"),
+            Some("v1.2.3".into())
+        );
+        assert_eq!(
+            distinguishing_tag("https://example.com/releases/v0.2.12/app.apk"),
+            Some("v0.2.12".into())
+        );
     }
 
     #[test]

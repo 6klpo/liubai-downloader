@@ -155,6 +155,8 @@ data class ClipLocalNotice(val link: String, val kind: ClipboardLogic.Decision, 
 
 class MainActivity : ComponentActivity() {
     companion object {
+        /** 界面是否在前台（完成自动打开只在前台跳，后台走通知动作）。 */
+        @Volatile var isForeground: Boolean = false
         init {
             // 加载失败不让类初始化崩掉整个界面；错误在 CoreBootstrap 调 native 时统一报
             try { System.loadLibrary("liubai_downloader") } catch (e: Throwable) { }
@@ -288,12 +290,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        isForeground = true
         // 安卓 10+ 只有拿到窗口焦点才能读剪贴板，onResume 时焦点常还没到，
         // 这里只做一件事：若已有焦点就启动轮询；没焦点等 onWindowFocusChanged。
         if (hasWindowFocus()) startClipPolling()
     }
 
     override fun onPause() {
+        isForeground = false
         stopClipPolling()
         super.onPause()
     }
@@ -464,13 +468,21 @@ class MainActivity : ComponentActivity() {
         // 带标题文本提取链接；普通文本不看、不上报
         val links = CoreApi.extractLinks(text)
         if (links.size > 1) {
-            // v0.2.11 多链接批量：过滤自己复制/忽略过的，其余一条轻提示批量添加
-            val usable = links.filter {
-                !ClipboardGuard.isSelfCopied(this, it) && !ClipboardGuard.isIgnored(this, it)
-            }
-            if (usable.isEmpty()) return
-            lastHandledLink = usable.first()
-            clipLocalNotice = ClipLocalNotice(usable.first(), ClipboardLogic.Decision.REPORT, usable)
+            // v0.2.12 多链接与单链接同口径：扩展名过滤+已下过检查都补上
+            val (exts, extsSet) = ClipboardGuard.extConfig(this)
+            Thread {
+                val knownUrls = CoreApi.fetchTasks()?.map { it.url }?.toSet() ?: emptySet()
+                val usable = ClipboardLogic.filterBatch(
+                    links, exts, extsSet, knownUrls,
+                    isSelfCopied = { ClipboardGuard.isSelfCopied(this, it) },
+                    isIgnored = { ClipboardGuard.isIgnored(this, it) },
+                )
+                runOnUiThread {
+                    if (lastRawClip != text || usable.isEmpty()) return@runOnUiThread
+                    lastHandledLink = usable.first()
+                    clipLocalNotice = ClipLocalNotice(usable.first(), ClipboardLogic.Decision.REPORT, usable)
+                }
+            }.start()
             return
         }
         val link = links.firstOrNull() ?: return
@@ -721,6 +733,9 @@ fun BlankDownApp(
     var showAddMenu by remember { mutableStateOf(false) }
     // 刷新防重叠 + 设置保存串行化（滑杆连发不竞态）
     val refreshing = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    // v0.2.12 刷新不吞：忙时记待刷新，当前轮结束立刻补刷，不等下一轮轮询
+    val refreshPending = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    var lastMiscSig by remember { mutableStateOf("") }
     var saveJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
     var tab by remember { mutableStateOf(0) } // 0 下载 1 设置
@@ -760,61 +775,46 @@ fun BlankDownApp(
     }
 
     fun refresh() {
-        // 防重叠：上一轮没跑完就跳过，下一轮轮询（800ms）自然补上
-        if (!refreshing.compareAndSet(false, true)) return
+        if (!refreshing.compareAndSet(false, true)) {
+            refreshPending.set(true)
+            return
+        }
         scope.launch {
             try {
-                val t = withContext(Dispatchers.IO) { CoreApi.fetchTasks() }
-                if (t != null) {
-                    coreReady = true
-                    // 完成/失败通知由前台服务侧轮询发，这里只更新界面，不重复弹
-                    tasks = t
-                    for (task in t) {
-                        val hist = (speedHistory[task.id] ?: emptyList()) + task.speed
-                        speedHistory[task.id] = hist.takeLast(60)
-                    }
-                    scheduled = ScheduledStore.list(context)
-                    ScheduleAlarm.scheduleNext(
-                        context, t.map { it.scheduledAtMillis }.filter { it > 0 },
-                    )
-                    // 前台服务：下载中/定时临近/守护暂停待恢复时常驻，无待办它自己停
-                    if (t.any { it.active } || scheduled.isNotEmpty() ||
-                        t.any { it.scheduledAtMillis > System.currentTimeMillis() } ||
-                        GuardStore.ids(context).isNotEmpty()
-                    ) {
-                        DownloadService.ensureRunning(context)
-                    }
-                }
-                if (!settings.clipboardWatch) {
-                    pendingClip = null
-                    clipNotice = null
-                } else {
-                    val cs = withContext(Dispatchers.IO) { CoreApi.clipboardState() }
-                    val clip = cs.pending?.takeIf {
-                        CoreApi.isValidLink(it) &&
-                            !ClipboardGuard.isIgnored(context, it) &&
-                            !ClipboardGuard.isSelfCopied(context, it) &&
-                            clipExtAllowed(it, settings)
-                    }
-                    if (clip != null && settings.silentDownload) {
-                        // 静默下载：不弹窗直接添加（忽略名单持久化，防重复添加）
-                        ClipboardGuard.ignore(context, clip)
-                        val err = withContext(Dispatchers.IO) {
-                            val e = CoreApi.add(clip)
-                            CoreApi.clipboardDismiss()
-                            e
+                do {
+                    refreshPending.set(false)
+                    val t = withContext(Dispatchers.IO) { CoreApi.fetchTasks() }
+                    if (t != null) {
+                        coreReady = true
+                        if (t != tasks) tasks = t
+                        // 速度历史只给活跃任务记，暂停/完成的不陪跑
+                        for (task in t) {
+                            if (!task.active) continue
+                            val hist = (speedHistory[task.id] ?: emptyList()) + task.speed
+                            speedHistory[task.id] = hist.takeLast(60)
                         }
-                        Toast.makeText(
-                            context, err ?: "已静默添加下载",
-                            if (err == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
-                        ).show()
-                        if (err == null) DownloadService.ensureRunning(context)
-                        pendingClip = null
-                    } else {
-                        pendingClip = clip
+                        // 杂活（定时列表/闹钟/前台服务）任务集合没变就不做
+                        val sig = t.joinToString(";") { "${it.id}:${it.state}:${it.scheduledAtMillis}" }
+                        if (sig != lastMiscSig) {
+                            lastMiscSig = sig
+                            scheduled = ScheduledStore.list(context)
+                            ScheduleAlarm.scheduleNext(
+                                context, t.map { it.scheduledAtMillis }.filter { it > 0 },
+                            )
+                            if (t.any { it.active } || scheduled.isNotEmpty() ||
+                                t.any { it.scheduledAtMillis > System.currentTimeMillis() } ||
+                                GuardStore.ids(context).isNotEmpty()
+                            ) {
+                                DownloadService.ensureRunning(context)
+                            }
+                        }
                     }
-                    clipNotice = cs.notice?.takeIf { it !in dismissedNotices }
-                }
+                    if (!settings.clipboardWatch) {
+                        pendingClip = null
+                        clipNotice = null
+                    }
+                    // 剪贴板只走单独 300ms 轮询，refresh 里不再重复查（v0.2.12）
+                } while (refreshPending.get())
             } finally {
                 refreshing.set(false)
             }
@@ -857,7 +857,18 @@ fun BlankDownApp(
                     !ClipboardGuard.isSelfCopied(context, it) &&
                     clipExtAllowed(it, settings)
             }
-            if (clip != null && !settings.silentDownload) pendingClip = clip
+            if (clip != null && settings.silentDownload) {
+                ClipboardGuard.ignore(context, clip)
+                val err = withContext(Dispatchers.IO) {
+                    val e = CoreApi.add(clip)
+                    CoreApi.clipboardDismiss()
+                    e
+                }
+                Toast.makeText(context, err ?: "已静默添加下载",
+                    if (err == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
+                if (err == null) { DownloadService.ensureRunning(context); refresh() }
+                pendingClip = null
+            } else if (clip != null) pendingClip = clip
             if (cs.notice != null && cs.notice !in dismissedNotices) clipNotice = cs.notice
         }
     }
@@ -883,7 +894,8 @@ fun BlankDownApp(
     /** 手动暂停/继续：守护名单摘掉，不被仅WiFi/低电量守护覆盖。 */
     fun manualTaskAction(id: Long, action: String) {
         GuardStore.manualTouch(context, id, resumed = action == "resume")
-        // v0.2.9 乐观更新：点按立刻变状态，不等核心回话+轮询
+        // 乐观更新：点按立刻变状态；核心失败退回原样并说明（v0.2.12）
+        val before = tasks
         tasks = tasks.map { t ->
             if (t.id != id) t else when (action) {
                 "pause" -> t.copy(state = "paused", speed = 0.0)
@@ -892,9 +904,26 @@ fun BlankDownApp(
             }
         }
         scope.launch {
-            withContext(Dispatchers.IO) { CoreApi.taskAction(id, action) }
+            val ok = withContext(Dispatchers.IO) { CoreApi.taskAction(id, action) }
+            if (!ok) {
+                tasks = before
+                Toast.makeText(context, "操作没成功，状态已退回。核心可能没响应。", Toast.LENGTH_LONG).show()
+            }
             refresh()
-            delay(300); refresh()
+        }
+    }
+
+    /** 删除乐观更新：立刻消失，失败退回。 */
+    fun deleteOptimistic(id: Long, deleteFile: Boolean) {
+        val before = tasks
+        tasks = tasks.filter { it.id != id }
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { CoreApi.deleteTask(id, deleteFile) }
+            if (!ok) {
+                tasks = before
+                Toast.makeText(context, "删除没成功，任务已退回。", Toast.LENGTH_LONG).show()
+            }
+            refresh()
         }
     }
 
@@ -944,7 +973,7 @@ fun BlankDownApp(
                             onBack = { detailId = null },
                             onAction = { a -> manualTaskAction(detailTask.id, a) },
                             onDelete = { deleteFile ->
-                                act { CoreApi.deleteTask(detailTask.id, deleteFile) }
+                                deleteOptimistic(detailTask.id, deleteFile)
                                 detailId = null
                             },
                         )
@@ -988,7 +1017,7 @@ fun BlankDownApp(
                                 Toast.makeText(context, "已取消定时下载", Toast.LENGTH_SHORT).show()
                             },
                             onCancelCoreScheduled = { task ->
-                                act { CoreApi.deleteTask(task.id, false) }
+                                deleteOptimistic(task.id, false)
                                 Toast.makeText(context, "已取消定时下载", Toast.LENGTH_SHORT).show()
                             },
                             addAction = pendingAddAction,
@@ -1006,23 +1035,33 @@ fun BlankDownApp(
                             onPauseAll = {
                                 // 先快照名单再逐个暂停，期间新任务不被误伤；手动暂停摘守护名单
                                 val ids = tasks.filter { it.active }.map { it.id }
+                                val before = tasks
                                 tasks = tasks.map { if (it.id in ids) it.copy(state = "paused", speed = 0.0) else it }
                                 ids.forEach { GuardStore.manualTouch(context, it, resumed = false) }
-                                act { ids.forEach { CoreApi.taskAction(it, "pause") } }
+                                scope.launch {
+                                    val ok = withContext(Dispatchers.IO) {
+                                        ids.all { CoreApi.taskAction(it, "pause") }
+                                    }
+                                    if (!ok) { tasks = before; Toast.makeText(context, "全部暂停没全成功，状态已退回。", Toast.LENGTH_LONG).show() }
+                                    refresh()
+                                }
                             },
                             onResumeAll = {
                                 val ids = tasks.filter { it.state == "paused" || it.state == "error" }
                                     .map { it.id }
+                                val before = tasks
                                 tasks = tasks.map { if (it.id in ids) it.copy(state = "downloading") else it }
                                 ids.forEach { GuardStore.manualTouch(context, it, resumed = true) }
-                                act { ids.forEach { CoreApi.taskAction(it, "resume") } }
+                                scope.launch {
+                                    val ok = withContext(Dispatchers.IO) {
+                                        ids.all { CoreApi.taskAction(it, "resume") }
+                                    }
+                                    if (!ok) { tasks = before; Toast.makeText(context, "全部继续没全成功，状态已退回。", Toast.LENGTH_LONG).show() }
+                                    refresh()
+                                }
                                 DownloadService.ensureRunning(context)
                             },
-                            onDeleteTask = { id, deleteFile ->
-                                // v0.2.11 乐观更新：点删除立刻从列表消失，不等核心回话
-                                tasks = tasks.filter { it.id != id }
-                                act { CoreApi.deleteTask(id, deleteFile) }
-                            },
+                            onDeleteTask = { id, deleteFile -> deleteOptimistic(id, deleteFile) },
                             onAct = { block -> act(block) },
                             onRefresh = { refresh() },
                         )

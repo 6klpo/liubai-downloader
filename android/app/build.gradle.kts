@@ -12,8 +12,8 @@ android {
         applicationId = "com.liubai.downloader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "0.2.11"
+        versionCode = 16
+        versionName = "0.2.12"
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -37,7 +37,13 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R8 试验（2026-12-28）：代码优化+资源收缩，proguard-rules.pro 保 JNI 名字
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             signingConfig = signingConfigs.getByName("release")
         }
         debug {

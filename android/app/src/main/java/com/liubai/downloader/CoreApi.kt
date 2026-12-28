@@ -198,6 +198,10 @@ object CoreApi {
         val threadsAuto: Boolean = true,
         /** 代理密码在保险柜里解不开（换机/密钥失效），界面提示重填，不崩。 */
         val proxyPasswordNeedsRefill: Boolean = false,
+        /** 普通文件下完自动打开（默认关，前台才跳，后台走通知动作）。 */
+        val autoOpenOnComplete: Boolean = false,
+        /** APK 下完自动拉起系统安装器（默认关，只拉起不静默安装）。 */
+        val autoInstallApk: Boolean = false,
     )
 
     fun categoryOf(filename: String): String {
@@ -433,14 +437,12 @@ object CoreApi {
         return tld.length >= 2 && tld.all { it.isLetter() }
     }
 
-    fun taskAction(id: Long, action: String) {
-        request("POST", "/api/task/$id/$action", JSONObject())
-    }
+    fun taskAction(id: Long, action: String): Boolean =
+        request("POST", "/api/task/$id/$action", JSONObject()) != null
 
     /** 删除任务；deleteFile=true 连下好的文件一起删（核心 delete 接口支持该参数）。 */
-    fun deleteTask(id: Long, deleteFile: Boolean) {
-        request("POST", "/api/task/$id/delete", JSONObject().put("delete_file", deleteFile))
-    }
+    fun deleteTask(id: Long, deleteFile: Boolean): Boolean =
+        request("POST", "/api/task/$id/delete", JSONObject().put("delete_file", deleteFile)) != null
 
     /**
      * 单任务限速（KB/s，0=不限）。依次试核心可能的接口名，哪个返回 2xx 用哪个；
@@ -591,6 +593,8 @@ object CoreApi {
                     .takeIf { it in listOf("smart", "max", "fixed") } ?: "smart",
                 fixedSegments = o.optInt("fixed_segments", 8).coerceIn(1, 128),
                 threadsAuto = o.optBoolean("threads_auto", true),
+                autoOpenOnComplete = o.optBoolean("auto_open_on_complete", false),
+                autoInstallApk = o.optBoolean("auto_install_apk", false),
             )
         } catch (e: Exception) {
             null
@@ -676,6 +680,8 @@ object CoreApi {
             .put("segment_mode", s.segmentMode)
             .put("fixed_segments", s.fixedSegments.coerceIn(1, 128))
             .put("threads_auto", s.threadsAuto)
+            .put("auto_open_on_complete", s.autoOpenOnComplete)
+            .put("auto_install_apk", s.autoInstallApk)
         val text = request("POST", "/api/settings", body)
             ?: return "下载核心没响应，设置可能没保存。"
         return try {

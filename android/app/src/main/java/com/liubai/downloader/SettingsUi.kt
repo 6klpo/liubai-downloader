@@ -187,7 +187,7 @@ fun SettingsScreen(
             "导出/恢复任务与设置 · 清理已完成记录",
             BdIcons.File,
         ),
-        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.11 · AGPL-3.0", BdIcons.Search),
+        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.12 · AGPL-3.0", BdIcons.Search),
     ).filter {
         query.isBlank() || it.title.contains(query) || it.subtitle.contains(query) || it.group.contains(query)
     }
@@ -314,6 +314,12 @@ fun SettingsSubPage(
                         }
                         SwitchRow(pal, "下载完成通知", "任务下完时发一条系统通知，应用在后台也能收到；关掉就只能打开应用看。", settings.notifyOnComplete) {
                             onSettingsChange(settings.copy(notifyOnComplete = it))
+                        }
+                        SwitchRow(pal, "下完自动打开", "普通文件下完自动用对应应用打开。只在 BlankDown 前台时跳，后台下完只在通知里给「打开」按钮，不打断你。默认关。", settings.autoOpenOnComplete) {
+                            onSettingsChange(settings.copy(autoOpenOnComplete = it))
+                        }
+                        SwitchRow(pal, "APK 下完自动安装", "APK 下完自动拉起系统安装器，最后一步仍由你在系统界面确认，不会静默安装。后台下完只在通知里给「安装」按钮。默认关。", settings.autoInstallApk) {
+                            onSettingsChange(settings.copy(autoInstallApk = it))
                         }
                         SwitchRow(pal, "下载失败通知", "任务失败时发一条系统通知并带失败原因，方便及时重试；关掉失败了也不提醒。", settings.notifyOnError) {
                             onSettingsChange(settings.copy(notifyOnError = it))
@@ -1273,10 +1279,14 @@ private fun KeepAlivePage(pal: Pal) {
         listOf("ro.build.version.harmony", "ro.build.ohos.version")
             .firstNotNullOfOrNull { k -> (get.invoke(null, k, "") as? String)?.takeIf { it.isNotBlank() } } ?: ""
     } catch (e: Exception) { "" }
-    val harmonyMajor = listOf(harmonyProp, Build.DISPLAY ?: "", Build.VERSION.INCREMENTAL ?: "")
-        .firstNotNullOfOrNull { v ->
-            Regex("""(?:HarmonyOS|OHOS)?[^0-9]*([0-9]+)\.""").find(v)?.groupValues?.get(1)?.toIntOrNull()
-        }
+    // v0.2.12 防误判：版本串必须带 HarmonyOS/OHOS 字样才认大版本，
+    // 否则 EMUI 12 这类老华为安卓机会被误判纯血鸿蒙、藏掉三开关。
+    // 系统属性 harmonyProp 本身就是鸿蒙版本，单独解析。
+    val harmonyMajor = Regex("""([0-9]+)""").find(harmonyProp)?.groupValues?.get(1)?.toIntOrNull()
+        ?: listOf(Build.DISPLAY ?: "", Build.VERSION.INCREMENTAL ?: "")
+            .firstNotNullOfOrNull { v ->
+                Regex("""(?:HarmonyOS|OHOS)[^0-9]*([0-9]+)""").find(v)?.groupValues?.get(1)?.toIntOrNull()
+            }
     val pureHarmony = isHuaweiLike && (harmonyMajor ?: 0) >= 5
     Text(
         when {
@@ -1333,6 +1343,25 @@ private fun KeepAlivePage(pal: Pal) {
         "下载中常驻通知是前台服务的系统要求，也是保活的一部分；关掉通知权限不影响下载，但完成/失败提醒和暂停提醒收不到。",
         color = pal.sub, fontSize = 13.sp,
     )
+    if (pureHarmony) {
+        Text("第四步：休眠保持网络", color = pal.text, fontWeight = FontWeight.SemiBold)
+        Text(
+            "系统设置 → 电池 → 更多电池设置 → 休眠时始终保持网络连接，打开它。锁屏久了网络被断，下载会停在原地；这步就是防这个。找不到就搜「休眠」。",
+            color = pal.sub, fontSize = 13.sp,
+        )
+        Text("第五步：耗电管理允许后台活动", color = pal.text, fontWeight = FontWeight.SemiBold)
+        Text(
+            "系统设置 → 应用 → BlankDown → 耗电管理，允许后台活动/后台运行。纯血鸿蒙没有启动管理三开关，这五步就是它给的全部保活能力，开完就是最大限度。",
+            color = pal.sub, fontSize = 13.sp,
+        )
+        Button(onClick = { openAppDetails(context) }, shape = RoundedCornerShape(14.dp)) {
+            Text("打开应用详情（耗电管理在里面）")
+        }
+        // 能力探测：系统放多少能力就用多少，探测不到就降级不崩
+        val caps = remember(tick) { harmonyCaps(context) }
+        Text("当前能力探测", color = pal.text, fontWeight = FontWeight.SemiBold)
+        Text(caps, color = pal.sub, fontSize = 13.sp)
+    }
     Button(
         onClick = {
             try {
@@ -1347,6 +1376,39 @@ private fun KeepAlivePage(pal: Pal) {
         },
         shape = RoundedCornerShape(14.dp),
     ) { Text("打开通知设置") }
+}
+
+/** 鸿蒙/安卓能力探测：逐项试，试不到就报不可用，界面据此降级，绝不崩。 */
+fun harmonyCaps(context: Context): String {
+    fun probe(name: String, block: () -> Boolean): String =
+        "$name：" + try { if (block()) "可用" else "未开启/不可用" } catch (e: Exception) { "探测不到（已降级）" }
+    val lines = listOf(
+        probe("通知") {
+            Build.VERSION.SDK_INT < 33 ||
+                context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        },
+        probe("电池优化放行") {
+            context.getSystemService(PowerManager::class.java)
+                ?.isIgnoringBatteryOptimizations(context.packageName) == true
+        },
+        probe("安装未知应用") {
+            Build.VERSION.SDK_INT < 26 || context.packageManager.canRequestPackageInstalls()
+        },
+        probe("下载目录可写") {
+            val dir = java.io.File(
+                android.os.Environment.getExternalStoragePublicDirectory(
+                    android.os.Environment.DIRECTORY_DOWNLOADS,
+                ), "LiubaiDownloads",
+            )
+            dir.exists() || dir.mkdirs()
+        },
+    )
+    // 这两项探不到真状态（容器给不给入口只有真机能验），不冒充「可用」，只说明已启用
+    return lines.joinToString("\n") +
+        "\n剪贴板回前台识别：已启用（后台静默监听系统不给）" +
+        "\n分享入口：已注册（系统面板里出不出现看容器，真机验）" +
+        "\n说明：后台静默读剪贴板、静默安装这类系统不放的能力做不到，其余能用的都已启用。"
 }
 
 /** 直达华为/鸿蒙应用启动管理：多级兜底，都打不开就去应用详情并提示手动路径。 */
@@ -1640,7 +1702,7 @@ private fun BackupPage(
 private fun AboutPage(pal: Pal) {
     val context = LocalContext.current
     Text("BlankDown", color = pal.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-    Text("版本 0.2.11（测试版）", color = pal.sub, fontSize = 13.sp)
+    Text("版本 0.2.12（测试版）", color = pal.sub, fontSize = 13.sp)
     InfoLine(pal, "开发者", "留白（6klpo）")
     InfoLine(pal, "许可证", "AGPL-3.0")
     Text("项目地址", color = pal.sub, fontSize = 12.sp)

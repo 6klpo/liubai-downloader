@@ -100,4 +100,22 @@ class ClipboardLogicTest {
         assertEquals("", ClipboardLogic.extensionOf("https://example.com/download"))
         assertEquals("", ClipboardLogic.extensionOf("https://example.com/path.with.dots/file"))
     }
+
+    @Test
+    fun batchFilterSameAsSingle() {
+        val links = listOf(
+            "https://example.com/a.apk",
+            "https://example.com/b.dat",
+            "https://example.com/a.apk",
+            "https://example.com/c.apk",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        )
+        val out = ClipboardLogic.filterBatch(
+            links, listOf("apk"), extsSet = true,
+            knownTaskUrls = setOf("https://example.com/c.apk"),
+            isSelfCopied = { false }, isIgnored = { false },
+        )
+        // dat 被扩展名过滤、c 已下过、重复去重、磁力放行
+        assertEquals(listOf("https://example.com/a.apk", links[4]), out)
+    }
 }

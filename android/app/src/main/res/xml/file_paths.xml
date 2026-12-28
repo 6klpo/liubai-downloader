@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <!-- 覆盖整个外部存储：自定义下载目录在 Download 之外也能打开/分享文件 -->
-    <external-path name="external_root" path="." />
+    <!-- v0.2.12 收窄：只暴露下载目录，不再整盘/根目录（官方警告宽泛路径扩大攻击面）。
+         自定义目录在 Download 之外时打开会明确提示路径，不静默失败。 -->
+    <external-path name="download" path="Download/" />
     <external-files-path name="ext_files" path="." />
     <files-path name="files" path="." />
     <cache-path name="cache" path="." />
-    <!-- 自定义目录在 SD 卡等其他挂载点时兜底；URI 只按单文件显式授权 -->
-    <root-path name="root" path="." />
 </paths>

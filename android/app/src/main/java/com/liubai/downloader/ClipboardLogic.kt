@@ -39,6 +39,21 @@ object ClipboardLogic {
     }
 
     /**
+     * 多链接批量过滤（v0.2.12 修审查问题）：与单链接同口径——
+     * 自己复制/忽略过/扩展名不在监视范围/已经下过的都剔掉，去重保序。
+     */
+    fun filterBatch(
+        links: List<String>,
+        exts: List<String>,
+        extsSet: Boolean,
+        knownTaskUrls: Set<String>,
+        isSelfCopied: (String) -> Boolean,
+        isIgnored: (String) -> Boolean,
+    ): List<String> = links.distinct().filter {
+        !isSelfCopied(it) && !isIgnored(it) && it !in knownTaskUrls && extAllowed(it, exts, extsSet)
+    }
+
+    /**
      * 一次剪贴板读到的链接该怎么处理。
      * @param link 提取出的链接，null = 剪贴板里没有链接
      * @param lastHandledLink 上一次已处理（上报/提示过）的链接；剪贴板内容没变时重复读到不重复弹。

@@ -445,6 +445,7 @@ object NotifyStateStore {
         tasks: List<CoreApi.Task>,
         notifyComplete: Boolean,
         notifyError: Boolean,
+        settings: CoreApi.Settings? = null,
     ) {
         val prefs = context.getSharedPreferences("blankdown", Context.MODE_PRIVATE)
         val raw = prefs.getString(KEY, "") ?: ""
@@ -454,14 +455,29 @@ object NotifyStateStore {
         }.toMap()
         val seeded = prefs.getBoolean(KEY_SEEDED, false)
         if (seeded) {
+            val newlyDone = mutableListOf<CoreApi.Task>()
             for (task in tasks) {
                 val before = prev[task.id]
                 when {
-                    task.state == "done" && before != "done" && notifyComplete ->
-                        notifyTaskEvent(context, task, done = true)
+                    task.state == "done" && before != "done" -> {
+                        newlyDone += task
+                        scanMediaFile(context, task) // 让文件管理器/图库能看见（鸿蒙容器尤其需要）
+                        if (notifyComplete) notifyTaskEvent(context, task, done = true)
+                    }
                     task.state == "error" && before != "error" && notifyError ->
                         notifyTaskEvent(context, task, done = false)
                 }
+            }
+            // 自动打开/安装：只认状态跃迁、只触发一次、多任务只跳最后一个；
+            // 前台才跳，后台靠通知动作按钮（不硬拉界面、不静默安装）
+            if (settings != null && MainActivity.isForeground) {
+                val eligible = newlyDone.filter { task ->
+                    val f = task.path?.takeIf { it.isNotEmpty() && it != "null" }?.let { java.io.File(it) }
+                    f != null && f.isFile && f.length() > 0 &&
+                        if (f.extension.lowercase() == "apk") settings.autoInstallApk
+                        else settings.autoOpenOnComplete
+                }
+                eligible.lastOrNull()?.let { openTaskFile(context, it, direct = true) }
             }
         }
         val next = tasks.joinToString(";") { "${it.id}:${it.state}" }
@@ -472,7 +488,7 @@ object NotifyStateStore {
 /** 服务侧轮询调用：按设置开关发完成/失败通知。 */
 fun notifyTransitions(context: Context, tasks: List<CoreApi.Task>, settings: CoreApi.Settings) {
     NotifyStateStore.checkTransitions(
-        context, tasks, settings.notifyOnComplete, settings.notifyOnError,
+        context, tasks, settings.notifyOnComplete, settings.notifyOnError, settings,
     )
 }
 
@@ -555,6 +571,13 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
             ))
             .setContentIntent(pending)
             .setAutoCancel(true)
+        // 完成通知动作：普通文件「打开」、APK「安装」（无权限「去开启安装权限」），
+        // PendingIntent 直达目标界面，绕开后台拉界面限制
+        if (done) {
+            buildOpenPendingIntent(context, task, notifId)?.let { (label, pi) ->
+                builder.addAction(android.R.drawable.stat_sys_download_done, label, pi)
+            }
+        }
         if (Build.VERSION.SDK_INT < 26) {
             if (sound) builder.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION))
             if (vibrate) builder.setVibrate(longArrayOf(0, 200, 100, 200))
@@ -568,6 +591,53 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
         ).show()
     }
     logLine(context, if (done) "下载完成 ${task.name}" else "下载失败 ${task.name} ${task.error ?: ""}")
+}
+
+/** 完成文件媒体扫描：通知系统索引，文件管理器/图库可见；失败静默降级。 */
+fun scanMediaFile(context: Context, task: CoreApi.Task) {
+    try {
+        val path = task.path?.takeIf { it.isNotEmpty() && it != "null" } ?: return
+        val f = java.io.File(path)
+        if (!f.isFile) return
+        android.media.MediaScannerConnection.scanFile(context, arrayOf(path), null, null)
+    } catch (e: Exception) { }
+}
+
+/** 通知「打开/安装」动作的 PendingIntent；文件不在/目录返回 null 不加按钮。 */
+fun buildOpenPendingIntent(context: Context, task: CoreApi.Task, notifId: Int): Pair<String, PendingIntent>? {
+    return try {
+        val path = task.path?.takeIf { it.isNotEmpty() && it != "null" } ?: return null
+        val file = java.io.File(path)
+        if (!file.isFile || file.length() == 0L) return null
+        val isApk = file.extension.lowercase() == "apk"
+        if (isApk && Build.VERSION.SDK_INT >= 26 && !context.packageManager.canRequestPackageInstalls()) {
+            val intent = Intent(
+                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                android.net.Uri.parse("package:${context.packageName}"),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            return "去开启安装权限" to PendingIntent.getActivity(
+                context, notifId + 7, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+        val uri = androidx.core.content.FileProvider.getUriForFile(
+            context, "com.liubai.downloader.fileprovider", file,
+        )
+        val mime = if (isApk) "application/vnd.android.package-archive"
+            else android.webkit.MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            clipData = android.content.ClipData.newUri(context.contentResolver, file.name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        (if (isApk) "安装" else "打开") to PendingIntent.getActivity(
+            context, notifId + 7, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    } catch (e: Exception) {
+        null // 自定义目录在 FileProvider 范围外等情况：不加按钮，点通知回应用看路径
+    }
 }
 
 /** 前台服务超时被系统停掉时的通知：告诉用户任务已暂停、打开应用继续。 */
