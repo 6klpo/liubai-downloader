@@ -55,7 +55,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -64,6 +63,10 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.geometry.Offset as GeoOffset
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -75,7 +78,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
@@ -186,6 +188,10 @@ class MainActivity : ComponentActivity() {
         setContent {
           val baseDensity = LocalDensity.current
           CompositionLocalProvider(
+            // v0.2.9 上传背景后卡片全透明，文字加阴影保证看清
+            LocalTextStyle provides if (UiPrefs.bgType != 0 && UiPrefs.bgPath.isNotEmpty())
+                TextStyle(shadow = Shadow(color = Color.Black.copy(alpha = 0.85f), offset = GeoOffset(0f, 1.5f), blurRadius = 4f))
+            else TextStyle.Default,
             LocalDensity provides Density(
                 baseDensity.density * UiPrefs.uiScale,
                 baseDensity.fontScale * UiPrefs.fontScale,
@@ -239,6 +245,12 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (ClipboardGuard.enabled(this)) reportClipboard() // 只看剪贴板最新一条
+    }
+
+    // v0.2.9 回前台即认：窗口拿到焦点瞬间读剪贴板，不等轮询（学 ADM/Seal）
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && ClipboardGuard.enabled(this)) reportClipboard()
     }
 
     /** 剪贴板识别开关：开才注册监听，关立刻注销。设置页切换时由界面调用。 */
@@ -392,31 +404,25 @@ val ThemePacks = listOf(
     ThemePack("石墨", Color(0xFF475569), Color(0xFFEEF1F5), Color(0xFFF8FAFC), Color(0xFF0A0F16), Color(0xFF151E2A)),
     ThemePack("蜜糖", Color(0xFFD97706), Color(0xFFFCF4E0), Color(0xFFFFFBF0), Color(0xFF1D1606), Color(0xFF2C210C)),
     ThemePack("自定义", Color(0xFF2563EB), Color(0xFFEEF2F7), Color(0xFFF8FAFC), Color(0xFF0B1120), Color(0xFF141E33)),
-    ThemePack("彩虹", Color(0xFFDB2777), Color(0xFFFDF2F7), Color(0xFFFFF8FB), Color(0xFF170E22), Color(0xFF241737)),
 )
 
 val THEME_PACK_CUSTOM = 8
-val THEME_PACK_RAINBOW = 9
 
 fun palette(dark: Boolean, accent: Int = 0): Pal {
     val pack = ThemePacks.getOrElse(UiPrefs.themePack) { ThemePacks[0] }
-    val rainbow = UiPrefs.themePack == THEME_PACK_RAINBOW
-    val hue = UiPrefs.rainbowHue
     val primary = when (UiPrefs.themePack) {
         0 -> AccentColors.getOrElse(accent) { AccentColors[0] }.second
         THEME_PACK_CUSTOM -> Color(UiPrefs.customColor)
-        // 彩虹低饱和：不刺眼，慢速流彩
-        THEME_PACK_RAINBOW -> Color.hsv(hue, 0.48f, 0.82f)
         else -> pack.primary
     }
-    // 自定义背景时卡片半透明亚克力，背景透出来；无背景时不透明保可读性
+    // v0.2.9：平时卡片亚克力；上传背景后卡片全透明，只靠文字阴影保可读
     val acrylic = UiPrefs.bgType != 0 && UiPrefs.bgPath.isNotEmpty()
-    val cardAlpha = if (acrylic) (if (dark) 0.66f else 0.72f) else 1f
-    val chipAlpha = if (acrylic) 0.5f else 1f
+    val cardAlpha = if (acrylic) 0f else 1f
+    val chipAlpha = if (acrylic) 0.18f else 1f
     return if (dark) {
         // 彩虹时背景/卡片跟随色相微变（低饱和深色）
-        val bg = if (rainbow) Color.hsv(hue, 0.32f, 0.10f) else pack.darkBg
-        val card = if (rainbow) Color.hsv(hue, 0.28f, 0.16f) else pack.darkCard
+        val bg = pack.darkBg
+        val card = pack.darkCard
         Pal(
             bg = bg, card = card.copy(alpha = cardAlpha), text = Color(0xFFE8EDF5),
             sub = Color(0xFF9FB0C3),
@@ -434,8 +440,8 @@ fun palette(dark: Boolean, accent: Int = 0): Pal {
             primary = primary,
         )
     } else {
-        val bg = if (rainbow) Color.hsv(hue, 0.10f, 0.97f) else pack.lightBg
-        val card = if (rainbow) Color.hsv(hue, 0.05f, 0.995f) else pack.lightCard
+        val bg = pack.lightBg
+        val card = pack.lightCard
         Pal(
             bg = bg, card = card.copy(alpha = cardAlpha), text = Color(0xFF14213A),
             sub = Color(0xFF5B6B82),
@@ -449,21 +455,7 @@ fun palette(dark: Boolean, accent: Int = 0): Pal {
 }
 
 fun gradientOf(primary: Color): Brush =
-    if (UiPrefs.themePack == THEME_PACK_RAINBOW) {
-        // 彩虹流彩：色相随时间推进，渐变跟着流动
-        val h = UiPrefs.rainbowHue
-        // 低饱和 + 相邻色相，流动柔和不晃眼
-        Brush.horizontalGradient(
-            listOf(
-                Color.hsv(h, 0.45f, 0.84f),
-                Color.hsv((h + 45f) % 360f, 0.45f, 0.84f),
-                Color.hsv((h + 95f) % 360f, 0.45f, 0.84f),
-                Color.hsv((h + 150f) % 360f, 0.45f, 0.84f),
-            ),
-        )
-    } else {
-        Brush.horizontalGradient(listOf(primary.copy(alpha = 0.85f), primary))
-    }
+    Brush.horizontalGradient(listOf(primary.copy(alpha = 0.85f), primary))
 
 // ---------- 格式化 ----------
 fun fmtSize(bytes: Long): String = fmtSizeText(bytes)
@@ -667,20 +659,30 @@ fun BlankDownApp(
         }
         while (true) {
             refresh()
-            delay(800)
+            // v0.2.9 状态刷新提速：有活跃任务 250ms 一轮，空闲 1s 省电
+            delay(if (tasks.any { it.active }) 350 else 1000)
         }
     }
 
-    LaunchedEffect(UiPrefs.themePack) {
-        if (UiPrefs.themePack == THEME_PACK_RAINBOW) {
-            while (true) {
-                delay(140)
-                UiPrefs.rainbowHue = (UiPrefs.rainbowHue + 0.35f) % 360f
-            }
-        }
-    }
 
     val anyActive = tasks.any { it.active }
+    // v0.2.9 剪贴板即时识别：单独 300ms 轮询，不跟任务刷新绑一起
+    LaunchedEffect(settings.clipboardWatch) {
+        if (!settings.clipboardWatch) return@LaunchedEffect
+        while (true) {
+            delay(300)
+            val cs = withContext(Dispatchers.IO) { CoreApi.clipboardState() }
+            val clip = cs.pending?.takeIf {
+                CoreApi.isValidLink(it) &&
+                    !ClipboardGuard.isIgnored(context, it) &&
+                    !ClipboardGuard.isSelfCopied(context, it) &&
+                    clipExtAllowed(it, settings)
+            }
+            if (clip != null && !settings.silentDownload) pendingClip = clip
+            if (cs.notice != null && cs.notice !in dismissedNotices) clipNotice = cs.notice
+        }
+    }
+
     LaunchedEffect(settings.keepAwake, anyActive) {
         val activity = context as? android.app.Activity
         if (settings.keepAwake && anyActive) {
@@ -702,9 +704,18 @@ fun BlankDownApp(
     /** 手动暂停/继续：守护名单摘掉，不被仅WiFi/低电量守护覆盖。 */
     fun manualTaskAction(id: Long, action: String) {
         GuardStore.manualTouch(context, id, resumed = action == "resume")
+        // v0.2.9 乐观更新：点按立刻变状态，不等核心回话+轮询
+        tasks = tasks.map { t ->
+            if (t.id != id) t else when (action) {
+                "pause" -> t.copy(state = "paused", speed = 0.0)
+                "resume" -> t.copy(state = "downloading")
+                else -> t
+            }
+        }
         scope.launch {
             withContext(Dispatchers.IO) { CoreApi.taskAction(id, action) }
             refresh()
+            delay(300); refresh()
         }
     }
 
@@ -712,6 +723,7 @@ fun BlankDownApp(
         scope.launch {
             withContext(Dispatchers.IO) { block() }
             refresh()
+            delay(300); refresh()
         }
     }
 
@@ -815,12 +827,14 @@ fun BlankDownApp(
                             onPauseAll = {
                                 // 先快照名单再逐个暂停，期间新任务不被误伤；手动暂停摘守护名单
                                 val ids = tasks.filter { it.active }.map { it.id }
+                                tasks = tasks.map { if (it.id in ids) it.copy(state = "paused", speed = 0.0) else it }
                                 ids.forEach { GuardStore.manualTouch(context, it, resumed = false) }
                                 act { ids.forEach { CoreApi.taskAction(it, "pause") } }
                             },
                             onResumeAll = {
                                 val ids = tasks.filter { it.state == "paused" || it.state == "error" }
                                     .map { it.id }
+                                tasks = tasks.map { if (it.id in ids) it.copy(state = "downloading") else it }
                                 ids.forEach { GuardStore.manualTouch(context, it, resumed = true) }
                                 act { ids.forEach { CoreApi.taskAction(it, "resume") } }
                                 DownloadService.ensureRunning(context)
@@ -1309,7 +1323,7 @@ fun DetailScreen(
                                         if (x1 > x0) {
                                             drawRect(
                                                 color = if (seg.active) Color(0xFF2563EB) else Color(0xFF93C5FD),
-                                                topLeft = Offset(x0, 0f),
+                                                topLeft = GeoOffset(x0, 0f),
                                                 size = androidx.compose.ui.geometry.Size(max(x1 - x0, 1f), h),
                                             )
                                         }

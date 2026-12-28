@@ -38,8 +38,6 @@ object UiPrefs {
     var bgType by mutableStateOf(0)
     /** 背景文件在应用私有目录里的路径（上传时拷进来，不怕原文件被删）。 */
     var bgPath by mutableStateOf("")
-    /** 彩虹主题当前色相（0~360，界面定时推进，不持久化）。 */
-    var rainbowHue by mutableStateOf(0f)
 
     private var loaded = false
 
@@ -52,7 +50,7 @@ object UiPrefs {
 
     private fun loadUnsafe(context: Context) {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        themePack = p.getInt("themePack", 0)
+        themePack = p.getInt("themePack", 0).let { if (it >= 9) 0 else it } // v0.2.9 彩虹已删，旧存档回默认
         sizeUnitBinary = p.getBoolean("sizeUnitBinary", true)
         fontScale = p.getFloat("fontScale", 1f).coerceIn(0.85f, 1.3f)
         uiScale = p.getFloat("uiScale", 1f).coerceIn(0.85f, 1.2f)

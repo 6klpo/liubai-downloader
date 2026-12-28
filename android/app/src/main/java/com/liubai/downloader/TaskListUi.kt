@@ -190,6 +190,7 @@ fun DownloadScreen(
     var renameTask by remember { mutableStateOf<CoreApi.Task?>(null) }
     var limitTask by remember { mutableStateOf<CoreApi.Task?>(null) }
     var deleteTask by remember { mutableStateOf<CoreApi.Task?>(null) }
+    var throughputExpanded by remember { mutableStateOf(false) }
 
     fun importLinks(raw: String, source: String) {
         // 每行提取链接：带标题/说明的行也能导入，纯链接照常
@@ -366,10 +367,17 @@ fun DownloadScreen(
                         if (UiPrefs.bgType != 0) gradientOf(pal.primary.copy(alpha = 0.82f))
                         else gradientOf(pal.primary),
                     )
+                    .clickable { throughputExpanded = !throughputExpanded }
                     .padding(20.dp),
             ) {
                 Column {
-                    Text("实时吞吐", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("实时吞吐", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        Text(
+                            if (throughputExpanded) "点按收起" else "点按看详情",
+                            color = Color.White.copy(alpha = 0.75f), fontSize = 12.sp,
+                        )
+                    }
                     Row(verticalAlignment = Alignment.Bottom) {
                         val parts = fmtSpeed(totalSpeed).split(" ")
                         Text(parts[0], color = Color.White, fontSize = 44.sp, fontWeight = FontWeight.Bold)
@@ -385,6 +393,26 @@ fun DownloadScreen(
                         Text("活跃 $active", color = Color.White.copy(alpha = 0.9f), fontSize = 13.sp)
                         Spacer(Modifier.width(16.dp))
                         Text("剩余 ${fmtEta(eta)}", color = Color.White.copy(alpha = 0.9f), fontSize = 13.sp)
+                    }
+                    if (throughputExpanded) {
+                        Column(modifier = Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                "活跃连接 ${tasks.sumOf { it.activeConnections }} 条 · 活跃分段 ${tasks.sumOf { it.activeSegments }}/${tasks.sumOf { it.totalSegments }} · " +
+                                    "下载中 ${tasks.count { it.state == "downloading" }} 个 · 已完成 ${tasks.count { it.state == "done" }} 个",
+                                color = Color.White.copy(alpha = 0.92f), fontSize = 13.sp,
+                            )
+                            tasks.filter { it.active }.forEach { t ->
+                                Text(
+                                    "${t.name.ifEmpty { t.url }}：${fmtSpeed(t.speed)} · 连接 ${t.activeConnections}/${t.threadsLimit} · " +
+                                        "分段 ${t.activeSegments}/${t.totalSegments} · 剩余 ${fmtEta(t.eta)}",
+                                    color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (tasks.none { it.active }) {
+                                Text("现在没有正在下载的任务", color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp)
+                            }
+                        }
                     }
                     Row(
                         modifier = Modifier.padding(top = 14.dp),

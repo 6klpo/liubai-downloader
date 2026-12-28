@@ -1,6 +1,6 @@
 [package]
 name = "liubai-downloader"
-version = "0.2.8"
+version = "0.2.9"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "BlankDown 留白下载器：直链多线程动态分段 + 种子/磁力，两种合一"

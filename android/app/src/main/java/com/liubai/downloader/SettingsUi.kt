@@ -36,7 +36,17 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -176,7 +186,7 @@ fun SettingsScreen(
             "导出/恢复任务与设置 · 清理已完成记录",
             BdIcons.File,
         ),
-        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.8 · AGPL-3.0", BdIcons.Search),
+        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.9 · AGPL-3.0", BdIcons.Search),
     ).filter {
         query.isBlank() || it.title.contains(query) || it.subtitle.contains(query) || it.group.contains(query)
     }
@@ -545,9 +555,6 @@ private fun AppearancePage(
     if (UiPrefs.themePack == THEME_PACK_CUSTOM) {
         CustomColorPicker(pal)
     }
-    if (UiPrefs.themePack == THEME_PACK_RAINBOW) {
-        Text("彩虹流彩：主色、背景和卡片会低饱和慢慢变色，不晃眼。", color = pal.sub, fontSize = 13.sp)
-    }
     BackgroundPicker(pal)
     SwitchRow(
         pal, "文件大小用 KiB/MiB",
@@ -558,13 +565,13 @@ private fun AppearancePage(
         UiPrefs.sizeUnitBinary = it; UiPrefs.save(context)
     }
     Text("字体大小：${(UiPrefs.fontScale * 100).toInt()}%", color = pal.text, fontWeight = FontWeight.SemiBold)
-    Slider(
+    NiceSlider(pal, 
         value = UiPrefs.fontScale,
         onValueChange = { UiPrefs.fontScale = it; UiPrefs.save(context) },
         valueRange = 0.85f..1.3f, steps = 8,
     )
     Text("界面缩放：${(UiPrefs.uiScale * 100).toInt()}%（间距和图标一起变）", color = pal.text, fontWeight = FontWeight.SemiBold)
-    Slider(
+    NiceSlider(pal, 
         value = UiPrefs.uiScale,
         onValueChange = { UiPrefs.uiScale = it; UiPrefs.save(context) },
         valueRange = 0.85f..1.2f, steps = 6,
@@ -609,7 +616,7 @@ private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSetting
     }
     if (settings.segmentMode == "fixed") {
         Text("固定段数：${settings.fixedSegments} 段", color = pal.text, fontWeight = FontWeight.SemiBold)
-        Slider(
+        NiceSlider(pal, 
             value = settings.fixedSegments.toFloat(),
             onValueChange = {
                 onSettingsChange(settings.copy(fixedSegments = it.toInt().coerceIn(1, 128)))
@@ -617,19 +624,25 @@ private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSetting
             valueRange = 1f..128f, steps = 126,
         )
     }
-    Text("并发连接上限：${settings.threads}", color = pal.text, fontWeight = FontWeight.SemiBold)
-    Slider(
-        value = settings.threads.toFloat(),
-        onValueChange = { onSettingsChange(settings.copy(threads = it.toInt().coerceIn(1, 128))) },
-        valueRange = 1f..128f, steps = 126,
-    )
-    Text(
-        "这是单个任务最多同时开的连接数（1–128）。智能模式下实际连接会自己增减，不会盲目开满；" +
-            "服务器只支持单段时会明说。开太高可能被服务器限流或断开。",
-        color = pal.sub, fontSize = 13.sp,
-    )
+    SwitchRow(
+        pal, "智能选择线程",
+        "打开后连接数自己选：至少 8 条，速度涨就往上加（最多 16 条），涨不动或服务器限流就收回来；关掉后用下面滑杆手动固定。",
+        settings.threadsAuto,
+    ) { onSettingsChange(settings.copy(threadsAuto = it)) }
+    if (!settings.threadsAuto) {
+        Text("并发连接上限：${settings.threads}", color = pal.text, fontWeight = FontWeight.SemiBold)
+        NiceSlider(pal,
+            value = settings.threads.toFloat(),
+            onValueChange = { onSettingsChange(settings.copy(threads = it.toInt().coerceIn(1, 128))) },
+            valueRange = 1f..128f, steps = 126,
+        )
+        Text(
+            "这是单个任务最多同时开的连接数（1–128）。开太高可能被服务器限流或断开。",
+            color = pal.sub, fontSize = 13.sp,
+        )
+    }
     Text("同时下载任务：${settings.maxConcurrent} 个", color = pal.text, fontWeight = FontWeight.SemiBold)
-    Slider(
+    NiceSlider(pal, 
         value = settings.maxConcurrent.toFloat(),
         onValueChange = { onSettingsChange(settings.copy(maxConcurrent = it.toInt().coerceIn(1, 10))) },
         valueRange = 1f..10f, steps = 8,
@@ -641,7 +654,7 @@ private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSetting
     )
     val speedOptions = listOf(0L, 256L, 512L, 1024L, 2048L, 5120L, 10240L, 51200L)
     val speedIndex = speedOptions.indexOf(settings.speedLimitKbps).coerceAtLeast(0)
-    Slider(
+    NiceSlider(pal, 
         value = speedIndex.toFloat(),
         onValueChange = {
             onSettingsChange(settings.copy(speedLimitKbps = speedOptions[it.toInt().coerceIn(0, speedOptions.lastIndex)]))
@@ -671,8 +684,8 @@ private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSetting
 
     Text("浏览器标识（User-Agent）", color = pal.text, fontWeight = FontWeight.SemiBold)
     Text(
-        "有些站点按标识给不同文件或限速。智能适配会依次试 Chrome、Edge、Firefox、Safari、BlankDown，" +
-            "并记住每个站点成功用的那个，下次直接用；代价是第一次失败时多试几次。",
+        "有些站点按标识给不同文件或限速。智能适配自带测速：大文件时把 5 个标识并行各拉一小段选最快的，" +
+            "记住这个站点 7 天；小文件不测，不浪费流量。",
         color = pal.sub, fontSize = 12.sp,
     )
     val uaOptions = listOf(
@@ -718,14 +731,6 @@ private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSetting
                 }
             }
         }
-    }
-    SwitchRow(
-        pal, "测速选最快",
-        "打开后智能适配时把 5 个标识并行各拉一小段测速，选最快的记住这个站点 7 天；" +
-            "代价是多耗一点流量、个别站点可能被连发请求惹毛限流。小文件不测。",
-        settings.uaSpeedTest,
-    ) {
-        onSettingsChange(settings.copy(uaSpeedTest = it))
     }
     if (settings.userAgent == "custom") {
         var uaText by remember(settings.userAgentCustom) { mutableStateOf(settings.userAgentCustom) }
@@ -1019,19 +1024,19 @@ private fun NetworkPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
     }
     Text("支持 http:// 和 socks5:// 代理，可带账号密码（输入框会遮住密码）；只影响直链下载，种子连接不走这里。", color = pal.sub, fontSize = 13.sp)
     Text("连接超时：${settings.connectTimeoutSecs} 秒", color = pal.text, fontWeight = FontWeight.SemiBold)
-    Slider(
+    NiceSlider(pal, 
         value = settings.connectTimeoutSecs.toFloat(),
         onValueChange = { onSettingsChange(settings.copy(connectTimeoutSecs = it.toInt().coerceIn(3, 120))) },
         valueRange = 3f..60f, steps = 56,
     )
     Text("失败重试：${settings.retryCount} 次", color = pal.text, fontWeight = FontWeight.SemiBold)
-    Slider(
+    NiceSlider(pal, 
         value = settings.retryCount.toFloat(),
         onValueChange = { onSettingsChange(settings.copy(retryCount = it.toInt().coerceIn(0, 20))) },
         valueRange = 0f..20f, steps = 19,
     )
     Text("重试间隔：${settings.retryIntervalSecs} 秒", color = pal.text, fontWeight = FontWeight.SemiBold)
-    Slider(
+    NiceSlider(pal, 
         value = settings.retryIntervalSecs.toFloat(),
         onValueChange = { onSettingsChange(settings.copy(retryIntervalSecs = it.toInt().coerceIn(1, 60))) },
         valueRange = 1f..60f, steps = 58,
@@ -1059,7 +1064,7 @@ private fun TorrentPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
     )
     val ratioOptions = listOf(0L, 50L, 100L, 150L, 200L, 300L, 500L)
     val ratioIndex = ratioOptions.indexOf(settings.btSeedRatioX100).coerceAtLeast(0)
-    Slider(
+    NiceSlider(pal, 
         value = ratioIndex.toFloat(),
         onValueChange = {
             onSettingsChange(settings.copy(btSeedRatioX100 = ratioOptions[it.toInt().coerceIn(0, ratioOptions.lastIndex)]))
@@ -1074,7 +1079,7 @@ private fun TorrentPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
     )
     val timeOptions = listOf(0L, 30L, 60L, 180L, 360L, 720L, 1440L)
     val timeIndex = timeOptions.indexOf(settings.btSeedTimeMins).coerceAtLeast(0)
-    Slider(
+    NiceSlider(pal, 
         value = timeIndex.toFloat(),
         onValueChange = {
             onSettingsChange(settings.copy(btSeedTimeMins = timeOptions[it.toInt().coerceIn(0, timeOptions.lastIndex)]))
@@ -1089,7 +1094,7 @@ private fun TorrentPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
     )
     val upOptions = listOf(0L, 128L, 256L, 512L, 1024L, 2048L, 5120L)
     val upIndex = upOptions.indexOf(settings.btUploadLimitKbps).coerceAtLeast(0)
-    Slider(
+    NiceSlider(pal, 
         value = upIndex.toFloat(),
         onValueChange = {
             onSettingsChange(settings.copy(btUploadLimitKbps = upOptions[it.toInt().coerceIn(0, upOptions.lastIndex)]))
@@ -1161,7 +1166,7 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: (
     )
     val batteryOptions = listOf(0, 5, 10, 15, 20, 30, 50)
     val batteryIndex = batteryOptions.indexOf(settings.lowBatteryPercent).coerceAtLeast(0)
-    Slider(
+    NiceSlider(pal, 
         value = batteryIndex.toFloat(),
         onValueChange = {
             val v = batteryOptions[it.toInt().coerceIn(0, batteryOptions.lastIndex)]
@@ -1181,7 +1186,7 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: (
     )
     val cleanOptions = listOf(0L, 7L, 30L, 90L, 365L)
     val cleanIndex = cleanOptions.indexOf(settings.autoCleanDoneDays).coerceAtLeast(0)
-    Slider(
+    NiceSlider(pal, 
         value = cleanIndex.toFloat(),
         onValueChange = {
             onSettingsChange(settings.copy(autoCleanDoneDays = cleanOptions[it.toInt().coerceIn(0, cleanOptions.lastIndex)]))
@@ -1464,7 +1469,7 @@ private fun BackupPage(
 private fun AboutPage(pal: Pal) {
     val context = LocalContext.current
     Text("BlankDown", color = pal.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-    Text("版本 0.2.8（测试版）", color = pal.sub, fontSize = 13.sp)
+    Text("版本 0.2.9（测试版）", color = pal.sub, fontSize = 13.sp)
     InfoLine(pal, "开发者", "留白（6klpo）")
     InfoLine(pal, "许可证", "AGPL-3.0")
     Text("项目地址", color = pal.sub, fontSize = 12.sp)
@@ -1490,6 +1495,90 @@ private fun AboutPage(pal: Pal) {
         "声明：本项目界面布局参考 FluxDown 手机版的路子（过渡版），后期会换自己的 UI；下载核心为本项目自写。项目以 AGPL-3.0 许可证开源，使用、修改和分发请遵守该许可证。",
         color = pal.sub, fontSize = 13.sp,
     )
+}
+
+
+/**
+ * v0.2.9 自写滑杆（学 FluxDown 弹簧手感，代码自写）：
+ * 粗圆轨道 + 主色填充 + 大圆拇指带阴影，拖动时拇指弹簧放大、松手回弹；
+ * 有刻度时轨道上画小圆点。点击任意位置直接跳到该值。
+ */
+@Composable
+fun NiceSlider(
+    pal: Pal,
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+    steps: Int = 0,
+    modifier: Modifier = Modifier,
+) {
+    var dragging by remember { mutableStateOf(false) }
+    val thumbScale by animateFloatAsState(
+        targetValue = if (dragging) 1.35f else 1f,
+        animationSpec = spring(dampingRatio = 0.45f, stiffness = 420f),
+        label = "thumbScale",
+    )
+    val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.0001f)
+    fun snap(v: Float): Float {
+        val clamped = v.coerceIn(valueRange.start, valueRange.endInclusive)
+        if (steps <= 0) return clamped
+        val stepSize = span / (steps + 1)
+        val idx = ((clamped - valueRange.start) / stepSize + 0.5f).toInt().coerceIn(0, steps + 1)
+        return valueRange.start + idx * stepSize
+    }
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .pointerInput(valueRange, steps) {
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        dragging = true
+                        onValueChange(snap(valueRange.start + span * (offset.x / size.width).coerceIn(0f, 1f)))
+                    },
+                    onDragEnd = { dragging = false },
+                    onDragCancel = { dragging = false },
+                ) { change, _ ->
+                    change.consume()
+                    onValueChange(snap(valueRange.start + span * (change.position.x / size.width).coerceIn(0f, 1f)))
+                }
+            }
+            .pointerInput(valueRange, steps) {
+                detectTapGestures { offset ->
+                    onValueChange(snap(valueRange.start + span * (offset.x / size.width).coerceIn(0f, 1f)))
+                }
+            },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        val frac = ((value - valueRange.start) / span).coerceIn(0f, 1f)
+        // 轨道
+        Box(
+            Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
+                .background(pal.chipBg),
+        )
+        // 填充
+        Box(
+            Modifier.fillMaxWidth(frac.coerceAtLeast(0.001f)).height(6.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(Brush.horizontalGradient(listOf(pal.primary.copy(alpha = 0.75f), pal.primary))),
+        )
+        // 拇指
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val thumbX = (maxWidth - 20.dp) * frac
+            Box(
+                Modifier
+                    .offset(x = thumbX)
+                    .size(20.dp)
+                    .graphicsLayer { scaleX = thumbScale; scaleY = thumbScale }
+                    .shadow(4.dp, CircleShape)
+                    .clip(CircleShape)
+                    .background(pal.primary)
+                    .padding(6.dp)
+                    .clip(CircleShape)
+                    .background(Color.White),
+            )
+        }
+    }
 }
 
 @Composable
@@ -1567,11 +1656,11 @@ private fun CustomColorPicker(pal: Pal) {
                 ),
             ),
     )
-    Slider(value = hue, onValueChange = { apply(it, sat, value) }, valueRange = 0f..360f)
+    NiceSlider(pal, value = hue, onValueChange = { apply(it, sat, value) }, valueRange = 0f..360f)
     Text("鲜艳程度", color = pal.sub, fontSize = 12.sp)
-    Slider(value = sat, onValueChange = { apply(hue, it, value) }, valueRange = 0.1f..1f)
+    NiceSlider(pal, value = sat, onValueChange = { apply(hue, it, value) }, valueRange = 0.1f..1f)
     Text("明暗", color = pal.sub, fontSize = 12.sp)
-    Slider(value = value, onValueChange = { apply(hue, sat, it) }, valueRange = 0.2f..1f)
+    NiceSlider(pal, value = value, onValueChange = { apply(hue, sat, it) }, valueRange = 0.2f..1f)
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         listOf(
             0xFF2563EB, 0xFF7C3AED, 0xFF059669, 0xFFEA580C,

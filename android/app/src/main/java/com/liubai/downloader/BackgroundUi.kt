@@ -62,10 +62,10 @@ fun AppBackground(pal: Pal, dark: Boolean) {
             }
             2 -> VideoBackground(file)
         }
-        // 遮罩降到薄薄一层：背景要透出来，可读性靠卡片半透明亚克力（palette 里 cardAlpha）
+        // v0.2.9 卡片全透明，遮罩只留薄薄一层，可读性靠文字阴影
         Box(
             modifier = Modifier.fillMaxSize()
-                .background(pal.bg.copy(alpha = if (dark) 0.26f else 0.20f)),
+                .background(pal.bg.copy(alpha = if (dark) 0.12f else 0.08f)),
         )
     }
 }

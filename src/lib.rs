@@ -174,6 +174,9 @@ pub struct Settings {
     pub ua_host_memory_at: std::collections::HashMap<String, u64>, // host -> 测速选定时刻 unix 秒，7 天过期重测
     #[serde(default)]
     pub host_conn_caps: std::collections::HashMap<String, HostConnCap>, // 429/503 后记住的域名并发上限，24 小时
+    // ---- v0.2.9 新增 ----
+    #[serde(default = "d_true")]
+    pub threads_auto: bool, // 智能选择线程：连接上限自动爬坡到 16 按速度调整；关掉用 threads 手动固定
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct HostConnCap {
@@ -226,6 +229,7 @@ impl Default for Settings {
             ua_speed_test: false,
             ua_host_memory_at: std::collections::HashMap::new(),
             host_conn_caps: std::collections::HashMap::new(),
+            threads_auto: true,
         }
     }
 }
@@ -427,9 +431,10 @@ fn remember_ua_speed_choice(url: &str, key: &str) {
     s.normalize();
     save_settings(&s);
 }
-/// 是否需要测速选最快：开关开+智能模式+文件够大（小文件不测，测速流量不划算）+该站选择已过期（7 天）。
+/// 是否需要测速选最快：v0.2.9 起智能适配自带测速，不再单开开关；
+/// 智能模式+文件够大（小文件不测，测速流量不划算）+该站选择已过期（7 天）。
 fn ua_speed_test_needed(settings: &Settings, host: Option<&str>, total: u64) -> bool {
-    if !settings.ua_speed_test || settings.user_agent != "smart" || total < 8 * 1024 * 1024 {
+    if settings.user_agent != "smart" || total < 8 * 1024 * 1024 {
         return false;
     }
     match host {
@@ -1688,6 +1693,10 @@ fn smart_floor(threads: usize, conn_cap: usize) -> usize {
 }
 /// 智能模式每轮采样后的放行数：涨速往上限爬；平台期/掉速回收不低于保底；
 /// 连续重试报错可临时降到保底以下，错误一消失（哪怕只是平台期）立刻托回保底。
+/// v0.2.9 智能选择线程时的连接上限天花板：自动模式 64，手动按用户设的。
+fn effective_cap(settings: &Settings) -> usize {
+    if settings.threads_auto { 16 } else { settings.threads.clamp(1, 128) }
+}
 fn smart_next_allowed(allowed: usize, floor: usize, cap_eff: usize, retrying: bool, speed: f64, speed_ema: Option<f64>) -> usize {
     let cap = cap_eff.max(1);
     let floor = floor.min(cap).max(1);
@@ -1955,8 +1964,8 @@ fn run_http(task: &Arc<HttpTask>) {
     let settings = app.settings.lock().unwrap().clone();
     // 本次运行的分段模式/连接上限快照（详情页下发真实值）
     *task.segment_mode.lock().unwrap() = settings.segment_mode.clone();
-    task.threads_limit.store(settings.threads, Ordering::SeqCst);
-    let initial_allowed = if settings.segment_mode == "smart" { smart_floor(settings.threads, 0) } else { settings.threads };
+    task.threads_limit.store(effective_cap(&settings), Ordering::SeqCst);
+    let initial_allowed = if settings.segment_mode == "smart" && settings.threads_auto { 4 } else if settings.segment_mode == "smart" { smart_floor(effective_cap(&settings), 0) } else { effective_cap(&settings) };
     task.allowed_workers.store(initial_allowed.max(1), Ordering::SeqCst);
     let resumed = task.path.lock().unwrap().is_some()
         && (!task.segments.lock().unwrap().is_empty() || task.downloaded.load(Ordering::SeqCst) > 0);
@@ -2054,7 +2063,7 @@ fn run_http(task: &Arc<HttpTask>) {
     });
 
     // worker 槽位管理：max 铺满、fixed 按段数、smart 分批放行（涨速才加、不涨/报错回收）
-    let cap = settings.threads.clamp(1, 128);
+    let cap = effective_cap(&settings);
     // 域名并发上限（429/503 记住的，24 小时内生效）
     if let Some(hc) = host_conn_cap(&settings, &task.url) {
         task.conn_cap.store(hc.min(cap), Ordering::SeqCst);
@@ -2257,7 +2266,7 @@ fn enrich_from_probe(task: &Arc<HttpTask>, settings: Settings) {
     }
     match (p.total, p.range_ok) {
         (Some(total), true) => {
-            let n = initial_segments(total, settings.threads, &settings.segment_mode, settings.fixed_segments);
+            let n = initial_segments(total, effective_cap(&settings), &settings.segment_mode, settings.fixed_segments);
             if n > 1 {
                 let mut segs = task.segments.lock().unwrap();
                 if segs.len() == 1 && segs[0].start == 0 {
@@ -3613,7 +3622,11 @@ pub fn report_clipboard(text: &str) {
         }
         return;
     }
-    // http 直链只用 HEAD 探测，不消耗一次性链接；HEAD 不给结论就直接提示让用户决定
+    // v0.2.9 先提示后探测：复制完立刻弹，HEAD 探测后台跑，
+    // 探出是网页/下不了再撤下提示并说明原因，不让用户干等网络。
+    if !current_settings().silent_download {
+        *app.clipboard_pending.lock().unwrap() = Some(t.clone());
+    }
     std::thread::spawn(move || {
         let result = probe_head_only(&t, &[]);
         let app = crate::app();
@@ -3622,6 +3635,7 @@ pub fn report_clipboard(text: &str) {
         }
         match result {
             Ok(p) if p.content_type.contains("text/html") => {
+                *app.clipboard_pending.lock().unwrap() = None;
                 *app.clipboard_notice.lock().unwrap() = Some(
                     "剪贴板里的链接打开是网页、不是文件，下不了。需要文件直链，或在浏览器里找到真正的下载链接再复制。".into(),
                 );
@@ -3642,6 +3656,7 @@ pub fn report_clipboard(text: &str) {
                 }
             }
             Err(e) => {
+                *app.clipboard_pending.lock().unwrap() = None;
                 *app.clipboard_notice.lock().unwrap() = Some(format!("剪贴板里的链接下不了：{e}"));
             }
         }
@@ -4341,7 +4356,7 @@ fn parse_trackers(text: &str) -> Vec<String> {
         .filter(|l| {
             (l.starts_with("udp://") || l.starts_with("http://") || l.starts_with("https://")
                 || l.starts_with("ws://") || l.starts_with("wss://"))
-                && l.len() <= 256 && seen.insert(l.clone())
+                && l.contains("/announce") && l.len() <= 256 && seen.insert(l.clone())
         })
         .take(200)
         .collect()
@@ -4377,7 +4392,12 @@ fn fetch_tracker_source(url: &str) -> Result<Vec<String>, String> {
 }
 fn update_trackers() -> Result<TrackerUpdate, String> {
     // 两源并行竞速，先成功者胜；总等待封顶 16 秒
+    // v0.2.9 多镜像竞速：cdn.jsdelivr 实测 403、raw 国内常不通，单靠两源必失败
     let urls = [
+        "https://fastly.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt",
+        "https://gcore.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt",
+        "https://testingcf.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt",
+        "https://cdn.statically.io/gh/ngosang/trackerslist/master/trackers_best.txt",
         "https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt",
         "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt",
     ];
@@ -4389,9 +4409,10 @@ fn update_trackers() -> Result<TrackerUpdate, String> {
         });
     }
     drop(tx);
-    let deadline = Instant::now() + Duration::from_secs(16);
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut failed_sources = 0usize;
     let mut last_err = String::new();
+    let mut all_errs: Vec<String> = Vec::new();
     loop {
         let wait = deadline.saturating_duration_since(Instant::now());
         if wait.is_zero() { break; }
@@ -4413,22 +4434,27 @@ fn update_trackers() -> Result<TrackerUpdate, String> {
                     }
                     (added, removed, unchanged)
                 };
-                let source = if url.contains("jsdelivr") { "jsDelivr 镜像" } else { "GitHub 原始列表" };
+                let source = if url.contains("statically") { "Statically 镜像" }
+                    else if url.contains("jsdelivr") { "jsDelivr 镜像" } else { "GitHub 原始列表" };
                 return Ok(TrackerUpdate {
                     count, added, removed, unchanged, source, failed_sources,
                     updated_at: now_unix(),
                 });
             }
-            Ok((_, Err(e))) => {
+            Ok((url, Err(e))) => {
                 failed_sources += 1;
+                let host = url.split('/').nth(2).unwrap_or(url);
+                all_errs.push(format!("{host}：{e}"));
                 last_err = e;
                 if failed_sources >= urls.len() { break; }
             }
             Err(_) => break,
         }
     }
-    if last_err.is_empty() { last_err = "拉取超时（来源太慢）".into(); }
-    Err(format!("更新 Tracker 失败，已保留原来的列表：{last_err}"))
+    if all_errs.is_empty() { all_errs.push("拉取超时（来源太慢）".into()); }
+    let _ = last_err;
+    Err(format!("更新 Tracker 失败，已保留原来的列表。{} 个来源都没拉到：{}",
+        failed_sources.max(all_errs.len()), all_errs.join("；")))
 }
 
 fn handle_request(mut req: tiny_http::Request) {
@@ -4627,7 +4653,8 @@ fn handle_request(mut req: tiny_http::Request) {
                 if let Some(v) = body["bt_upload_limit_kbps"].as_u64() { s.bt_upload_limit_kbps = v; }
                 if let Some(v) = body["bt_trackers"].as_str() { s.bt_trackers = v.chars().take(65536).collect(); }
                 if let Some(v) = body["segment_mode"].as_str() { s.segment_mode = v.to_string(); }
-                if let Some(v) = body["ua_speed_test"].as_bool() { s.ua_speed_test = v; }
+                s.ua_speed_test = true; // v0.2.9 智能适配自带测速，旧开关字段忽略
+                if let Some(v) = body["threads_auto"].as_bool() { s.threads_auto = v; }
                 if let Some(v) = body["fixed_segments"].as_u64() { s.fixed_segments = v as usize; }
                 if let Some(v) = body["low_battery_percent"].as_u64() { s.low_battery_percent = v; }
                 if let Some(obj) = body["ua_host_memory"].as_object() {
@@ -5404,8 +5431,8 @@ mod tests {
         assert_eq!(median_u64(vec![100, 300, 200]), 200);
         // 测速开关默认关、小文件不测、7 天内不重测
         let mut s = Settings::default();
-        assert!(!ua_speed_test_needed(&s, Some("example.com"), 64 * 1024 * 1024));
-        s.ua_speed_test = true;
+        // v0.2.9 智能适配自带测速，不用开开关
+        assert!(ua_speed_test_needed(&s, Some("example.com"), 64 * 1024 * 1024));
         assert!(!ua_speed_test_needed(&s, Some("example.com"), 1024 * 1024));
         assert!(ua_speed_test_needed(&s, Some("example.com"), 64 * 1024 * 1024));
         s.ua_host_memory_at.insert("example.com".into(), now_unix());

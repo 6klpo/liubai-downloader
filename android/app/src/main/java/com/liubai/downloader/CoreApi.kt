@@ -186,8 +186,8 @@ object CoreApi {
         val segmentMode: String = "smart",
         /** 固定分段时的段数 1..128。 */
         val fixedSegments: Int = 8,
-        /** 测速选最快（智能标识时并行测 5 个选最快），默认关。 */
-        val uaSpeedTest: Boolean = false,
+        /** 智能选择线程：连接上限自动调整，默认开；关掉用 threads 手动固定。 */
+        val threadsAuto: Boolean = true,
     )
 
     fun categoryOf(filename: String): String {
@@ -536,7 +536,7 @@ object CoreApi {
                 segmentMode = o.optString("segment_mode", "smart")
                     .takeIf { it in listOf("smart", "max", "fixed") } ?: "smart",
                 fixedSegments = o.optInt("fixed_segments", 8).coerceIn(1, 128),
-                uaSpeedTest = o.optBoolean("ua_speed_test", false),
+                threadsAuto = o.optBoolean("threads_auto", true),
             )
         } catch (e: Exception) {
             null
@@ -595,7 +595,7 @@ object CoreApi {
             .put("low_battery_percent", s.lowBatteryPercent.coerceIn(0, 100))
             .put("segment_mode", s.segmentMode)
             .put("fixed_segments", s.fixedSegments.coerceIn(1, 128))
-            .put("ua_speed_test", s.uaSpeedTest)
+            .put("threads_auto", s.threadsAuto)
         val text = request("POST", "/api/settings", body)
             ?: return "下载核心没响应，设置可能没保存。"
         return try {
