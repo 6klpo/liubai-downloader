@@ -74,12 +74,16 @@ object SecretVault {
             java.util.Base64.getDecoder().decode(text)
         }
 
-    /** JVM 单测里 android.util.Base64 是桩实现会抛，靠这个区分走 java.util.Base64。 */
-    private fun isAndroidRuntime(): Boolean = try {
-        Build.VERSION.SDK_INT > 0
-    } catch (e: Throwable) {
-        false
+    /** JVM 单测里 android.util.Base64 是桩实现会抛，靠这个区分走 java.util.Base64。只判一次。 */
+    private val androidRuntime: Boolean by lazy {
+        try {
+            Build.VERSION.SDK_INT > 0
+        } catch (e: Throwable) {
+            false
+        }
     }
+
+    private fun isAndroidRuntime(): Boolean = androidRuntime
 
     // ---------- proxy_url 拆 / 拼 / 脱敏（纯逻辑） ----------
 
@@ -135,9 +139,23 @@ object SecretVault {
 
     // ---------- Keystore + 存储（真机验） ----------
 
+    // 密钥对象缓存：旧版每次加解密都重新打开 KeyStore 取密钥，服务每秒轮询
+    // 设置时等于每秒走一遍 Keystore。密钥失效（改锁屏等）时操作会抛异常，
+    // 调用方清缓存，下次重新取/生成。
+    @Volatile private var cachedKey: SecretKey? = null
+
+    // 已解密代理密码缓存（按密文对号）：密文没变就不再解密。
+    // fetchSettings 每秒被服务轮询调用，旧版每秒 Keystore 解密一次。
+    @Volatile private var cachedCipherText: String? = null
+    @Volatile private var cachedPlainText: String? = null
+
     private fun keystoreKey(): SecretKey {
+        cachedKey?.let { return it }
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let {
+            cachedKey = it.secretKey
+            return it.secretKey
+        }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         val spec = KeyGenParameterSpec.Builder(
             KEY_ALIAS,
@@ -149,21 +167,32 @@ object SecretVault {
             .setRandomizedEncryptionRequired(true) // 强制随机 IV，不许调用方自带
             .build()
         generator.init(spec)
-        return generator.generateKey()
+        return generator.generateKey().also { cachedKey = it }
     }
 
     /** 存代理密码（空串 = 清除）。失败返回 false，调用方提示用户，不崩。 */
     fun storeProxyPassword(context: Context, password: String): Boolean = try {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (password.isEmpty()) {
-            prefs.edit().remove(KEY_PROXY_PASSWORD).apply()
+        // 密码没变就不重复加密写盘（保存设置时每次都会走到这里）
+        if (password.isNotEmpty() && password == cachedPlainText &&
+            cachedCipherText != null
+        ) {
+            true
         } else {
-            prefs.edit()
-                .putString(KEY_PROXY_PASSWORD, encryptWithKey(keystoreKey(), password))
-                .apply()
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            if (password.isEmpty()) {
+                prefs.edit().remove(KEY_PROXY_PASSWORD).apply()
+                cachedCipherText = null
+                cachedPlainText = null
+            } else {
+                val cipherText = encryptWithKey(keystoreKey(), password)
+                prefs.edit().putString(KEY_PROXY_PASSWORD, cipherText).apply()
+                cachedCipherText = cipherText
+                cachedPlainText = password
+            }
+            true
         }
-        true
     } catch (e: Exception) {
+        cachedKey = null // 密钥可能已失效，下次重新取
         false
     }
 
@@ -173,14 +202,21 @@ object SecretVault {
     fun loadProxyPassword(context: Context): String? {
         val stored = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_PROXY_PASSWORD, null) ?: return null
+        if (stored == cachedCipherText) return cachedPlainText ?: ""
         return try {
-            decryptWithKey(keystoreKey(), stored) ?: ""
+            val plain = decryptWithKey(keystoreKey(), stored)
+            cachedCipherText = stored
+            cachedPlainText = plain
+            plain ?: ""
         } catch (e: Exception) {
+            cachedKey = null
             ""
         }
     }
 
     fun clearProxyPassword(context: Context) {
+        cachedCipherText = null
+        cachedPlainText = null
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().remove(KEY_PROXY_PASSWORD).apply()
     }

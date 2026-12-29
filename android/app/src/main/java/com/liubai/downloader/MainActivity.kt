@@ -99,6 +99,7 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
@@ -244,6 +245,30 @@ class MainActivity : ComponentActivity() {
                 else -> isSystemInDarkTheme()
             }
             LaunchedEffect(darkState) { applyBars(darkState) }
+            // 远程日志首次启动明示（v0.2.14 默认开）：说清记什么、不记什么、哪能关
+            var showRemoteLogNotice by remember { mutableStateOf(!UiPrefs.remoteLogNoticeShown) }
+            if (showRemoteLogNotice) {
+                AlertDialog(
+                    onDismissRequest = {
+                        showRemoteLogNotice = false
+                        UiPrefs.remoteLogNoticeShown = true; UiPrefs.save(this@MainActivity)
+                    },
+                    title = { Text("远程日志已开启") },
+                    text = {
+                        Text(
+                            "为了改进下载，BlankDown 会把每次下载的关键事件（探测、分段、速度、" +
+                                "成功/失败原因）脱敏后上传。链接只记域名，不记完整地址、文件名和账号信息。" +
+                                "不想要可以在「设置 → 系统与后台 → 远程日志」关掉。"
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            showRemoteLogNotice = false
+                            UiPrefs.remoteLogNoticeShown = true; UiPrefs.save(this@MainActivity)
+                        }) { Text("知道了") }
+                    },
+                )
+            }
             BlankDownApp(
                 dark = darkState,
                 themeMode = themeModeState,
@@ -372,17 +397,20 @@ class MainActivity : ComponentActivity() {
             Thread {
                 try {
                     val bytes = contentResolver.openInputStream(torrentUri)?.use { input ->
-                        // 种子文件设大小上限，超限不读进内存
-                        val buf = ByteArray(TorrentMagnet.MAX_TORRENT_BYTES + 1)
+                        // 种子文件设大小上限，超限不读进内存。按实际大小边读边长，
+                        // 旧版不管种子多小先分配 16MB 数组再拷贝一份，白白压内存。
+                        val out = java.io.ByteArrayOutputStream()
+                        val chunk = ByteArray(64 * 1024)
                         var total = 0
                         while (true) {
-                            val n = input.read(buf, total, buf.size - total)
+                            val n = input.read(chunk)
                             if (n < 0) break
                             total += n
                             if (total > TorrentMagnet.MAX_TORRENT_BYTES) break
+                            out.write(chunk, 0, n)
                         }
                         if (total > TorrentMagnet.MAX_TORRENT_BYTES) null
-                        else buf.copyOf(total)
+                        else out.toByteArray()
                     }
                     val info = bytes?.let { TorrentMagnet.parse(it) }
                     runOnUiThread {
@@ -477,7 +505,7 @@ class MainActivity : ComponentActivity() {
             // v0.2.12 多链接与单链接同口径：扩展名过滤+已下过检查都补上
             val (exts, extsSet) = ClipboardGuard.extConfig(this)
             Thread {
-                val knownUrls = CoreApi.fetchTasks()?.map { it.url }?.toSet() ?: emptySet()
+                val knownUrls = CoreApi.fetchTasks(light = true)?.map { it.url }?.toSet() ?: emptySet()
                 val usable = ClipboardLogic.filterBatch(
                     links, exts, extsSet, knownUrls,
                     isSelfCopied = { ClipboardGuard.isSelfCopied(this, it) },
@@ -500,7 +528,7 @@ class MainActivity : ComponentActivity() {
         val ignored = ClipboardGuard.isIgnored(this, link)
         // 已下过判断要问核心任务列表，放后台线程；决策本身是纯逻辑（ClipboardLogic）
         Thread {
-            val knownUrls = CoreApi.fetchTasks()?.map { it.url }?.toSet() ?: emptySet()
+            val knownUrls = CoreApi.fetchTasks(light = true)?.map { it.url }?.toSet() ?: emptySet()
             val decision = ClipboardLogic.decide(
                 link = link,
                 lastHandledLink = lastHandledLink,
@@ -749,6 +777,9 @@ fun BlankDownApp(
     val refreshPending = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     var lastMiscSig by remember { mutableStateOf("") }
     var saveJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    // 设置保存互斥：cancel 停不掉已经在 IO 线程跑的阻塞 HTTP 保存，
+    // 旧版滑杆连发时旧保存可能晚于新保存落到核心、把新设置覆盖回去。
+    val saveMutex = remember { kotlinx.coroutines.sync.Mutex() }
 
     var tab by remember { mutableStateOf(0) } // 0 下载 1 设置
     var detailId by remember { mutableStateOf<Long?>(null) }
@@ -769,7 +800,9 @@ fun BlankDownApp(
         saveJob?.cancel()
         saveJob = scope.launch {
             delay(250)
-            val err = withContext(Dispatchers.IO) { CoreApi.saveSettings(s) }
+            val err = saveMutex.withLock {
+                withContext(Dispatchers.IO) { CoreApi.saveSettings(s) }
+            }
             if (err == null && !s.clipboardExtensionsSet && s.clipboardExtensions.isEmpty()) {
                 // 恢复默认预置后回取核心下发的预置表，界面与剪贴板过滤立刻对齐
                 val fresh = withContext(Dispatchers.IO) { CoreApi.fetchSettings() }
@@ -814,12 +847,18 @@ fun BlankDownApp(
                             lastEnsureAt = System.currentTimeMillis()
                             DownloadService.ensureRunning(context)
                         }
-                        // 速度历史只给活跃任务记，暂停/完成的不陪跑
+                        // 速度历史只给活跃任务记，暂停/完成的不陪跑；
+                        // 一次拷贝封顶 60（旧版先拼整表再 takeLast，拷两遍），
+                        // 已删/已结束任务的历史顺手清掉，map 不无限积压。
                         for (task in t) {
                             if (!task.active) continue
-                            val hist = (speedHistory[task.id] ?: emptyList()) + task.speed
-                            speedHistory[task.id] = hist.takeLast(60)
+                            val hist = speedHistory[task.id] ?: emptyList()
+                            speedHistory[task.id] =
+                                if (hist.size >= 60) hist.takeLast(59) + task.speed
+                                else hist + task.speed
                         }
+                        // 只清已删任务的历史（暂停的留着，详情页曲线还在）
+                        speedHistory.keys.retainAll(t.mapTo(HashSet()) { it.id })
                         // 杂活（定时列表/闹钟/前台服务）任务集合没变就不做
                         val sig = t.joinToString(";") { "${it.id}:${it.state}:${it.scheduledAtMillis}" }
                         if (sig != lastMiscSig) {

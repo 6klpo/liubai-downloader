@@ -16,11 +16,22 @@ class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         CoreBootstrap.ensureStarted(context)
         DownloadService.ensureRunning(context)
-        // 顺手戳一下核心（进程刚被唤醒时核心服务可能还在起，服务轮询会接手）
+        // 按核心的 scheduled_at 重新对齐下一个闹钟。旧版这里直接
+        // scheduleNext(context) 不带核心时间，等于只看本地遗留条目：
+        // 本地没有就把核心定时下载的闹钟取消掉（划掉拉回走的也是这个
+        // 接收器），全靠服务轮询下一轮再设回来，核心没响应时就丢了。
+        // 现在后台拉一次任务（轻量版）拿到核心时间再设；核心没响应就
+        // 5 分钟后重试唤醒，不取消已有安排、也不丢定时任务。
         Thread {
-            try { CoreApi.fetchTasks() } catch (e: Exception) { }
+            val tasks = try { CoreApi.fetchTasks(light = true) } catch (e: Exception) { null }
+            if (tasks != null) {
+                ScheduleAlarm.scheduleNext(
+                    context, tasks.map { it.scheduledAtMillis }.filter { it > 0 },
+                )
+            } else {
+                ScheduleAlarm.scheduleRetry(context)
+            }
         }.apply { isDaemon = true; start() }
-        ScheduleAlarm.scheduleNext(context)
     }
 }
 
@@ -54,6 +65,12 @@ object TaskRemovedRestart {
 object ScheduleAlarm {
     private const val REQUEST_CODE = 17890
 
+    // 已设闹钟的缓存（触发时间 + 是否精确）：服务每秒轮询都调 scheduleNext，
+    // 旧版每秒都走一遍 AlarmManager binder 调用重设同一个闹钟（精确闹钟
+    // 还可能撞系统配额）。下一个时间没变就直接跳过；进程重启缓存自然失效。
+    @Volatile private var scheduledAt: Long = 0L
+    @Volatile private var scheduledExact: Boolean = false
+
     private fun pendingIntent(context: Context): PendingIntent {
         val intent = Intent(context, AlarmReceiver::class.java)
             .setAction("com.liubai.downloader.SCHEDULE_WAKE")
@@ -74,20 +91,38 @@ object ScheduleAlarm {
                 .map { it.atMillis }.filter { it > now }.minOrNull()
             val coreNext = coreTimesMillis.filter { it > now }.minOrNull()
             val next = listOfNotNull(localNext, coreNext).minOrNull()
-            val am = context.getSystemService(AlarmManager::class.java) ?: return
-            val pi = pendingIntent(context)
             if (next == null) {
-                am.cancel(pi)
+                if (scheduledAt != 0L) {
+                    val am = context.getSystemService(AlarmManager::class.java) ?: return
+                    am.cancel(pendingIntent(context))
+                    scheduledAt = 0L
+                }
                 return
             }
-            val canExact = Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
-            if (canExact) {
-                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, pi)
-            } else {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, pi)
-            }
+            scheduleAt(context, next)
         } catch (e: Exception) {
             // 闹钟设不上不影响下载本身，前台服务活着时照样到点触发
         }
+    }
+
+    /** 核心没响应时的兜底：5 分钟后再唤醒一次对齐闹钟，不丢定时任务。 */
+    fun scheduleRetry(context: Context) {
+        try {
+            scheduleAt(context, System.currentTimeMillis() + 5 * 60_000L)
+        } catch (e: Exception) { }
+    }
+
+    private fun scheduleAt(context: Context, atMillis: Long) {
+        val am = context.getSystemService(AlarmManager::class.java) ?: return
+        val canExact = Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
+        if (atMillis == scheduledAt && canExact == scheduledExact) return // 同一个闹钟已设好
+        val pi = pendingIntent(context)
+        if (canExact) {
+            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMillis, pi)
+        } else {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMillis, pi)
+        }
+        scheduledAt = atMillis
+        scheduledExact = canExact
     }
 }

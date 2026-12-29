@@ -127,4 +127,22 @@ class GuardLogicTest {
         assertTrue(shouldRestartAfterTaskRemoved(hasActiveTasks = true))
         assertFalse(shouldRestartAfterTaskRemoved(hasActiveTasks = false))
     }
+
+    @Test
+    fun restoreBackupSkipsDoneWithFilePresent() {
+        // 已下完且文件还在：不重复下
+        assertFalse(shouldRestoreBackupTask("done", "/sdcard/Download/a.zip", fileExists = true))
+        // 已下完但文件没了（换手机）：重新添加
+        assertTrue(shouldRestoreBackupTask("done", "/sdcard/Download/a.zip", fileExists = false))
+        // 旧备份没记路径的已下完：跳过，不冒险多下一份
+        assertFalse(shouldRestoreBackupTask("done", null, fileExists = false))
+        assertFalse(shouldRestoreBackupTask("done", "", fileExists = false))
+    }
+
+    @Test
+    fun restoreBackupAddsUnfinished() {
+        for (state in listOf("downloading", "paused", "error", "queued", "probing", "")) {
+            assertTrue(shouldRestoreBackupTask(state, null, fileExists = false))
+        }
+    }
 }

@@ -67,3 +67,18 @@ fun notificationBlocked(
 
 /** 从最近任务划掉应用后要不要用闹钟把前台服务拉回来：只有真有活跃任务才拉。 */
 fun shouldRestartAfterTaskRemoved(hasActiveTasks: Boolean): Boolean = hasActiveTasks
+
+/**
+ * 备份恢复时一条任务该不该重新添加（纯判定，可单测）：
+ * - 没下完的（downloading/paused/error/queued/probing/未知状态）照常添加续下；
+ * - 已下完的：文件还在就不重复下（旧版无条件重加，卸载重装恢复备份时
+ *   已下好的文件会被再下一份/改名多一份）；文件不在了才重新添加，
+ *   换手机恢复时文件确实没了、该下回来。
+ * - 旧备份没记文件路径（path 为空）：已下完的按「文件还在」处理跳过并计数
+ *   告知用户，不冒险重复下；真要重下用户可手动再加。
+ */
+fun shouldRestoreBackupTask(state: String, path: String?, fileExists: Boolean): Boolean {
+    if (state != "done") return true
+    if (path.isNullOrEmpty()) return false
+    return !fileExists
+}

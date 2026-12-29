@@ -28,6 +28,10 @@ object UiPrefs {
     var notifySound by mutableStateOf(true)
     /** 完成/失败通知震动。 */
     var notifyVibrate by mutableStateOf(true)
+    /** 远程日志默认上传（v0.2.14 用户拍板默认开）：脱敏后上传改进下载，设置里可关。 */
+    var remoteLogEnabled by mutableStateOf(true)
+    /** 远程日志首次启动明示是否已看过。 */
+    var remoteLogNoticeShown by mutableStateOf(false)
     /** 任务排序：time / size / name。 */
     var sortMode by mutableStateOf("time")
     /** 排序方向：true = 降序（新/大在前），false = 升序。 */
@@ -66,6 +70,8 @@ object UiPrefs {
         hideSource = p.getBoolean("hideSource", false)
         notifySound = p.getBoolean("notifySound", true)
         notifyVibrate = p.getBoolean("notifyVibrate", true)
+        remoteLogEnabled = p.getBoolean("remoteLogEnabled", true)
+        remoteLogNoticeShown = p.getBoolean("remoteLogNoticeShown", false)
         sortMode = p.getString("sortMode", "time") ?: "time"
         sortDesc = p.getBoolean("sortDesc", true)
         customColor = p.getInt("customColor", 0xFF2563EB.toInt())
@@ -83,6 +89,8 @@ object UiPrefs {
             .putBoolean("hideSource", hideSource)
             .putBoolean("notifySound", notifySound)
             .putBoolean("notifyVibrate", notifyVibrate)
+            .putBoolean("remoteLogEnabled", remoteLogEnabled)
+            .putBoolean("remoteLogNoticeShown", remoteLogNoticeShown)
             .putString("sortMode", sortMode)
             .putBoolean("sortDesc", sortDesc)
             .putInt("customColor", customColor)
@@ -98,10 +106,16 @@ data class ScheduledItem(val url: String, val atMillis: Long)
 object ScheduledStore {
     private const val KEY = "scheduled_downloads"
 
+    // 解析缓存：服务每秒轮询、设闹钟、界面刷新都调 list，旧版每次都把
+    // prefs 里的 JSON 重新解析+排序。原文没变就直接用上次结果。
+    @Volatile private var cachedRaw: String? = null
+    @Volatile private var cachedList: List<ScheduledItem> = emptyList()
+
     fun list(context: Context): List<ScheduledItem> {
         val raw = context.getSharedPreferences("blankdown", Context.MODE_PRIVATE).getString(KEY, null)
             ?: return emptyList()
-        return try {
+        if (raw == cachedRaw) return cachedList
+        val parsed = try {
             val arr = org.json.JSONArray(raw)
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
@@ -111,6 +125,9 @@ object ScheduledStore {
         } catch (e: Exception) {
             emptyList()
         }
+        cachedRaw = raw
+        cachedList = parsed
+        return parsed
     }
 
     fun add(context: Context, item: ScheduledItem) = save(context, list(context) + item)
@@ -172,13 +189,28 @@ object ClipboardGuard {
             .apply()
     }
 
+    // 扩展名配置/忽略名单的解析缓存：界面剪贴板轮询每 300ms 可能查一次，
+    // 旧版每次都把扩展名串切一遍、把最多 200 条忽略链接切成集合。
+    // prefs 原文没变就用缓存（写入后原文变了自动失效，不用手动清）。
+    @Volatile private var cachedExtRaw: String? = null
+    @Volatile private var cachedExtSet: Boolean = false
+    @Volatile private var cachedExtConfig: Pair<List<String>, Boolean> = emptyList<String>() to false
+    @Volatile private var cachedIgnoredRaw: String? = null
+    @Volatile private var cachedIgnored: Set<String> = emptySet()
+
     /** 缓存的监视扩展名列表 + 是否手动设过（剪贴板决策用）。 */
     fun extConfig(context: Context): Pair<List<String>, Boolean> {
         val p = prefs(context)
-        val exts = (p.getString(KEY_EXTS, "") ?: "")
-            .split(',', ' ', ';').map { it.trim().trimStart('.').lowercase() }
+        val raw = p.getString(KEY_EXTS, "") ?: ""
+        val set = p.getBoolean(KEY_EXTS_SET, false)
+        if (raw == cachedExtRaw && set == cachedExtSet) return cachedExtConfig
+        val exts = raw.split(',', ' ', ';').map { it.trim().trimStart('.').lowercase() }
             .filter { it.isNotEmpty() }
-        return exts to p.getBoolean(KEY_EXTS_SET, false)
+        val config = exts to set
+        cachedExtRaw = raw
+        cachedExtSet = set
+        cachedExtConfig = config
+        return config
     }
 
     /** 按缓存判断扩展名是否在监视范围（与界面 clipExtAllowed 同口径）。 */
@@ -187,9 +219,14 @@ object ClipboardGuard {
         return ClipboardLogic.extAllowed(link, exts, set)
     }
 
-    fun ignored(context: Context): Set<String> =
-        (prefs(context).getString(KEY_IGNORED, "") ?: "")
-            .split('\n').filter { it.isNotEmpty() }.toSet()
+    fun ignored(context: Context): Set<String> {
+        val raw = prefs(context).getString(KEY_IGNORED, "") ?: ""
+        if (raw == cachedIgnoredRaw) return cachedIgnored
+        val parsed = raw.split('\n').filter { it.isNotEmpty() }.toSet()
+        cachedIgnoredRaw = raw
+        cachedIgnored = parsed
+        return parsed
+    }
 
     fun ignore(context: Context, link: String) {
         val next = (ignored(context) + link).toList().takeLast(MAX_IGNORED)

@@ -180,7 +180,7 @@ fun SettingsScreen(
             "导出/恢复任务与设置 · 清理已完成记录",
             BdIcons.File,
         ),
-        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.13 · AGPL-3.0", BdIcons.Search),
+        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.14 · AGPL-3.0", BdIcons.Search),
     ).filter {
         query.isBlank() || it.title.contains(query) || it.subtitle.contains(query) || it.group.contains(query)
     }
@@ -277,7 +277,6 @@ fun SettingsSubPage(
         "network" -> "网络与代理"
         "torrent" -> "种子与磁力"
         "system" -> "系统与后台"
-        "keepalive" -> "后台保活设置"
         "backup" -> "备份与清理"
         else -> "关于 BlankDown"
     }
@@ -305,7 +304,6 @@ fun SettingsSubPage(
                     "network" -> NetworkPage(pal, settings, onSettingsChange)
                     "torrent" -> TorrentPage(pal, settings, onSettingsChange)
                     "system" -> SystemPage(pal, settings, hasActiveTasks, onSettingsChange)
-                    "keepalive" -> KeepAlivePage(pal)
                     "backup" -> BackupPage(pal, tasks, settings, onSettingsChange, onRefresh)
                     else -> AboutPage(pal)
                 }
@@ -1324,193 +1322,11 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, hasActiveTasks: Boo
     SwitchRow(pal, "震动", "完成/失败通知震一下；关掉不震。", UiPrefs.notifyVibrate) {
         UiPrefs.notifyVibrate = it; UiPrefs.save(context)
     }
-
-    Text("后台保活", color = pal.text, fontWeight = FontWeight.SemiBold)
-    KeepAlivePage(pal)
-
-}
-
-/**
- * 后台保活引导（v0.2.10）：鸿蒙/华为 PowerGenie 后台杀得最狠，代码绕不过去，
- * 只能引导用户把应用加白名单。图文步骤 + 直达按钮（打不开自动退下一级入口）。
- * 每步小字说清开了干什么、代价是什么；没有假开关——这里全是跳系统设置真生效。
- */
-@Composable
-private fun KeepAlivePage(pal: Pal) {
-    val context = LocalContext.current
-    val brand = (Build.BRAND ?: "").lowercase()
-    val manufacturer = (Build.MANUFACTURER ?: "").lowercase()
-    val isHuaweiLike = brand.contains("huawei") || brand.contains("honor") ||
-        manufacturer.contains("huawei") || manufacturer.contains("honor")
-    var tick by remember { mutableStateOf(0) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(2000)
-            tick++
-        }
-    }
-    val ignoringBattery = remember(tick) {
-        try {
-            val pm = context.getSystemService(PowerManager::class.java)
-            pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
-        } catch (e: Exception) {
-            false
-        }
-    }
-    val harmonyProp = try {
-        val sp = Class.forName("android.os.SystemProperties")
-        val get = sp.getMethod("get", String::class.java, String::class.java)
-        listOf("ro.build.version.harmony", "ro.build.ohos.version")
-            .firstNotNullOfOrNull { k -> (get.invoke(null, k, "") as? String)?.takeIf { it.isNotBlank() } } ?: ""
-    } catch (e: Exception) { "" }
-    val harmonyMajor = Regex("""([0-9]+)""").find(harmonyProp)?.groupValues?.get(1)?.toIntOrNull()
-        ?: listOf(Build.DISPLAY ?: "", Build.VERSION.INCREMENTAL ?: "")
-            .firstNotNullOfOrNull { v ->
-                Regex("""(?:HarmonyOS|OHOS)[^0-9]*([0-9]+)""").find(v)?.groupValues?.get(1)?.toIntOrNull()
-            }
-    val pureHarmony = isHuaweiLike && (harmonyMajor ?: 0) >= 5
-    // v0.2.13 保活条目逐个审计：只留真能跳转的。启动管理组件探不到就不显示这步
-    // （鸿蒙 7 没有此入口、旧按钮还会跳错节电助手）；纯文字没按钮的步骤
-    // （最近任务加锁、休眠保持网络）点了没反应，已删。
-    val canOpenStartup = remember {
-        !pureHarmony && listOf(
-            Intent().setClassName(
-                "com.huawei.systemmanager",
-                "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
-            ),
-            Intent().setClassName(
-                "com.huawei.systemmanager",
-                "com.huawei.systemmanager.optimize.process.ProtectActivity",
-            ),
-            Intent().setClassName(
-                "com.hihonor.systemmanager",
-                "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
-            ),
-        ).any { it.resolveActivity(context.packageManager) != null }
-    }
-    Text(
-        when {
-            pureHarmony -> "检测到纯血鸿蒙设备：这个系统没有「应用启动管理」入口，不用找三开关。开下面电池优化放行和通知权限，后台下载就稳了。"
-            isHuaweiLike -> "检测到华为/鸿蒙设备：系统后台管理很严，不开下面几项，下载切到后台可能被杀掉、进度停住。"
-            else -> "后台下载被系统杀掉时，按下面步骤给 BlankDown 放行。其他品牌开电池优化放行一般就够。"
-        },
-        color = pal.sub, fontSize = 13.sp,
-    )
-
-    if (canOpenStartup) {
-        Text("应用启动管理三开关（华为/鸿蒙旧版）", color = pal.text, fontWeight = FontWeight.SemiBold)
-        Text(
-            "找到 BlankDown，关掉「自动管理」，把自启动、关联启动、后台活动三个开关全打开。" +
-                "代价：后台更费电一点；下完服务会自动停，不会一直耗电。",
-            color = pal.sub, fontSize = 13.sp,
-        )
-        Button(
-            onClick = { openHuaweiStartupManager(context) },
-            shape = RoundedCornerShape(14.dp),
-        ) { Text("打开应用启动管理") }
+    SwitchRow(pal, "远程日志", "默认开：每次下载的关键事件（探测、分段、速度、成功/失败原因）脱敏后上传，用来改进下载。链接只记域名，不记完整地址和账号信息；关掉立刻停止记录和上传。", UiPrefs.remoteLogEnabled) {
+        UiPrefs.remoteLogEnabled = it; UiPrefs.save(context)
+        if (it) RemoteLog.maybeFlush(context)
     }
 
-    Text("电池优化放行", color = pal.text, fontWeight = FontWeight.SemiBold)
-    Text(
-        if (ignoringBattery) "当前状态：已放行，系统不会因省电杀掉后台下载。"
-        else "当前状态：未放行。放行后系统省电策略不会杀后台下载；代价同样是后台费电一点。",
-        color = pal.sub, fontSize = 13.sp,
-    )
-    Button(onClick = { openBatterySettings(context) }, shape = RoundedCornerShape(14.dp)) {
-        Text("打开电池优化设置")
-    }
-
-    Text("通知权限", color = pal.text, fontWeight = FontWeight.SemiBold)
-    Text(
-        "下载中常驻通知是前台服务的系统要求，也是保活的一部分；关掉通知权限完成/失败提醒收不到，通知栏也看不到进度。",
-        color = pal.sub, fontSize = 13.sp,
-    )
-    Button(
-        onClick = { openNotificationSettings(context) },
-        shape = RoundedCornerShape(14.dp),
-    ) { Text("打开通知设置") }
-
-    if (pureHarmony) {
-        Text("应用详情（耗电管理在里面）", color = pal.text, fontWeight = FontWeight.SemiBold)
-        Text(
-            "系统设置 → 应用 → BlankDown → 耗电管理，允许后台活动/后台运行。点下面按钮直达应用详情。",
-            color = pal.sub, fontSize = 13.sp,
-        )
-        Button(onClick = { openAppDetails(context) }, shape = RoundedCornerShape(14.dp)) {
-            Text("打开应用详情")
-        }
-        val caps = remember(tick) { harmonyCaps(context) }
-        Text("当前能力探测", color = pal.text, fontWeight = FontWeight.SemiBold)
-        Text(caps, color = pal.sub, fontSize = 13.sp)
-    }
-}
-
-/** 鸿蒙/安卓能力探测：逐项试，试不到就报不可用，界面据此降级，绝不崩。 */
-fun harmonyCaps(context: Context): String {
-    fun probe(name: String, block: () -> Boolean): String =
-        "$name：" + try { if (block()) "可用" else "未开启/不可用" } catch (e: Exception) { "探测不到（已降级）" }
-    val lines = listOf(
-        probe("通知") {
-            Build.VERSION.SDK_INT < 33 ||
-                context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
-                android.content.pm.PackageManager.PERMISSION_GRANTED
-        },
-        probe("电池优化放行") {
-            context.getSystemService(PowerManager::class.java)
-                ?.isIgnoringBatteryOptimizations(context.packageName) == true
-        },
-        probe("安装未知应用") {
-            Build.VERSION.SDK_INT < 26 || context.packageManager.canRequestPackageInstalls()
-        },
-        probe("下载目录可写") {
-            val dir = java.io.File(
-                android.os.Environment.getExternalStoragePublicDirectory(
-                    android.os.Environment.DIRECTORY_DOWNLOADS,
-                ), "LiubaiDownloads",
-            )
-            dir.exists() || dir.mkdirs()
-        },
-    )
-    // 这两项探不到真状态（容器给不给入口只有真机能验），不冒充「可用」，只说明已启用
-    return lines.joinToString("\n") +
-        "\n剪贴板回前台识别：已启用（后台静默监听系统不给）" +
-        "\n分享入口：已注册（系统面板里出不出现看容器，真机验）" +
-        "\n说明：后台静默读剪贴板、静默安装这类系统不放的能力做不到，其余能用的都已启用。"
-}
-
-/** 直达华为/鸿蒙应用启动管理：多级兜底，都打不开就去应用详情并提示手动路径。 */
-fun openHuaweiStartupManager(context: Context) {
-    val candidates = listOf(
-        // 华为/荣耀启动管理（不同版本组件名不同，逐个试）
-        Intent().setClassName(
-            "com.huawei.systemmanager",
-            "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
-        ),
-        Intent().setClassName(
-            "com.huawei.systemmanager",
-            "com.huawei.systemmanager.optimize.process.ProtectActivity",
-        ),
-        Intent().setClassName(
-            "com.hihonor.systemmanager",
-            "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
-        ),
-        // 注意：不要用 ACTION_BATTERY_SAVER_SETTINGS 兜底——鸿蒙上它跳「节电助手」，
-        // 不是启动管理（v0.2.10 真机实锤）。直达不了就走手动路径提示。
-    )
-    for (intent in candidates) {
-        try {
-            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            return
-        } catch (e: Exception) {
-            // 试下一个
-        }
-    }
-    openAppDetails(context)
-    Toast.makeText(
-        context,
-        "直达不了启动管理，去系统设置搜「应用启动管理」，找到 BlankDown 关自动管理、开三开关",
-        Toast.LENGTH_LONG,
-    ).show()
 }
 
 fun openNotificationSettings(context: Context) {
@@ -1621,19 +1437,30 @@ private fun BackupPage(
     ) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
-                val ok = withContext(Dispatchers.IO) {
+                // openOutputStream 拿不到流（返回 null）旧版也报导出成功，
+                // 用户拿着空文件当备份。现在流为 null/写失败都如实报失败，
+                // 成功报实际写出的字节数，导出完能对上文件大小。
+                val written = withContext(Dispatchers.IO) {
                     try {
-                        context.contentResolver.openOutputStream(uri)?.use {
-                            it.write(buildBackupJson(tasks, settings).toByteArray(Charsets.UTF_8))
+                        val bytes = buildBackupJson(tasks, settings).toByteArray(Charsets.UTF_8)
+                        val out = context.contentResolver.openOutputStream(uri, "wt")
+                            ?: return@withContext -1
+                        out.use {
+                            it.write(bytes)
+                            it.flush()
                         }
-                        true
+                        bytes.size
                     } catch (e: Exception) {
-                        false
+                        -1
                     }
                 }
                 Toast.makeText(
                     context,
-                    if (ok) "备份已导出（${tasks.size} 个任务链接 + 设置）" else "备份导出失败",
+                    if (written >= 0) {
+                        "备份已导出（${tasks.size} 个任务链接 + 设置，$written 字节）"
+                    } else {
+                        "备份导出失败，文件没写进去，换个位置再试"
+                    },
                     Toast.LENGTH_LONG,
                 ).show()
             }
@@ -1644,48 +1471,83 @@ private fun BackupPage(
     ) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
-                val text = withContext(Dispatchers.IO) {
-                    try {
-                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText()
+                // 读取设上限（备份正常几十 KB）：选错大文件不整份读进内存；
+                // 解析也放 IO 线程，不在主线程啃 JSON。
+                val parsed = withContext(Dispatchers.IO) {
+                    val text = try {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            val out = java.io.ByteArrayOutputStream()
+                            val chunk = ByteArray(64 * 1024)
+                            var total = 0
+                            while (true) {
+                                val n = input.read(chunk)
+                                if (n < 0) break
+                                total += n
+                                if (total > 10 * 1024 * 1024) return@use null
+                                out.write(chunk, 0, n)
+                            }
+                            out.toString(Charsets.UTF_8.name())
+                        }
                     } catch (e: Exception) {
                         null
                     }
+                    if (text.isNullOrEmpty()) null else parseBackupJson(text, settings)
                 }
-                if (text.isNullOrEmpty()) {
-                    Toast.makeText(context, "备份文件读不出来", Toast.LENGTH_SHORT).show()
-                    return@launch
-                }
-                val parsed = parseBackupJson(text)
                 if (parsed == null) {
-                    Toast.makeText(context, "这不是 BlankDown 备份文件", Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        context, "这不是 BlankDown 备份文件，或文件读不出来/太大了",
+                        Toast.LENGTH_LONG,
+                    ).show()
                     return@launch
                 }
-                val (links, restoredSettings) = parsed
+                val restoredSettings = parsed.settings
+                var settingsErr: String? = null
                 if (restoredSettings != null) {
                     // 备份不带代理密码：恢复时保留本机现有代理，别把密码冲掉
-                    onSettingsChange(
+                    val effective =
                         if (restoredSettings.proxyUrl.isEmpty() && settings.proxyUrl.isNotEmpty()) {
                             restoredSettings.copy(proxyUrl = settings.proxyUrl)
                         } else {
                             restoredSettings
-                        },
-                    )
+                        }
+                    // 先把设置真存进核心再添加任务：旧版只走界面去抖保存
+                    // （250ms 后才存），恢复的任务可能按旧下载目录/旧代理开下。
+                    settingsErr = withContext(Dispatchers.IO) { CoreApi.saveSettings(effective) }
+                    onSettingsChange(effective)
                 }
                 var ok = 0
                 var bad = 0
+                var skippedDone = 0
                 withContext(Dispatchers.IO) {
-                    for (link in links) {
-                        if (CoreApi.add(link) == null) ok++ else bad++
+                    for (task in parsed.tasks) {
+                        // 已下完且文件还在的不重复下（卸载重装恢复最常见）；
+                        // 文件没了（换手机）才重新添加。旧备份没记路径的
+                        // 已下完任务跳过并计数告知，不冒险多下一份。
+                        val fileExists = task.path?.let { File(it).isFile } ?: false
+                        if (!shouldRestoreBackupTask(task.state, task.path, fileExists)) {
+                            skippedDone++
+                            continue
+                        }
+                        if (CoreApi.add(task.url) == null) ok++ else bad++
                     }
                 }
+                if (ok > 0) DownloadService.ensureRunning(context)
                 Toast.makeText(
                     context,
-                    "恢复完成：任务 $ok 个" +
+                    "恢复完成：添加任务 $ok 个" +
+                        (if (skippedDone > 0) "，已下完跳过 $skippedDone 个（不重复下）" else "") +
                         (if (bad > 0) "（$bad 个没加上，可能已存在）" else "") +
-                        (if (restoredSettings != null) "，设置已恢复" else ""),
+                        (when {
+                            restoredSettings == null -> ""
+                            settingsErr != null -> "，设置恢复失败：$settingsErr"
+                            else -> "，设置已恢复"
+                        }),
                     Toast.LENGTH_LONG,
                 ).show()
-                logLine(context, "导入备份 任务 $ok 失败 $bad 设置 ${restoredSettings != null}")
+                logLine(
+                    context,
+                    "导入备份 添加 $ok 跳过已完成 $skippedDone 失败 $bad 设置 ${restoredSettings != null}",
+                )
                 onRefresh()
             }
         }
@@ -1702,7 +1564,7 @@ private fun BackupPage(
     }
     Text("备份恢复", color = pal.text, fontWeight = FontWeight.SemiBold)
     Text(
-        "选之前导出的 JSON：设置会覆盖当前设置，任务链接会重新添加下载（已下好的文件不会重复下同名时按同名策略处理）。",
+        "选之前导出的 JSON：设置会覆盖当前设置，没下完的任务重新添加续下；已下完且文件还在的跳过不重复下，文件没了的会重新下载。",
         color = pal.sub, fontSize = 13.sp,
     )
     Button(onClick = { importLauncher.launch("*/*") }, shape = RoundedCornerShape(14.dp)) {
@@ -1799,7 +1661,7 @@ private fun BackupPage(
 private fun AboutPage(pal: Pal) {
     val context = LocalContext.current
     Text("BlankDown", color = pal.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-    Text("版本 0.2.13（测试版）", color = pal.sub, fontSize = 13.sp)
+    Text("版本 0.2.14（测试版）", color = pal.sub, fontSize = 13.sp)
     InfoLine(pal, "开发者", "留白（6klpo）")
     InfoLine(pal, "许可证", "AGPL-3.0")
     Text("项目地址", color = pal.sub, fontSize = 12.sp)

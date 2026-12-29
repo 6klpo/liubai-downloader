@@ -855,6 +855,12 @@ fun renameTaskFile(task: CoreApi.Task, newName: String): String {
 }
 
 // ---------- 备份 JSON ----------
+/** 备份里的一条任务：链接 + 导出时状态 + 已下完任务的文件路径（恢复时判断要不要重下）。 */
+data class BackupTask(val url: String, val state: String, val path: String?)
+
+/** 解析好的备份：任务列表 + 恢复的设置（旧备份没设置段时为 null）。 */
+data class BackupData(val tasks: List<BackupTask>, val settings: CoreApi.Settings?)
+
 fun buildBackupJson(tasks: List<CoreApi.Task>, settings: CoreApi.Settings): String {
     val root = JSONObject()
     root.put("app", "BlankDown")
@@ -867,7 +873,10 @@ fun buildBackupJson(tasks: List<CoreApi.Task>, settings: CoreApi.Settings): Stri
                 .put("url", t.url)
                 .put("name", t.name)
                 .put("kind", t.kind)
-                .put("state", t.state),
+                .put("state", t.state)
+                // 只给已下完的记路径：恢复时文件还在就不重复下（见
+                // shouldRestoreBackupTask）；没下完的不记，少暴露一点路径信息
+                .put("path", if (t.state == "done") (t.path ?: "") else ""),
         )
     }
     root.put("tasks", arr)
@@ -916,27 +925,42 @@ fun buildBackupJson(tasks: List<CoreApi.Task>, settings: CoreApi.Settings): Stri
             .put("bt_trackers", settings.btTrackers)
             .put("segment_mode", settings.segmentMode)
             .put("fixed_segments", settings.fixedSegments)
+            // 三个开关旧版备份漏了，恢复后被重置（智能线程/自动打开/APK 自动安装）
+            .put("threads_auto", settings.threadsAuto)
+            .put("auto_open_on_complete", settings.autoOpenOnComplete)
+            .put("auto_install_apk", settings.autoInstallApk)
             .put("clipboard_extensions_set", settings.clipboardExtensionsSet)
             .put("categories", cats),
     )
     return root.toString(2)
 }
 
-/** 解析备份：返回 (任务链接, 恢复的设置或 null)；不是备份文件返回 null。 */
-fun parseBackupJson(text: String): Pair<List<String>, CoreApi.Settings?>? {
+/**
+ * 解析备份；不是备份文件返回 null。
+ * current 是当前设置：旧备份缺的字段（三个开关）保留当前值，
+ * 不拿默认值把用户现有的开关冲掉。
+ */
+fun parseBackupJson(text: String, current: CoreApi.Settings? = null): BackupData? {
     return try {
         val root = JSONObject(text)
         if (root.optString("app") != "BlankDown" && !root.has("tasks")) return null
         val arr = root.optJSONArray("tasks") ?: JSONArray()
-        val links = (0 until arr.length()).mapNotNull { i ->
+        val backupTasks = (0 until arr.length()).mapNotNull { i ->
             val item = arr.opt(i)
             val url = when (item) {
                 is JSONObject -> item.optString("url")
                 is String -> item
                 else -> ""
             }.trim()
-            url.takeIf { CoreApi.isValidLink(it) }
-        }
+            if (!CoreApi.isValidLink(url)) return@mapNotNull null
+            val state = if (item is JSONObject) item.optString("state") else ""
+            val path = if (item is JSONObject) {
+                item.optString("path").takeIf { it.isNotEmpty() && it != "null" }
+            } else {
+                null
+            }
+            BackupTask(url, state, path)
+        }.distinctBy { it.url }
         val s = root.optJSONObject("settings")
         val restored = if (s == null) null else {
             val catsArr = s.optJSONArray("categories")
@@ -986,11 +1010,18 @@ fun parseBackupJson(text: String): Pair<List<String>, CoreApi.Settings?>? {
                 segmentMode = s.optString("segment_mode", "smart")
                     .takeIf { it in listOf("smart", "max", "fixed") } ?: "smart",
                 fixedSegments = s.optInt("fixed_segments", 8).coerceIn(1, 128),
+                threadsAuto = s.optBoolean("threads_auto", current?.threadsAuto ?: true),
+                autoOpenOnComplete = s.optBoolean(
+                    "auto_open_on_complete", current?.autoOpenOnComplete ?: false,
+                ),
+                autoInstallApk = s.optBoolean(
+                    "auto_install_apk", current?.autoInstallApk ?: false,
+                ),
                 clipboardExtensionsSet = s.optBoolean("clipboard_extensions_set", false),
                 categories = cats,
             )
         }
-        links to restored
+        BackupData(backupTasks, restored)
     } catch (e: Exception) {
         null
     }

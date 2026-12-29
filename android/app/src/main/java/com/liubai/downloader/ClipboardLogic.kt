@@ -30,12 +30,18 @@ object ClipboardLogic {
      * 磁力永远放行；exts 为空时看 set 标记——手动设为空 = 全部提示，
      * 还没设过且核心预置没下发 = 先不乱弹（但调用方要给轻提示，不能静默）。
      */
-    fun extAllowed(link: String, exts: List<String>, extsSet: Boolean): Boolean {
+    fun extAllowed(link: String, exts: List<String>, extsSet: Boolean): Boolean =
+        extAllowedClean(link, cleanExts(exts), extsSet)
+
+    /** 扩展名表清洗（去点/小写/去空）成集合；批量判断时只清洗一次，别每条链接重洗一遍。 */
+    fun cleanExts(exts: List<String>): Set<String> =
+        exts.map { it.trim().trimStart('.').lowercase() }.filter { it.isNotEmpty() }.toSet()
+
+    fun extAllowedClean(link: String, cleanExts: Set<String>, extsSet: Boolean): Boolean {
         if (link.startsWith("magnet:", ignoreCase = true)) return true
-        val clean = exts.map { it.trim().trimStart('.').lowercase() }.filter { it.isNotEmpty() }
-        if (clean.isEmpty()) return extsSet
+        if (cleanExts.isEmpty()) return extsSet
         val ext = extensionOf(link)
-        return ext.isNotEmpty() && ext in clean
+        return ext.isNotEmpty() && ext in cleanExts
     }
 
     /**
@@ -49,8 +55,12 @@ object ClipboardLogic {
         knownTaskUrls: Set<String>,
         isSelfCopied: (String) -> Boolean,
         isIgnored: (String) -> Boolean,
-    ): List<String> = links.distinct().filter {
-        !isSelfCopied(it) && !isIgnored(it) && it !in knownTaskUrls && extAllowed(it, exts, extsSet)
+    ): List<String> {
+        val clean = cleanExts(exts)
+        return links.distinct().filter {
+            !isSelfCopied(it) && !isIgnored(it) && it !in knownTaskUrls &&
+                extAllowedClean(it, clean, extsSet)
+        }
     }
 
     /**

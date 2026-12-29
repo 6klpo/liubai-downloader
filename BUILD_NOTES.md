@@ -139,3 +139,12 @@
 - 构建证据：assembleRelease 成功 R8 开，APK 5,588,181 字节 versionCode17；
   Kotlin 单测 10+11 OK，Rust 40 passed，功能真测 7/7，20 任务压力 21/21 哈希一致。
   代码推送走云端构建验证，未发 Release，等用户批准。真机待验通知/锁屏/自动打开/保活跳转。
+
+## v0.2.14 备注
+- 图标：推送通道只走文本、PNG 二进制进不了仓库，CI 占位图标即由此而来。
+  改矢量前景 drawable/ic_launcher_foreground.xml + adaptive icon（minSdk 26 全覆盖），
+  本地 mipmap PNG 不再是必需。workflow「Generate launcher icon if missing」留着无害，
+  图标 XML 存在时不生成占位；删该 step 需浏览器改 workflow。
+- 远程日志客户端已做（默认开、脱敏、本地队列），ENDPOINT 空占位只入队不上传，
+  通道待 Cloudflare 账号开通后填地址补传。
+- 自测：Rust 49、Kotlin 35、核心矩阵 16/16、assembleRelease 成功。真机待验开魔法下载/通知/锁屏/图标/首次弹窗。

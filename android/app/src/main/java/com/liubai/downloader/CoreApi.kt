@@ -18,16 +18,32 @@ import java.net.URL
  * 缺字段用默认值，保存时全字段一起发。
  */
 object CoreApi {
-    // 核心实际端口：17890 被占时核心随机端口并写 core-port.txt，这里跟随读
+    // 核心实际端口：17890 被占时核心随机端口并写 core-port.txt，这里跟随读。
+    // 端口只在核心重启时才可能变，缓存 10 秒：界面+服务+剪贴板每秒好几次请求，
+    // 旧版每次请求都打开 core-port.txt 读一遍，纯浪费。请求连不上时立刻失效缓存，
+    // 下一次请求重读文件跟随新端口（见 requestRaw 的 GET 重试）。
+    @Volatile private var cachedBase: String? = null
+    @Volatile private var cachedBaseAt: Long = 0L
+
     private fun base(): String {
+        val now = System.currentTimeMillis()
+        cachedBase?.let { if (now - cachedBaseAt < 10_000L) return it }
+        var result = "http://127.0.0.1:17890"
         val dir = dataDir
         if (dir != null) {
             try {
                 val p = File(dir, "core-port.txt").readText().trim().toIntOrNull()
-                if (p != null && p in 1..65535) return "http://127.0.0.1:$p"
+                if (p != null && p in 1..65535) result = "http://127.0.0.1:$p"
             } catch (e: Exception) { }
         }
-        return "http://127.0.0.1:17890"
+        cachedBase = result
+        cachedBaseAt = now
+        return result
+    }
+
+    private fun invalidateBase() {
+        cachedBase = null
+        cachedBaseAt = 0L
     }
 
     @Volatile private var dataDir: File? = null
@@ -204,9 +220,12 @@ object CoreApi {
         val autoInstallApk: Boolean = false,
     )
 
+    // categoryOf 只读不改，共用一份默认分类表，别每次调用重建 7 个分类的列表
+    private val cachedDefaultCategories: List<Category> by lazy { defaultCategories() }
+
     fun categoryOf(filename: String): String {
         val ext = filename.substringAfterLast('.', "").lowercase()
-        return defaultCategories().firstOrNull { ext.isNotEmpty() && ext in it.extensions }?.name ?: "其他"
+        return cachedDefaultCategories.firstOrNull { ext.isNotEmpty() && ext in it.extensions }?.name ?: "其他"
     }
 
     /** JSONObject 的 null 用 optString 会变成字符串 "null"，必须先判 isNull。 */
@@ -227,12 +246,24 @@ object CoreApi {
     private fun requestRaw(
         method: String, path: String, body: JSONObject? = null, readTimeoutMs: Int = 8000,
     ): Pair<Int, String>? {
+        val startedAt = System.currentTimeMillis()
         val first = requestOnce(method, path, body, token(), readTimeoutMs)
         // 令牌过期/核心重启换了令牌：清缓存重读文件再试一次
         if (first != null && (first.first == 401 || first.first == 403)) {
             invalidateToken()
+            invalidateBase()
             val retry = requestOnce(method, path, body, token(), readTimeoutMs)
             if (retry != null) return retry
+        }
+        // 核心重启换了随机端口、缓存里还是旧端口：连接被拒是立刻失败的，
+        // 失效端口缓存后 GET 再试一次就能跟上新端口，不用等 10 秒缓存过期。
+        // 只重试 GET（无副作用）；失败耗时超过 1 秒说明是超时不是端口不对，不重试
+        // 免得把一次慢请求拖成两次。POST 不重试，怕请求其实到了核心、重试变重复添加。
+        if (first == null && method == "GET" &&
+            System.currentTimeMillis() - startedAt < 1000L
+        ) {
+            invalidateBase()
+            return requestOnce(method, path, body, token(), readTimeoutMs)
         }
         return first
     }
@@ -253,8 +284,10 @@ object CoreApi {
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
-            conn.disconnect()
+            // 读完并关流、不断开连接：HttpURLConnection 的连接池能复用这条
+            // localhost 连接，轮询不用每秒新建好几条 TCP。旧版 readText 后
+            // 直接 disconnect，每次请求都新建连接还把流晾着没关。
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
             code to text
         } catch (e: Exception) {
             null
@@ -266,7 +299,12 @@ object CoreApi {
         return if (code in 200..299) text else null
     }
 
-    fun fetchTasks(): List<Task>? {
+    /**
+     * 拉任务列表。light=true 时不组装 segDetail（分段明细）：服务轮询、剪贴板
+     * 已下过判断、闹钟唤醒都用不上分段明细，旧版每秒把每任务最多上百个
+     * Segment 对象白组装一遍。界面列表/详情要画分段格子，用默认完整版。
+     */
+    fun fetchTasks(light: Boolean = false): List<Task>? {
         val text = request("GET", "/api/tasks") ?: return null
         return try {
             val arr = JSONObject(text).optJSONArray("tasks") ?: return emptyList()
@@ -286,7 +324,7 @@ object CoreApi {
                     uploaded = o.optLong("uploaded"),
                     eta = o.optLong("eta"),
                     segments = o.optInt("segments"),
-                    segDetail = if (segs == null) emptyList() else (0 until segs.length()).map { j ->
+                    segDetail = if (light || segs == null) emptyList() else (0 until segs.length()).map { j ->
                         val s = segs.getJSONObject(j)
                         Segment(s.optLong("start"), s.optLong("end"), s.optLong("done"), s.optBoolean("active"))
                     },
@@ -399,11 +437,13 @@ object CoreApi {
      */
     fun extractLink(text: String): String? = extractLinks(text).firstOrNull()
 
+    // 链接正则只编译一次，剪贴板/分享每次识别不再重编译
+    private val linkRegex = Regex("(magnet:\\?[^\\s\"'<>]+|https?://[^\\s\"'<>]+|www\\.[^\\s\"'<>]+)")
+
     /** v0.2.11 多链接批量识别：一段文本里所有链接，去重保序，最多 50 条。 */
     fun extractLinks(text: String): List<String> {
-        val regex = Regex("(magnet:\\?[^\\s\"'<>]+|https?://[^\\s\"'<>]+|www\\.[^\\s\"'<>]+)")
         val out = LinkedHashSet<String>()
-        for (m in regex.findAll(text)) {
+        for (m in linkRegex.findAll(text)) {
             var link = m.value.trimEnd(')', ']', '}', '>', '。', '，', '；', '、', '」', '』', '】', '.', ',', ';')
             if (link.startsWith("www.")) link = "https://$link"
             if (isValidLink(link)) out.add(link)

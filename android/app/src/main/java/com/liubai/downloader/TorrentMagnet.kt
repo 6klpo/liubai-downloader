@@ -30,9 +30,10 @@ object TorrentMagnet {
             val root = Bencode(bytes)
             val top = root.parseTop() ?: return null
             val infoRange = top.infoRange ?: return null
-            val infoBytes = bytes.copyOfRange(infoRange.first, infoRange.second)
-            val hash = MessageDigest.getInstance("SHA-1").digest(infoBytes)
-                .joinToString("") { "%02x".format(it) }
+            // 直接对原文切片算 SHA-1，不把 info 段整份拷贝出来（大种子能有几 MB）
+            val digest = MessageDigest.getInstance("SHA-1")
+            digest.update(bytes, infoRange.first, infoRange.second - infoRange.first)
+            val hash = digest.digest().joinToString("") { "%02x".format(it) }
             val trackers = top.trackers.distinct()
             val webseeds = top.webseeds.distinct()
             val magnet = buildString {

@@ -461,9 +461,16 @@ fn note_host_conn_cap(url: &str, cap: usize) {
     let cap = cap.clamp(1, 128);
     let app = app();
     let mut s = app.settings.lock().unwrap();
-    let cur = s.host_conn_caps.get(&host).filter(|c| c.until > now_unix()).map(|c| c.cap);
+    let now = now_unix();
+    let existing = s.host_conn_caps.get(&host).filter(|c| c.until > now);
+    let cur = existing.map(|c| c.cap);
     let new_cap = cur.map(|c| c.min(cap)).unwrap_or(cap);
-    s.host_conn_caps.insert(host, HostConnCap { cap: new_cap, until: now_unix() + 24 * 3600 });
+    // 上限没变且有效期还长就不写盘：429/503 风暴里多条连接同时触发，
+    // 旧版每次都整份设置 fsync 落盘（还占着设置锁），纯属自己打自己。
+    if cur == Some(new_cap) && existing.map(|c| c.until > now + 12 * 3600).unwrap_or(false) {
+        return;
+    }
+    s.host_conn_caps.insert(host, HostConnCap { cap: new_cap, until: now + 24 * 3600 });
     s.normalize();
     save_settings(&s);
 }
@@ -1156,15 +1163,12 @@ fn atomic_write(path: &Path, text: &str) -> std::io::Result<()> {
         let _ = f.sync_all();
     }
     if path.exists() {
+        // 旧文件直接改名成 .bak（不再整份复制一遍）：周期落盘每几秒一次，
+        // 复制等于双倍写闪存。改名与换新之间崩溃时主文件暂缺，
+        // read_with_bak/parse_with_bak 会回落 .bak，恢复语义不变。
         let mut bak_os = path.as_os_str().to_owned();
         bak_os.push(".bak");
-        let bak = PathBuf::from(bak_os);
-        let mut bak_tmp_os = bak.as_os_str().to_owned();
-        bak_tmp_os.push(&uniq);
-        let bak_tmp = PathBuf::from(bak_tmp_os);
-        if std::fs::copy(path, &bak_tmp).is_ok() {
-            let _ = std::fs::rename(&bak_tmp, &bak);
-        }
+        let _ = std::fs::rename(path, PathBuf::from(bak_os));
     }
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
@@ -1357,7 +1361,9 @@ fn tasks_path() -> PathBuf { data_dir().join("liubai-tasks.json") }
 
 fn snapshot_saved_tasks() -> Vec<SavedTask> {
     let app = app();
-    let tasks = app.tasks.lock().unwrap();
+    // 先克隆任务表（Arc）再组装：组装要逐个锁任务字段、查种子 stats，
+    // 全程占着任务表锁会堵住加任务/暂停/列表轮询。
+    let tasks: Vec<Arc<TaskEntry>> = app.tasks.lock().unwrap().clone();
     tasks.iter().map(|e| match &e.kind {
         TaskKind::Http(t) => {
             // 先把 path 克隆出来再组装：同一表达式里对 t.path 锁两次会自死锁
@@ -1428,9 +1434,19 @@ fn snapshot_saved_tasks() -> Vec<SavedTask> {
 }
 
 fn save_tasks() {
+    // 串行化 + 内容没变不写：后台 tick 每 3 秒调一次，空闲/暂停/已完成时
+    // 旧版也照样写临时文件+fsync+改名，手机闪存白白磨损还抢下载 IO。
+    // 串行化顺带避免多个调用方同时 atomic_write 同一文件互相覆盖 .bak。
+    static SAVE_LOCK: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    let mut last = SAVE_LOCK.get_or_init(|| Mutex::new(None)).lock().unwrap();
     let saved = snapshot_saved_tasks();
     if let Ok(text) = serde_json::to_string(&saved) {
-        let _ = atomic_write(&tasks_path(), &text);
+        if last.as_deref() == Some(text.as_str()) && tasks_path().exists() {
+            return;
+        }
+        if atomic_write(&tasks_path(), &text).is_ok() {
+            *last = Some(text);
+        }
     }
 }
 
@@ -1548,6 +1564,7 @@ fn entry_from_saved(st: SavedTask, id_override: Option<u64>) -> Arc<TaskEntry> {
 }
 
 // ---------- 直链探测（智能接管判断也用它） ----------
+#[derive(Clone)]
 pub struct Probe {
     pub total: Option<u64>,
     pub range_ok: bool,
@@ -1651,7 +1668,37 @@ fn effective_proxy_for_url(manual: &str, url: &str) -> (String, &'static str) {
     }
     effective_proxy(manual)
 }
-fn agent_for_url(url: &str) -> ureq::Agent {
+/// 连接 IP 族：Any 先行，被重置/拒绝时依次换 IPv4、IPv6 重试（见 call_with_family_fallback）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnFamily { Any, V4, V6 }
+impl ConnFamily {
+    fn ip_family(self) -> ureq::config::IpFamily {
+        match self {
+            ConnFamily::Any => ureq::config::IpFamily::Any,
+            ConnFamily::V4 => ureq::config::IpFamily::Ipv4Only,
+            ConnFamily::V6 => ureq::config::IpFamily::Ipv6Only,
+        }
+    }
+    fn cache_key(self) -> u8 { match self { ConnFamily::Any => 0, ConnFamily::V4 => 4, ConnFamily::V6 => 6 } }
+}
+fn agent_for_url(url: &str) -> ureq::Agent { agent_for_url_family(url, ConnFamily::Any) }
+fn agent_for_url_family(url: &str, family: ConnFamily) -> ureq::Agent {
+    // 只读需要的字段，不整份克隆 Settings（每段建连接都走这里）
+    let timeout = app().settings.lock().unwrap().connect_timeout_secs;
+    agent_for_url_family_timeouts(url, family, timeout, timeout.saturating_mul(2).max(30))
+}
+fn agent_for_url_family_timeouts(url: &str, family: ConnFamily, connect_secs: u64, recv_secs: u64) -> ureq::Agent {
+    // 按（有效代理， 超时）缓存 Agent：连接池复用，设置改了自动换新 Agent 生效
+    let proxy_manual = app().settings.lock().unwrap().proxy_url.clone();
+    let (proxy_url, _source) = effective_proxy_for_url(&proxy_manual, url);
+    // 缓存几条（直连/走代理各一份），豁免与非豁免交替时不反复重建丢连接池
+    static AGENT: OnceLock<Mutex<Vec<(String, u64, u64, u8, ureq::Agent)>>> = OnceLock::new();
+    let cache = AGENT.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = cache.lock().unwrap();
+    if let Some((_, _, _, _, ag)) = guard.iter().find(|(p, c, r, f, _)| *p == proxy_url && *c == connect_secs && *r == recv_secs && *f == family.cache_key()) {
+        return ag.clone();
+    }
+    // 缓存未命中才建 TLS 配置：命中时白建一份（系统证书库配置）纯浪费
     // 用系统证书库（企业/校园网代理的证书也能认），安卓上用内置 Mozilla 根证书
     #[cfg(not(target_os = "android"))]
     let tls = ureq::tls::TlsConfig::builder()
@@ -1659,33 +1706,106 @@ fn agent_for_url(url: &str) -> ureq::Agent {
         .build();
     #[cfg(target_os = "android")]
     let tls = ureq::tls::TlsConfig::builder().build();
-    // 按（有效代理， 超时）缓存 Agent：连接池复用，设置改了自动换新 Agent 生效
-    let cs = current_settings();
-    let (proxy_url, _source) = effective_proxy_for_url(&cs.proxy_url, url);
-    let timeout = cs.connect_timeout_secs;
-    // 缓存几条（直连/走代理各一份），豁免与非豁免交替时不反复重建丢连接池
-    static AGENT: OnceLock<Mutex<Vec<(String, u64, ureq::Agent)>>> = OnceLock::new();
-    let cache = AGENT.get_or_init(|| Mutex::new(Vec::new()));
-    let mut guard = cache.lock().unwrap();
-    if let Some((_, _, ag)) = guard.iter().find(|(p, t, _)| *p == proxy_url && *t == timeout) {
-        return ag.clone();
-    }
     let mut builder = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(timeout)))
-        .timeout_recv_response(Some(Duration::from_secs(timeout.saturating_mul(2).max(30))))
+        .timeout_connect(Some(Duration::from_secs(connect_secs)))
+        .timeout_recv_response(Some(Duration::from_secs(recv_secs)))
         .max_redirects(10)
         .http_status_as_error(false)
+        // ureq 默认每主机只留 3 条空闲连接、总共 10 条、15 秒过期：16 段下载
+        // 段完成/暂停恢复/重试成波时多出的连接被关掉，下次重走 TCP+TLS 握手。
+        // 放宽到每主机 32、总 64、60 秒，空闲连接只占少量缓冲内存。
+        .max_idle_connections(64)
+        .max_idle_connections_per_host(32)
+        .max_idle_age(Duration::from_secs(60))
+        .ip_family(family.ip_family())
         .tls_config(tls);
     // 必须显式设置（含 None）：ureq 默认自己读环境变量代理，
     // 不显式关掉的话 localhost/NO_PROXY 豁免会被它绕回去。
     builder = builder.proxy(
         if proxy_url.is_empty() { None } else { ureq::Proxy::new(&proxy_url).ok() });
     let ag: ureq::Agent = builder.build().into();
-    guard.push((proxy_url, timeout, ag.clone()));
-    if guard.len() > 4 {
+    guard.push((proxy_url, connect_secs, recv_secs, family.cache_key(), ag.clone()));
+    if guard.len() > 12 {
         guard.remove(0);
     }
     ag
+}
+
+/// 连接层错误（重置/拒绝/不可达/断管）：换 IP 族重试可能成功。
+/// 根源：开着 VPN（TUN）时 DNS 常先给 IPv6 或 fake-ip 地址，隧道不支持该族时
+/// 连接被直接 RST；ureq 内部只对 refused/unreachable 换下一个地址，
+/// ConnectionReset 直接放弃、永不试 IPv4，浏览器靠 Happy Eyeballs 掩盖了这点。
+fn is_conn_layer_error(e: &ureq::Error) -> bool {
+    match e {
+        ureq::Error::Io(io) => matches!(io.kind(),
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::NetworkDown
+            | std::io::ErrorKind::AddrNotAvailable
+            | std::io::ErrorKind::UnexpectedEof),
+        _ => false,
+    }
+}
+/// 每个域名上次连通的 IP 族：开着 VPN 时 Any 常先撞重置再回退 IPv4，
+/// 不记住的话探测 HEAD、Range、每段下载都要重复撞一次。记住后下次直接
+/// 用能通的那族，撞错了仍按顺序回退其余族并更新记忆（VPN 开关后自愈）。
+fn family_memory() -> &'static Mutex<std::collections::HashMap<String, ConnFamily>> {
+    static MEM: OnceLock<Mutex<std::collections::HashMap<String, ConnFamily>>> = OnceLock::new();
+    MEM.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+fn family_order(remembered: Option<ConnFamily>) -> Vec<ConnFamily> {
+    let mut order = Vec::with_capacity(3);
+    if let Some(f) = remembered {
+        order.push(f);
+    }
+    for f in [ConnFamily::Any, ConnFamily::V4, ConnFamily::V6] {
+        if !order.contains(&f) {
+            order.push(f);
+        }
+    }
+    order
+}
+/// 发请求并在连接层错误时换 IP 族重试：记住的族优先，其余 Any → IPv4 → IPv6。
+/// 每次换族都用独立 Agent（独立连接池），顺带避开 VPN 开关后池里死连接。
+/// 非连接层错误（状态码、协议、证书等）不重试，原样返回。
+fn call_with_family_fallback<T>(url: &str, make: impl FnMut(ureq::Agent) -> Result<T, ureq::Error>) -> Result<T, ureq::Error> {
+    call_with_family_fallback_timed(url, None, make)
+}
+/// 同上，但可给探测封顶超时（连接/等响应头），不让慢服务器把探测拖到几十秒。
+fn call_with_family_fallback_timed<T>(url: &str, timeouts: Option<(u64, u64)>, mut make: impl FnMut(ureq::Agent) -> Result<T, ureq::Error>) -> Result<T, ureq::Error> {
+    let host = host_of(url);
+    let remembered = host.as_ref().and_then(|h| family_memory().lock().unwrap().get(h).copied());
+    let mut last_err: Option<ureq::Error> = None;
+    for family in family_order(remembered) {
+        let ag = match timeouts {
+            Some((connect, recv)) => agent_for_url_family_timeouts(url, family, connect, recv),
+            None => agent_for_url_family(url, family),
+        };
+        match make(ag) {
+            Ok(v) => {
+                if let Some(h) = &host {
+                    let mut mem = family_memory().lock().unwrap();
+                    if mem.len() > 256 {
+                        mem.clear();
+                    }
+                    mem.insert(h.clone(), family);
+                }
+                return Ok(v);
+            }
+            Err(e) => {
+                if !is_conn_layer_error(&e) {
+                    return Err(e);
+                }
+                eprintln!("[BlankDown] 连接层错误（{e}），换 IP 族重试");
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.expect("at least one attempt"))
 }
 
 /// 带明确超时的 Agent（Tracker 拉取/UA 测速用，不走缓存）：连接超时与总时限都封顶。
@@ -1696,8 +1816,8 @@ fn agent_timed_for_url(connect_secs: u64, global_secs: u64, url: &str) -> ureq::
         .build();
     #[cfg(target_os = "android")]
     let tls = ureq::tls::TlsConfig::builder().build();
-    let cs = current_settings();
-    let (proxy_url, _source) = effective_proxy_for_url(&cs.proxy_url, url);
+    let proxy_manual = app().settings.lock().unwrap().proxy_url.clone();
+    let (proxy_url, _source) = effective_proxy_for_url(&proxy_manual, url);
     let mut builder = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(connect_secs)))
         .timeout_recv_response(Some(Duration::from_secs(global_secs)))
@@ -1879,14 +1999,77 @@ pub fn probe(url: &str, extra_headers: &[(String, String)]) -> Result<Probe, Str
 pub fn probe_head_only(url: &str, extra_headers: &[(String, String)]) -> Result<Probe, String> {
     probe_mode(url, extra_headers, true)
 }
+/// 探测结果缓存（60 秒）：剪贴板 HEAD 探过、恢复路径探过、跳过比大小探过的
+/// 同一链接，紧接着的正式探测直接用结果，不再重复发请求等往返。
+/// conclusive=false 表示只有 HEAD 结果且没确认 Range，正式探测可跳过 HEAD
+/// 直接发 Range 核实。校验器最长旧 60 秒，下载段的 If-Range/响应校验仍会
+/// 兜底检出换版，不靠探测这一份。
+struct CachedProbe {
+    at: Instant,
+    probe: Probe,
+    conclusive: bool,
+}
+fn probe_cache() -> &'static Mutex<std::collections::HashMap<String, CachedProbe>> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, CachedProbe>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+fn probe_cache_key(url: &str, extra: &[(String, String)]) -> String {
+    let mut key = url.to_string();
+    for (k, v) in extra {
+        key.push('\0');
+        key.push_str(k);
+        key.push('=');
+        key.push_str(v);
+    }
+    key
+}
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+fn probe_cached(url: &str, extra: &[(String, String)]) -> Option<(Probe, bool)> {
+    let key = probe_cache_key(url, extra);
+    let mut cache = probe_cache().lock().unwrap();
+    match cache.get(&key) {
+        Some(c) if c.at.elapsed() < PROBE_CACHE_TTL => Some((c.probe.clone(), c.conclusive)),
+        Some(_) => {
+            cache.remove(&key);
+            None
+        }
+        None => None,
+    }
+}
+fn probe_store_cache(url: &str, extra: &[(String, String)], probe: &Probe, conclusive: bool) {
+    let mut cache = probe_cache().lock().unwrap();
+    cache.retain(|_, c| c.at.elapsed() < PROBE_CACHE_TTL);
+    if cache.len() > 64 {
+        cache.clear();
+    }
+    cache.insert(probe_cache_key(url, extra), CachedProbe {
+        at: Instant::now(), probe: probe.clone(), conclusive,
+    });
+}
+/// 探测超时封顶：连接最多 10 秒、等响应头最多 15 秒（用户设置更短时按设置）。
+/// 探测只是补全信息，下载本体已乐观开下，不值得为它等几十秒。
+fn probe_timeouts() -> (u64, u64) {
+    let t = app().settings.lock().unwrap().connect_timeout_secs;
+    (t.min(10), t.saturating_mul(2).clamp(5, 15))
+}
+
 fn probe_mode(url: &str, extra_headers: &[(String, String)], head_only: bool) -> Result<Probe, String> {
+    let mut cached_head: Option<Probe> = None;
+    if let Some((probe, conclusive)) = probe_cached(url, extra_headers) {
+        if conclusive || head_only {
+            return Ok(probe);
+        }
+        cached_head = Some(probe);
+    }
     let settings = current_settings();
     let candidates = settings.ua_candidates(host_of(url).as_deref());
     let mut last_err = String::new();
     for (i, (key, ua)) in candidates.iter().enumerate() {
-        match probe_once(url, extra_headers, ua, head_only) {
+        match probe_once(url, extra_headers, ua, head_only, cached_head.clone()) {
             Ok(p) => {
                 remember_ua_success(url, key);
+                let conclusive = !head_only || (p.total.is_some() && p.range_ok);
+                probe_store_cache(url, extra_headers, &p, conclusive);
                 return Ok(p);
             }
             Err(e) => {
@@ -1904,68 +2087,171 @@ fn probe_mode(url: &str, extra_headers: &[(String, String)], head_only: bool) ->
     Err(last_err)
 }
 
-fn probe_once(url: &str, extra: &[(String, String)], ua: &str, head_only: bool) -> Result<Probe, String> {
-    let ag = agent_for_url(url);
-    // 1) HEAD
-    let mut req = ag.head(url).header("User-Agent", ua).header("Accept-Encoding", "identity");
-    for (k, v) in extra {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    match req.call() {
+enum HeadOutcome {
+    /// 大小和 Range 都确认了，不用再发 Range
+    Conclusive(Probe),
+    /// 有大小但没确认 Range（很多服务器 HEAD 不带 Accept-Ranges 却支持分段）
+    Inconclusive(Probe),
+    Failed(String),
+}
+fn probe_head(url: &str, extra: &[(String, String)], ua: &str) -> HeadOutcome {
+    let result = call_with_family_fallback_timed(url, Some(probe_timeouts()), |ag| {
+        let mut req = ag.head(url).header("User-Agent", ua).header("Accept-Encoding", "identity");
+        for (k, v) in extra {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        req.call()
+    });
+    match result {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            if status < 400 {
-                let h = resp.headers();
-                let total = h.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
-                let range_ok = h
-                    .get("accept-ranges")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|v| v.to_lowercase().contains("bytes"))
-                    .unwrap_or(false);
-                let ct = h.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-                let filename = filename_from(url, h);
-                if total.is_some() || head_only {
-                    let validator = validator_from_response(h);
-                    return Ok(Probe { total, range_ok, filename, content_type: ct, status, final_url: url.to_string(), validator });
-                }
-            } else if head_only {
-                return Err(format!("服务器返回 {status}，链接可能已失效或需要登录。"));
+            if status >= 400 {
+                return HeadOutcome::Failed(format!("服务器返回 {status}，链接可能已失效或需要登录。"));
+            }
+            let h = resp.headers();
+            let total = h.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+            let range_ok = h
+                .get("accept-ranges")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.to_lowercase().contains("bytes"))
+                .unwrap_or(false);
+            let probe = Probe {
+                total,
+                range_ok,
+                filename: filename_from(url, h),
+                content_type: h.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string(),
+                status,
+                final_url: url.to_string(),
+                validator: validator_from_response(h),
+            };
+            if total.is_some() && range_ok {
+                HeadOutcome::Conclusive(probe)
+            } else {
+                HeadOutcome::Inconclusive(probe)
             }
         }
-        Err(e) => {
-            if head_only {
-                return Err(friendly_http_error(&e));
-            }
+        Err(e) => HeadOutcome::Failed(friendly_http_error(&e)),
+    }
+}
+fn probe_range(url: &str, extra: &[(String, String)], ua: &str) -> Result<Probe, String> {
+    let result = call_with_family_fallback_timed(url, Some(probe_timeouts()), |ag| {
+        let mut req = ag.get(url).header("User-Agent", ua).header("Accept-Encoding", "identity").header("Range", "bytes=0-0");
+        for (k, v) in extra {
+            req = req.header(k.as_str(), v.as_str());
         }
-    }
-    // 2) Range 0-0
-    let mut req = ag.get(url).header("User-Agent", ua).header("Accept-Encoding", "identity").header("Range", "bytes=0-0");
-    for (k, v) in extra {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    let mut resp = req.call().map_err(|e| friendly_http_error(&e))?;
+        req.call()
+    });
+    let mut resp = result.map_err(|e| friendly_http_error(&e))?;
     let status = resp.status().as_u16();
     let h = resp.headers().clone();
     let ct = h.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let filename = filename_from(url, &h);
-    let final_url = url.to_string();
+    let validator = validator_from_response(&h);
     if status == 206 {
         // 校验 Content-Range 真的是从 0 开始，假 206 不当支持分段
         let cr = h.get("content-range").and_then(|v| v.to_str().ok()).and_then(parse_content_range);
         let _ = resp.body_mut().read_to_vec();
-        let validator = validator_from_response(&h);
         return match cr {
-            Some((0, _, total)) => Ok(Probe { total, range_ok: true, filename, content_type: ct, status, final_url, validator }),
-            _ => Ok(Probe { total: None, range_ok: false, filename, content_type: ct, status, final_url, validator }),
+            Some((0, _, total)) => Ok(Probe { total, range_ok: true, filename, content_type: ct, status, final_url: url.to_string(), validator }),
+            _ => Ok(Probe { total: None, range_ok: false, filename, content_type: ct, status, final_url: url.to_string(), validator }),
         };
     }
     if status == 200 {
         let total = h.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
         // 不读 body，避免把整个文件下下来；直接丢弃连接
-        let validator = validator_from_response(&h);
-        return Ok(Probe { total, range_ok: false, filename, content_type: ct, status, final_url, validator });
+        return Ok(Probe { total, range_ok: false, filename, content_type: ct, status, final_url: url.to_string(), validator });
     }
     Err(format!("服务器返回 {status}，链接可能已失效或需要登录。可以复制链接到浏览器确认能下，再手动粘贴添加。"))
+}
+
+/// HEAD 先行（不消耗一次性链接）；HEAD 250ms 还没回来就并行发 Range 竞速，
+/// 谁先给结论用谁，不再串行等两个往返。HEAD 快速返回但没确认 Range 时
+/// 照旧补 Range 核实，失败回落 HEAD 结果，不把能下的链接探死。
+fn probe_once(url: &str, extra: &[(String, String)], ua: &str, head_only: bool, cached_head: Option<Probe>) -> Result<Probe, String> {
+    if let Some(head) = cached_head {
+        return match probe_range(url, extra, ua) {
+            Ok(p) => Ok(p),
+            Err(_) => Ok(head),
+        };
+    }
+    if head_only {
+        return match probe_head(url, extra, ua) {
+            HeadOutcome::Conclusive(p) | HeadOutcome::Inconclusive(p) => Ok(p),
+            HeadOutcome::Failed(e) => Err(e),
+        };
+    }
+    let (head_tx, head_rx) = std::sync::mpsc::channel::<HeadOutcome>();
+    {
+        let (url, extra, ua) = (url.to_string(), extra.to_vec(), ua.to_string());
+        std::thread::spawn(move || {
+            let _ = head_tx.send(probe_head(&url, &extra, &ua));
+        });
+    }
+    let mut head_probe: Option<Probe> = None;
+    let mut head_err: Option<String> = None;
+    match head_rx.recv_timeout(Duration::from_millis(250)) {
+        Ok(HeadOutcome::Conclusive(p)) => return Ok(p),
+        Ok(HeadOutcome::Inconclusive(p)) => head_probe = Some(p),
+        Ok(HeadOutcome::Failed(e)) => head_err = Some(e),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // HEAD 慢：Range 并行竞速，先到先用；落败的请求后台自己收尾
+            let (range_tx, range_rx) = std::sync::mpsc::channel::<Result<Probe, String>>();
+            {
+                let (url, extra, ua) = (url.to_string(), extra.to_vec(), ua.to_string());
+                std::thread::spawn(move || {
+                    let _ = range_tx.send(probe_range(&url, &extra, &ua));
+                });
+            }
+            let mut range_result: Option<Result<Probe, String>> = None;
+            loop {
+                if range_result.is_none() {
+                    match range_rx.recv_timeout(Duration::from_millis(20)) {
+                        Ok(r) => {
+                            if r.is_ok() {
+                                return r;
+                            }
+                            range_result = Some(r);
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            range_result = Some(Err("探测中断".into()));
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+                if head_probe.is_none() && head_err.is_none() {
+                    match head_rx.recv_timeout(Duration::from_millis(20)) {
+                        Ok(HeadOutcome::Conclusive(p)) => return Ok(p),
+                        Ok(HeadOutcome::Inconclusive(p)) => head_probe = Some(p),
+                        Ok(HeadOutcome::Failed(e)) => head_err = Some(e),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            head_err = Some("探测中断".into());
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+                if range_result.is_some() && (head_probe.is_some() || head_err.is_some()) {
+                    break;
+                }
+            }
+            return match (range_result, head_probe) {
+                (Some(Ok(p)), _) => Ok(p),
+                (_, Some(p)) => Ok(p),
+                (Some(Err(e)), None) => Err(e),
+                _ => Err(head_err.unwrap_or_else(|| "探测失败".into())),
+            };
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            head_err = Some("探测中断".into());
+        }
+    }
+    let _ = &head_err; // HEAD 失败原因只作竞速兜底，串行路径以 Range 结果为准
+    match probe_range(url, extra, ua) {
+        Ok(p) => Ok(p),
+        Err(e) => match head_probe {
+            Some(p) => Ok(p),
+            None => Err(e),
+        },
+    }
 }
 
 fn friendly_http_error(e: &ureq::Error) -> String {
@@ -2029,6 +2315,20 @@ pub fn judge_takeover(url: &str, extra: &[(String, String)]) -> (bool, String) {
 fn smart_floor(threads: usize, conn_cap: usize) -> usize {
     let floor = threads.clamp(1, 128).min(8);
     if conn_cap > 0 { floor.min(conn_cap).max(1) } else { floor }
+}
+/// 本次运行初始放行 worker 数：smart 直接按保底起步（旧版自动模式先放 4、
+/// 等 800ms 采样才托回保底 8，起步爬坡白慢一截；保底本来就是平台期下限，
+/// 提前 800ms 到保底不增加稳态并发，429/503 仍由 conn_cap 与采样压制）。
+/// max/fixed 铺满上限（fixed 实际派工再按段数收）。
+fn initial_allowed_workers(segment_mode: &str, cap: usize) -> usize {
+    if segment_mode == "smart" { smart_floor(cap, 0) } else { cap.max(1) }
+}
+/// smart 模式 worker 是否该回收退出：调度派 allowed+1 个（含 1 个备用
+/// 偷段/救援位，下标 allowed），所以下标 > allowed 才退出。
+/// 旧版写 >= allowed，备用位一进场就退出、调度每 150ms 反复重生它，
+/// 慢段救援/尾部抢占实际上一直没有备用连接可用。
+fn smart_worker_should_exit(index: usize, allowed: usize) -> bool {
+    index > allowed.max(1)
 }
 /// 智能模式每轮采样后的放行数：涨速往上限爬；平台期/掉速回收不低于保底；
 /// 连续重试报错可临时降到保底以下，错误一消失（哪怕只是平台期）立刻托回保底。
@@ -2126,7 +2426,21 @@ fn save_sidecar(task: &HttpTask) {
             validator_value: validator.as_ref().map(|v| v.value.clone()),
             validator_is_etag: validator.as_ref().map(|v| v.is_etag).unwrap_or(false) };
         if let Ok(t) = serde_json::to_string(&sc) {
-            let _ = atomic_write(&task.sidecar_file(&path), &t);
+            // 内容没变不写：重试停滞/等连接时 saver 每 2 秒照样 fsync 是白耗闪存。
+            // 按 sidecar 路径记上次文本；完成删 sidecar 前 saver 已停，不会误跳过重建。
+            static LAST: OnceLock<Mutex<std::collections::HashMap<String, String>>> = OnceLock::new();
+            let file = task.sidecar_file(&path);
+            let key = file.to_string_lossy().into_owned();
+            let mut last = LAST.get_or_init(|| Mutex::new(std::collections::HashMap::new())).lock().unwrap();
+            if last.get(&key).map(|v| v.as_str()) == Some(t.as_str()) && file.exists() {
+                return;
+            }
+            if atomic_write(&file, &t).is_ok() {
+                if last.len() > 128 {
+                    last.clear();
+                }
+                last.insert(key, t);
+            }
         }
     }
 }
@@ -2438,7 +2752,7 @@ fn run_http(task: &Arc<HttpTask>) {
     // 本次运行的分段模式/连接上限快照（详情页下发真实值）
     *task.segment_mode.lock().unwrap() = settings.segment_mode.clone();
     task.threads_limit.store(effective_cap(&settings), Ordering::SeqCst);
-    let initial_allowed = if settings.segment_mode == "smart" && settings.threads_auto { 4 } else if settings.segment_mode == "smart" { smart_floor(effective_cap(&settings), 0) } else { effective_cap(&settings) };
+    let initial_allowed = initial_allowed_workers(&settings.segment_mode, effective_cap(&settings));
     task.allowed_workers.store(initial_allowed.max(1), Ordering::SeqCst);
     let resumed = task.path.lock().unwrap().is_some()
         && (!task.segments.lock().unwrap().is_empty() || task.downloaded.load(Ordering::SeqCst) > 0);
@@ -2527,10 +2841,17 @@ fn run_http(task: &Arc<HttpTask>) {
     let saver_task = task.clone();
     let saver_stop2 = saver_stop.clone();
     let saver = std::thread::spawn(move || {
+        // 100ms 切片睡、满 2 秒落一次盘：旧版一觉睡满 2 秒，收尾 join 时
+        // 完成/暂停判定平均白等 1 秒（最长 2 秒）才往下走。
+        let mut since_save = Duration::ZERO;
         while !saver_stop2.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_secs(2));
-            if saver_task.range_mode.load(Ordering::SeqCst) && !saver_stop2.load(Ordering::SeqCst) {
-                save_sidecar(&saver_task);
+            std::thread::sleep(Duration::from_millis(100));
+            since_save += Duration::from_millis(100);
+            if since_save >= Duration::from_secs(2) {
+                since_save = Duration::ZERO;
+                if saver_task.range_mode.load(Ordering::SeqCst) && !saver_stop2.load(Ordering::SeqCst) {
+                    save_sidecar(&saver_task);
+                }
             }
         }
     });
@@ -2622,7 +2943,9 @@ fn run_http(task: &Arc<HttpTask>) {
         if !alive {
             break;
         }
-        std::thread::sleep(Duration::from_millis(150));
+        // 50ms 一轮：探测切段/放行涨连接后新 worker 最多晚 50ms 进场
+        // （旧 150ms 起步多等一截）；每轮只是扫段表原子量，开销可忽略。
+        std::thread::sleep(Duration::from_millis(50));
     }
     for slot in slots.iter_mut() {
         if let Some(h) = slot.take() {
@@ -3154,10 +3477,10 @@ fn http_worker(task: &Arc<HttpTask>, part: &Path, index: usize) {
         if cc > 0 && index >= cc {
             return;
         }
-        // 智能模式回收：超出当前放行数的 worker 下完手头段后退出
+        // 智能模式回收：超出放行数+备用位的 worker 下完手头段后退出
         if task.segment_mode.lock().unwrap().as_str() == "smart"
             && task.range_mode.load(Ordering::SeqCst)
-            && index >= task.allowed_workers.load(Ordering::SeqCst).max(1) {
+            && smart_worker_should_exit(index, task.allowed_workers.load(Ordering::SeqCst)) {
             return;
         }
         let seg = match claim_segment(task, index) {
@@ -3169,7 +3492,9 @@ fn http_worker(task: &Arc<HttpTask>, part: &Path, index: usize) {
                 if all_done {
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(200));
+                // 空闲 worker 100ms 轮询认领：慢段救援/尾部抢占条件一成立
+                // 最多晚 100ms 接手（旧 200ms）；认领扫描是段表原子量，开销小。
+                std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
         };
@@ -3203,10 +3528,30 @@ fn http_worker(task: &Arc<HttpTask>, part: &Path, index: usize) {
 fn retry_delay_secs(interval_secs: u64, attempt: u32) -> u64 {
     interval_secs.saturating_mul(attempt as u64).min(60)
 }
+/// 重试抖动（0–400ms）：断网/服务器抖动时多条连接同刻失败、按同间隔
+/// 同刻重试会一波波齐步锤服务器；按段起点+次数错开，间隔设 0 时不加
+/// （用户明确要立刻重试就立刻）。纯函数便于测试，不引入随机源。
+fn retry_jitter_ms(seed: u64, attempt: u32) -> u64 {
+    let mut x = seed ^ (attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 29;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 32;
+    x % 401
+}
+/// 解析 Retry-After（只认秒数形式，HTTP 日期形式忽略走常规退避），封顶 60 秒
+/// 与段重试封顶一致，防服务器给个天文数字把任务挂死。
+fn retry_after_secs(headers: &ureq::http::HeaderMap) -> Option<u64> {
+    headers.get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.min(60))
+}
 /// 可打断的重试等待：暂停/取消/降级单连接时立刻醒，不干等退避睡满。
-fn retry_sleep_task(task: &HttpTask, attempt: u32) {
-    let secs = retry_delay_secs(current_settings().retry_interval_secs, attempt);
-    let deadline = Instant::now() + Duration::from_secs(secs);
+fn retry_sleep_task(task: &HttpTask, attempt: u32, jitter_seed: u64) {
+    let interval = app().settings.lock().unwrap().retry_interval_secs;
+    let secs = retry_delay_secs(interval, attempt);
+    let jitter = if secs > 0 { retry_jitter_ms(jitter_seed, attempt) } else { 0 };
+    let deadline = Instant::now() + Duration::from_secs(secs) + Duration::from_millis(jitter);
     while Instant::now() < deadline {
         if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst)
             || task.range_downgrade_pending.load(Ordering::SeqCst)
@@ -3265,6 +3610,9 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
     let mut forbidden_retries: u32 = 0;   // 403 真拒绝已重试次数，上限 3
     let mut conn_limit_retries: u32 = 0;  // 403 限连接退避次数，不算失败
     let mut last_evict_check = Instant::now();
+    let mut last_note_at: Option<Instant> = None; // 逐块记账节流（见写盘处）
+    // 429/503 的 Retry-After：本轮失败按服务器给的间隔等，不按常规退避抢跑
+    let mut retry_after: Option<u64> = None;
     macro_rules! fail_or_retry {
         ($msg:expr) => {{
             attempt += 1;
@@ -3279,7 +3627,10 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                 return false;
             }
             *task.error.lock().unwrap() = Some(format!("{}，正在自动重试…", $msg));
-            retry_sleep_task(task, attempt);
+            match retry_after.take() {
+                Some(secs) => sleep_interruptible(task, Duration::from_secs(secs)),
+                None => retry_sleep_task(task, attempt, seg.start ^ (worker_index as u64) << 32),
+            }
             continue;
         }};
     }
@@ -3313,35 +3664,33 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
         // 降级单连接后只发普通 GET 顺序下，绝不再发 Range（服务器不认，拼段会坏文件）
         let range_requested = !sequential && (range_mode || pos > 0);
         let (ua_key, ua) = &candidates[ua_idx.min(candidates.len() - 1)];
-        let ag = agent_for_url(&task.url);
-        let mut req = ag.get(&task.url).header("User-Agent", ua.as_str()).header("Accept-Encoding", "identity");
-        let mut sent_if_range = false;
-        if range_requested {
-            if end == u64::MAX {
-                req = req.header("Range", format!("bytes={pos}-"));
-            } else {
-                req = req.header("Range", format!("bytes={}-{}", pos, end - 1));
-            }
-            // 续传校验：还是当初那一版才给这一段，换版就整份发（200）。
-            // 无校验器维持现状靠总长校验，只记一次日志（弱 ETag 从不保存、不会发）。
-            let validator = task.validator.lock().unwrap().clone();
-            match validator {
-                Some(v) => {
-                    req = req.header("If-Range", v.value.as_str());
-                    sent_if_range = true;
-                }
-                None => {
-                    if pos > 0 && !task.no_validator_logged.swap(true, Ordering::SeqCst) {
-                        eprintln!("[BlankDown] 任务 {} 本次续传无校验器（服务器没给强 ETag/Last-Modified），靠总长校验", task.id);
-                    }
-                }
-            }
-        }
-        for (k, v) in &task.headers {
-            req = req.header(k.as_str(), v.as_str());
+        // 续传校验：还是当初那一版才给这一段，换版就整份发（200）。
+        // 无校验器维持现状靠总长校验，只记一次日志（弱 ETag 从不保存、不会发）。
+        let validator = if range_requested { task.validator.lock().unwrap().clone() } else { None };
+        let sent_if_range = validator.is_some();
+        if range_requested && validator.is_none() && pos > 0 && !task.no_validator_logged.swap(true, Ordering::SeqCst) {
+            eprintln!("[BlankDown] 任务 {} 本次续传无校验器（服务器没给强 ETag/Last-Modified），靠总长校验", task.id);
         }
         seg.reset_rate_window(); // 新连接单独测速，慢连接剔除只看这条连接
-        let resp = match req.call() {
+        // 连接被重置（VPN TUN 常见）时换 IP 族重试，不再原地反复撞同一地址
+        let call_result = call_with_family_fallback(&task.url, |ag| {
+            let mut req = ag.get(&task.url).header("User-Agent", ua.as_str()).header("Accept-Encoding", "identity");
+            if range_requested {
+                if end == u64::MAX {
+                    req = req.header("Range", format!("bytes={pos}-"));
+                } else {
+                    req = req.header("Range", format!("bytes={}-{}", pos, end - 1));
+                }
+                if let Some(v) = &validator {
+                    req = req.header("If-Range", v.value.as_str());
+                }
+            }
+            for (k, v) in &task.headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            req.call()
+        });
+        let resp = match call_result {
             Ok(r) => r,
             Err(e) => {
                 fail_or_retry!(friendly_http_error(&e));
@@ -3409,7 +3758,7 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                 return false;
             }
             *task.error.lock().unwrap() = Some("服务器返回 403，正在自动重试…".into());
-            retry_sleep_task(task, forbidden_retries);
+            retry_sleep_task(task, forbidden_retries, seg.start ^ (worker_index as u64) << 32);
             continue;
         }
         if status >= 400 {
@@ -3426,6 +3775,8 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                 task.conn_cap.store(if prev == 0 { halved } else { prev.min(halved) }, Ordering::SeqCst);
                 task.allowed_workers.store(halved, Ordering::SeqCst);
                 note_host_conn_cap(&task.url, halved);
+                // 服务器明说了等多久就等多久（封顶 60 秒），别按 1 秒退避抢跑再撞限流
+                retry_after = retry_after_secs(&headers);
             }
             fail_or_retry!(format!("服务器返回 {status}，重试仍失败。链接可能过期，可复制链接手动重新添加"));
         }
@@ -3625,11 +3976,18 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                             task.downloaded.fetch_add(counted, Ordering::SeqCst);
                         }
                     }
-                    seg.note_bytes();
+                    // 测速采样/进度红字节流到 100ms：旧版每块（TLS 小包时
+                    // 一秒几千块）都锁四把互斥锁算窗口速率，纯抢 CPU。
+                    // 救援/剔除判据看 4–10 秒窗口、403 判据看 3 秒，
+                    // 100ms 粒度绰绰有余；记账锁（防重叠段重复计数）不节流。
+                    if last_note_at.map(|t| t.elapsed() >= Duration::from_millis(100)).unwrap_or(true) {
+                        last_note_at = Some(Instant::now());
+                        seg.note_bytes();
+                        note_progress(task); // 收到数据清红字
+                    }
                     received += want as u64;
                     attempt = 0; // 有进展清连续失败，总失败不清
                     forbidden_retries = 0;
-                    note_progress(task); // 收到数据清红字
                     rate_limit_task(task, want as u64);
                     if seg.remaining() == 0 {
                         task.clear_error();
@@ -4339,8 +4697,9 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     }
     Err(last_err)
 }
-fn fetch_bytes_once(ag: &ureq::Agent, url: &str, ua: &str) -> Result<Vec<u8>, String> {
-    let resp = ag.get(url).header("User-Agent", ua).call().map_err(|e| friendly_http_error(&e))?;
+fn fetch_bytes_once(_ag: &ureq::Agent, url: &str, ua: &str) -> Result<Vec<u8>, String> {
+    let resp = call_with_family_fallback(url, |ag| ag.get(url).header("User-Agent", ua).call())
+        .map_err(|e| friendly_http_error(&e))?;
     if resp.status().as_u16() >= 400 {
         return Err(format!("服务器返回 {}，种子文件下载失败。", resp.status().as_u16()));
     }
@@ -5101,7 +5460,13 @@ fn delete_task_opts(id: u64, delete_file: bool) {
     promote_queued();
 }
 
+#[cfg(test)]
 fn task_json(entry: &TaskEntry) -> serde_json::Value {
+    task_json_with(entry, &current_settings())
+}
+/// settings 由调用方整表克隆一次传入：界面 350ms 轮询整表时，
+/// 旧版每个任务克隆 2–3 份完整 Settings（分类表/站点记忆全套）。
+fn task_json_with(entry: &TaskEntry, settings: &Settings) -> serde_json::Value {
     match &entry.kind {
         TaskKind::Http(t) => {
             let downloaded = t.downloaded.load(Ordering::SeqCst);
@@ -5155,17 +5520,17 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
                 "active": sg.active.load(Ordering::SeqCst),
             })).collect();
             let category = if stored_category.is_empty() {
-                current_settings().match_category(&name).name
+                settings.match_category(&name).name
             } else { stored_category };
             let segment_mode = if matches!(state, TaskState::Downloading | TaskState::Probing) {
                 t.segment_mode.lock().unwrap().clone()
             } else {
-                current_settings().segment_mode
+                settings.segment_mode.clone()
             };
             let threads_limit = if matches!(state, TaskState::Downloading | TaskState::Probing) {
                 t.threads_limit.load(Ordering::SeqCst)
             } else {
-                current_settings().threads
+                settings.threads
             };
             serde_json::json!({
                 "id": entry.id, "kind": "http", "url": t.url,
@@ -5233,7 +5598,7 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
             }
             let torrent_category = {
                 let c = t.category.lock().unwrap().clone();
-                if c.is_empty() { current_settings().match_category(&t.name.lock().unwrap()).name } else { c }
+                if c.is_empty() { settings.match_category(&t.name.lock().unwrap()).name } else { c }
             };
             serde_json::json!({
                 "id": entry.id, "kind": "torrent", "url": t.url,
@@ -5264,8 +5629,8 @@ fn task_json(entry: &TaskEntry) -> serde_json::Value {
                 "active_connections": active_peers,
                 "active_segments": 0,
                 "total_segments": 0,
-                "segment_mode": current_settings().segment_mode,
-                "threads_limit": current_settings().threads,
+                "segment_mode": settings.segment_mode.clone(),
+                "threads_limit": settings.threads,
                 "auto_retry_count": t.auto_retry_count.load(Ordering::SeqCst),
                 "next_retry_at": t.next_retry_at.load(Ordering::SeqCst),
                 "bt_listen_port": app().bt_listen_port.load(Ordering::SeqCst),
@@ -5505,7 +5870,10 @@ fn handle_request(mut req: tiny_http::Request) {
             );
         }
         ("GET", "/api/tasks") => {
-            let tasks: Vec<_> = app.tasks.lock().unwrap().iter().map(|t| task_json(t)).collect();
+            // 先克隆任务表与设置再组装：350ms 轮询全程占任务表锁会堵加任务/暂停
+            let entries: Vec<Arc<TaskEntry>> = app.tasks.lock().unwrap().clone();
+            let settings = current_settings();
+            let tasks: Vec<_> = entries.iter().map(|t| task_json_with(t, &settings)).collect();
             let _ = req.respond(json_response(serde_json::json!({ "tasks": tasks })));
         }
         ("POST", "/api/add") => {
@@ -6366,6 +6734,43 @@ mod tests {
         assert_eq!(smart_next_allowed(8, smart_floor(32, 3), 3, false, 200.0, Some(100.0)), 3);
     }
     #[test]
+    fn initial_allowed_and_spare_worker() {
+        // smart 按保底起步（自动上限 16 → 8，不再先放 4 等采样托回）
+        assert_eq!(initial_allowed_workers("smart", 16), 8);
+        assert_eq!(initial_allowed_workers("smart", 4), 4);
+        assert_eq!(initial_allowed_workers("smart", 128), 8);
+        // max/fixed 铺满上限
+        assert_eq!(initial_allowed_workers("max", 16), 16);
+        assert_eq!(initial_allowed_workers("fixed", 16), 16);
+        // 备用位（下标 == allowed）不退出，超出的才回收
+        assert!(!smart_worker_should_exit(0, 8));
+        assert!(!smart_worker_should_exit(8, 8));
+        assert!(smart_worker_should_exit(9, 8));
+        assert!(!smart_worker_should_exit(1, 1));
+        assert!(smart_worker_should_exit(2, 1));
+    }
+    #[test]
+    fn retry_jitter_and_retry_after() {
+        // 抖动有界且不同段错开（同刻失败不齐步重试）
+        for seed in [0u64, 1, 192 * 1024, 6_000_000_000] {
+            for attempt in 1..=5u32 {
+                assert!(retry_jitter_ms(seed, attempt) <= 400);
+            }
+        }
+        let spread: std::collections::HashSet<u64> =
+            (0..16u64).map(|i| retry_jitter_ms(i * 1024 * 1024, 1)).collect();
+        assert!(spread.len() > 8, "16 条连接抖动应基本错开，实际 {} 种", spread.len());
+        // Retry-After：秒数认、封顶 60、日期形式/垃圾值忽略
+        let mut h = ureq::http::HeaderMap::new();
+        h.insert("retry-after", "7".parse().unwrap());
+        assert_eq!(retry_after_secs(&h), Some(7));
+        h.insert("retry-after", "3600".parse().unwrap());
+        assert_eq!(retry_after_secs(&h), Some(60));
+        h.insert("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap());
+        assert_eq!(retry_after_secs(&h), None);
+        assert_eq!(retry_after_secs(&ureq::http::HeaderMap::new()), None);
+    }
+    #[test]
     fn segment_modes_initial_and_plan() {
         let mb = 1024 * 1024;
         // smart：中等文件也能多段，小文件单段
@@ -6743,4 +7148,127 @@ mod tests {
         }
     }
 
+    #[test]
+    fn conn_layer_error_classification() {
+        for kind in [std::io::ErrorKind::ConnectionReset, std::io::ErrorKind::ConnectionRefused,
+                     std::io::ErrorKind::HostUnreachable, std::io::ErrorKind::BrokenPipe] {
+            assert!(is_conn_layer_error(&ureq::Error::Io(std::io::Error::from(kind))), "{kind:?}");
+        }
+        assert!(!is_conn_layer_error(&ureq::Error::StatusCode(403)));
+        assert!(!is_conn_layer_error(&ureq::Error::HostNotFound));
+    }
+
+    #[test]
+    fn family_fallback_retries_after_reset() {
+        // 本地服务：第一条连接直接 RST（模拟 VPN TUN 对某 IP 族重置），
+        // 第二条正常回 HTTP。回退层应换族重试并成功，而不是原地报错。
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            // 第一条：不读请求直接关，接收缓冲有未读数据 -> 内核发 RST
+            if let Ok((stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(stream);
+            }
+            // 第二条：正常响应
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = b"hello-fallback";
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/file.bin");
+        let resp = call_with_family_fallback(&url, |ag| ag.get(&url).call())
+            .expect("reset 后换族重试应成功");
+        assert_eq!(resp.status().as_u16(), 200);
+        let mut text = String::new();
+        resp.into_body().into_reader().read_to_string(&mut text).unwrap();
+        assert_eq!(text, "hello-fallback");
+        let _ = server.join();
+    }
+
+
+    #[test]
+    fn family_order_remembered_first() {
+        assert_eq!(family_order(None), vec![ConnFamily::Any, ConnFamily::V4, ConnFamily::V6]);
+        assert_eq!(family_order(Some(ConnFamily::V4)), vec![ConnFamily::V4, ConnFamily::Any, ConnFamily::V6]);
+        assert_eq!(family_order(Some(ConnFamily::Any)), vec![ConnFamily::Any, ConnFamily::V4, ConnFamily::V6]);
+    }
+
+    /// 本地探测服务：HEAD 延迟 head_delay 且不带 Accept-Ranges（不给结论），
+    /// Range 0-0 立刻回 206。返回 (端口, 请求计数)。
+    fn spawn_probe_server(head_delay: Duration) -> (u16, Arc<AtomicUsize>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count2 = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let count = count2.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if req.starts_with("HEAD") {
+                        std::thread::sleep(head_delay);
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n");
+                    } else {
+                        let _ = stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1000000\r\nContent-Length: 1\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\nX");
+                    }
+                });
+            }
+        });
+        (port, count)
+    }
+
+    #[test]
+    fn probe_hedges_slow_head_with_range() {
+        // HEAD 要 900ms 且不给结论：串行要 900ms+Range 往返，
+        // 竞速应在 250ms 后并行发 Range，远早于 HEAD 返回就拿到结论。
+        let (port, _count) = spawn_probe_server(Duration::from_millis(900));
+        let url = format!("http://127.0.0.1:{port}/hedge-{}.bin", std::process::id());
+        let started = Instant::now();
+        let p = probe(&url, &[]).expect("竞速探测应成功");
+        let elapsed = started.elapsed();
+        assert!(p.range_ok && p.total == Some(1_000_000));
+        assert!(elapsed < Duration::from_millis(700), "竞速探测耗时 {elapsed:?}，应远小于 HEAD 的 900ms");
+    }
+
+    #[test]
+    fn probe_cache_skips_repeat_requests() {
+        // HEAD 快速但不给结论：首次探测 HEAD+Range 两请求；
+        // 60 秒内同链接再探直接用缓存，请求数不再涨。
+        let (port, count) = spawn_probe_server(Duration::ZERO);
+        let url = format!("http://127.0.0.1:{port}/cache-{}.bin", std::process::id());
+        let p1 = probe(&url, &[]).expect("首次探测应成功");
+        assert!(p1.range_ok);
+        let after_first = count.load(Ordering::SeqCst);
+        assert_eq!(after_first, 2, "首次探测应是 HEAD+Range 两请求");
+        let started = Instant::now();
+        let p2 = probe(&url, &[]).expect("缓存探测应成功");
+        assert!(p2.range_ok && p2.total == Some(1_000_000));
+        assert_eq!(count.load(Ordering::SeqCst), after_first, "缓存命中不应再发请求");
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    #[ignore = "外网手动计时：cargo test probe_external_timing -- --ignored --nocapture"]
+    fn probe_external_timing() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let url = "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-releases/24.04/ubuntu-24.04.4-desktop-amd64.iso";
+        for i in 1..=3 {
+            let started = Instant::now();
+            match probe(url, &[]) {
+                Ok(p) => println!("run{i}: {:?} total={:?} range={}", started.elapsed(), p.total, p.range_ok),
+                Err(e) => println!("run{i}: {:?} err={e}", started.elapsed()),
+            }
+        }
+    }
 }
