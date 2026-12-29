@@ -1241,6 +1241,57 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, hasActiveTasks: Boo
             ) { Text("允许通知") }
         }
     }
+    // 功课第 2 件（2026-12-29）通知自检行：权限给了但通知栏还是没有，多半是
+    // 应用级通知或下载进度渠道被用户在系统设置里关了（createNotificationChannel
+    // 再调也打不开，用户设置优先）。自检一眼定位，被关时给直达设置真按钮。
+    val notifyBlocked = remember(tick) {
+        try {
+            DownloadService.ensureChannels(context)
+            val nm = context.getSystemService(android.app.NotificationManager::class.java)
+            val importance = if (Build.VERSION.SDK_INT >= 26) {
+                nm?.getNotificationChannel(DownloadService.CHANNEL_PROGRESS)?.importance
+            } else {
+                null
+            }
+            notificationBlocked(nm?.areNotificationsEnabled() ?: true, importance)
+        } catch (e: Exception) {
+            null
+        }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                when (notifyBlocked) {
+                    NotificationBlocked.APP_DISABLED -> "通知自检：通知被系统关了（应用级）"
+                    NotificationBlocked.CHANNEL_DISABLED -> "通知自检：通知被系统关了（下载进度渠道）"
+                    null -> "通知自检：正常"
+                },
+                color = pal.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                when (notifyBlocked) {
+                    NotificationBlocked.APP_DISABLED ->
+                        "系统里把 BlankDown 的通知整个关了，通知栏什么都看不到。点右边去打开。"
+                    NotificationBlocked.CHANNEL_DISABLED ->
+                        "「下载进度」通知渠道被关了，常驻进度进不了通知栏。点右边直达该渠道设置打开。"
+                    null -> "应用通知和下载进度渠道都没被系统关，通知栏能正常显示。"
+                },
+                color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+        if (notifyBlocked != null) {
+            Button(
+                onClick = {
+                    if (notifyBlocked == NotificationBlocked.CHANNEL_DISABLED) {
+                        openChannelNotificationSettings(context)
+                    } else {
+                        openNotificationSettings(context)
+                    }
+                },
+                shape = RoundedCornerShape(14.dp),
+            ) { Text("去打开") }
+        }
+    }
     SwitchRow(pal, "常驻进度通知", "下载中在通知栏常驻显示总进度和速度；关掉只留系统要求的最低保活通知，完成/失败提醒照常。", settings.notifyProgress) {
         onSettingsChange(settings.copy(notifyProgress = it))
         if (it && hasActiveTasks) DownloadService.ensureRunning(context)
@@ -1471,6 +1522,24 @@ fun openNotificationSettings(context: Context) {
         )
     } catch (e: Exception) {
         openAppDetails(context)
+    }
+}
+
+/** 直达「下载进度」渠道的系统设置（渠道被关时用）；打不开退应用级通知设置。 */
+fun openChannelNotificationSettings(context: Context) {
+    try {
+        if (Build.VERSION.SDK_INT < 26) {
+            openNotificationSettings(context)
+            return
+        }
+        context.startActivity(
+            Intent(AndroidSettings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
+                .putExtra(AndroidSettings.EXTRA_CHANNEL_ID, DownloadService.CHANNEL_PROGRESS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    } catch (e: Exception) {
+        openNotificationSettings(context)
     }
 }
 

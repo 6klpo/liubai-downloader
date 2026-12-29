@@ -75,3 +75,67 @@ Java_com_liubai_downloader_MainActivity_nativeStart 对齐）。
 通知栏真出常驻进度/完成通知、锁屏长下载真续、自动打开/安装真跳、
 保活四按钮真跳、剪贴板同一链接不再重复弹、分段三色观感、
 卡片底色与背景遮挡平衡、暂停图标手感、种子公网。
+
+## 上午功课四件并入（2026-12-29 13:39 用户「做到功课全用上」）
+
+版本仍 0.2.13 / versionCode 17，R8 始终开，未发预发布，这批并进同一版走云端构建。
+
+1. **startForeground 排核心启动前**：`DownloadService.onStartCommand` 第一件事建占位通知
+   并 startForeground（带类型失败退无类型、失败日志保留），挂稳后再
+   `CoreBootstrap.ensureStarted`。防进程被杀后 START_STICKY 拉起时 nativeStart
+   跟约 5 秒死线赛跑被系统杀。
+2. **通知自检行**：设置「系统与后台」通知区加自检行，查 `areNotificationsEnabled()`
+   + `download_progress_v2` 渠道重要性（每 2 秒刷新）；应用级/渠道级被关显示
+   「通知被系统关了」并给直达按钮（渠道级 `ACTION_CHANNEL_NOTIFICATION_SETTINGS`，
+   应用级 `ACTION_APP_NOTIFICATION_SETTINGS`，打不开逐级退）。判定纯逻辑在 GuardLogic。
+3. **onTaskRemoved 拉回**：重写，轮询维护的活跃标记为真时用
+   `setAndAllowWhileIdle` 约 1 秒闹钟拉回前台服务（不用精确闹钟权限、不加新权限）；
+   无活跃不拉。闹钟 PendingIntent 固定一个防叠加，拉回走 ensureRunning，
+   与界面心跳重拉同路不打架。
+4. **自动打开补跳**：跳过必记日志（开关未开/文件不在/设置未加载/多任务只开最后一个）；
+   条件齐但不在前台记「待自动打开」（持久化、只记最后一个），1 分钟内回前台
+   （onResume 或轮询发现已前台）补跳，超时作废记日志；消费先清后跳防双跳；
+   后台期间只靠完成通知动作按钮规矩不变，不静默安装不变。
+
+自测：Kotlin 单测 31/31（新增 GuardLogicTest 10 + 剪贴板 10 + 分段/密钥 11，
+Gradle 测试执行器被本机网络策略拦，改编译后 JUnitCore 手动跑）；
+Rust 单测 40 passed；核心真测本地 Range 服务 2MB 下载完成 SHA-256 一致、
+无 token 401/带 token 200。
+测不了（真机待验）：被杀后服务拉起不崩、通知自检行在真机渠道被关时显示与直达、
+划掉应用后闹钟真拉回（卓易通容器）、下完瞬间切界面回前台真补跳、超时不跳。
+
+## 下午功课并入（2026-12-29 17:01 用户「这版一起做，功课全用上」）
+
+续传校验器（简报 HOMEWORK-20261229-AFTERNOON.md），版本仍 0.2.13 / versionCode 17：
+
+1. **存校验器**：探测（HEAD/Range 0-0）与首段响应读强 ETag 存任务持久化记录
+   （SavedTask validator 字段 + sidecar 同步存），无强 ETag 存 Last-Modified，
+   弱 ETag（W/）绝不用、都无记无校验器维持现状靠总长。已有字节时不补存
+   不同来源的校验器（等于没校验），后续不同强 ETag 是换版证据不默默覆盖。
+2. **If-Range**：带 Range 的请求都带保存的校验器；带 If-Range 回 200 =
+   文件变了（或服务器不认 Range），旧字节全作废整份顺序重下不留前缀；
+   没带 If-Range 回 200 维持降级保留连续前缀。
+3. **响应 ETag 对不上不写盘**：206/200 写盘前过校验器检查，不一致停全部
+   worker 按换版处理（防服务器忽略 If-Range 回 206 新版尾巴拼坏）。
+   总长变化（206 Content-Range 总长/顺序 200 整文件大小对不上）同按换版整份重下。
+4. **只自动重下一次**：换版整份重下 + 任务可见提示「服务器文件已更新，
+   已重新下载」+ 日志；第二次再变停下报错防无限重下烧流量，报错后用户
+   点继续才恢复额度（暂停再继续不清额度）。
+5. 顺带修既有竞态：暂停收尾中点继续时 resume 处理已清 paused，收尾却只看
+   paused 走到完成判定把未下完误报「下载中断」；改先认 resume_pending 重跑。
+
+自测（本地可控 Range 服务 + 真核心二进制，简报 7 条逐条）：
+1. 同大小换内容+换 ETag，暂停后继续 → 整份重下，哈希=新版，提示在，If-Range 已发。PASS
+2. 服务器忽略 If-Range 回 206 新版尾巴（带新 ETag）→ 拦下不写盘整份重下，哈希=新版。PASS
+3. ETag 不变续传 → 带 If-Range 206 续上，续传后服务端发出约 2.98MB（未整份重下），无换版提示。PASS
+4. 弱 ETag → 不发 If-Range，行为同现状，下完哈希一致。PASS
+5. 无 ETag 有 Last-Modified → 日期版 If-Range，换版整份重下哈希=新版
+   （同秒换文件查不出是已知局限）。PASS
+6. 多段下载中途换版 → 停全部 worker 整份重下一次+提示；重下中暂停再换
+   第二次继续 → 停下报错「服务器文件又更新了」，不无限重下。PASS
+7. 重启核心后恢复任务续传 → 校验器从持久化记录回来（tasks.json 含
+   validator_value），同大小换版仍拦下整份重下哈希=新版。PASS
+单测：Rust 42 passed（新增校验器判定 2 条）；Kotlin 31/31；
+:app:compileReleaseKotlin + compileDebugUnitTestKotlin BUILD SUCCESSFUL。
+测不了（真机待验）：真服务器/CDN 的 ETag/If-Range 实际行为、换版提示在
+真机界面显示、顺序重下速度观感。

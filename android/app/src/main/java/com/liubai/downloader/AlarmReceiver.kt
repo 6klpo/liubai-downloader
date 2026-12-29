@@ -24,6 +24,33 @@ class AlarmReceiver : BroadcastReceiver() {
     }
 }
 
+/**
+ * 划掉应用后拉回前台服务（功课第 3 件）：约 1 秒后普通 allow-while-idle 闹钟唤醒，
+ * 不用精确闹钟权限。PendingIntent 固定一个（与定时下载闹钟分开），
+ * 重复划掉只替换触发时间，不叠加多个闹钟；到点走 AlarmReceiver 同一条拉起路，
+ * 服务还活着时 ensureRunning 不重复起轮询，不与界面心跳重拉打架。
+ */
+object TaskRemovedRestart {
+    private const val REQUEST_CODE = 17891
+
+    fun schedule(context: Context) {
+        try {
+            val am = context.getSystemService(AlarmManager::class.java) ?: return
+            val intent = Intent(context, AlarmReceiver::class.java)
+                .setAction("com.liubai.downloader.TASK_REMOVED_RESTART")
+            val pi = PendingIntent.getBroadcast(
+                context, REQUEST_CODE, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            am.setAndAllowWhileIdle(
+                AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 1000L, pi,
+            )
+        } catch (e: Exception) {
+            logLine(context, "划掉拉回闹钟设置失败：${e.javaClass.simpleName} ${e.message ?: ""}")
+        }
+    }
+}
+
 object ScheduleAlarm {
     private const val REQUEST_CODE = 17890
 

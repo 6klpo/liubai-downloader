@@ -46,8 +46,10 @@ class DownloadService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // 服务重启（进程被杀后系统拉起）时核心不在，先拉核心再干活
-        CoreBootstrap.ensureStarted(this)
+        // 功课第 1 件（2026-12-29）：startForeground 必须排在核心启动前面。
+        // startForegroundService 后约 5 秒内没调 startForeground，系统直接杀进程，
+        // catch/stopSelf 都救不了；进程被杀后 START_STICKY 拉起时 nativeStart 最慢，
+        // 恰好跟死线赛跑。占位通知不依赖核心数据，第一件事先挂上，再拉核心。
         ensureChannels(this)
         val notif = buildProgressNotification(this, "BlankDown 正在下载", "准备中…", -1)
         try {
@@ -69,6 +71,8 @@ class DownloadService : Service() {
             }
         }
         logLine(this, "前台服务已启动，常驻通知已挂")
+        // 通知挂稳了再拉核心（服务重启时核心不在，轮询前必须起好）
+        CoreBootstrap.ensureStarted(this)
         if (!running) {
             running = true
             worker = Thread { loop() }.apply { isDaemon = true; start() }
@@ -78,8 +82,27 @@ class DownloadService : Service() {
 
     override fun onDestroy() {
         running = false
+        hasActiveTasks = false
         releaseWakeLock()
         super.onDestroy()
+    }
+
+    /**
+     * 功课第 3 件（2026-12-29）：用户从最近任务划掉应用，很多系统/容器连进程一起清，
+     * 前台服务也保不住。有活跃任务时用短延时普通闹钟（setAndAllowWhileIdle，
+     * 不用精确闹钟权限、不加新权限）约 1 秒后把服务拉回来；没活跃任务不拉，
+     * 划掉就是真退出。闹钟 PendingIntent 固定一个，重复划只替换不叠加；
+     * 拉回走 ensureRunning，服务还活着时 onStartCommand 不重复起轮询线程，
+     * 与界面心跳重拉共用同一条路，不会打架/双拉。
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (shouldRestartAfterTaskRemoved(hasActiveTasks)) {
+            logLine(this, "应用被划掉且有活跃任务，1 秒后闹钟拉回前台服务")
+            TaskRemovedRestart.schedule(this)
+        } else {
+            logLine(this, "应用被划掉且无活跃任务，不拉回服务")
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     /**
@@ -174,6 +197,7 @@ class DownloadService : Service() {
                 val fetchedTasks = CoreApi.fetchTasks()
                 val tasks = fetchedTasks ?: emptyList()
                 val active = tasks.filter { it.active }
+                hasActiveTasks = active.isNotEmpty()
                 val scheduled = ScheduledStore.list(this)
                 // 完成/失败通知：服务侧轮询发出（界面不在前台也不漏），与界面共用去重表
                 // 核心没响应时不碰通知/守护状态表，避免把历史状态误清后补弹
@@ -263,6 +287,7 @@ class DownloadService : Service() {
             try { Thread.sleep(1000) } catch (e: InterruptedException) { break }
         }
         running = false
+        hasActiveTasks = false
         releaseWakeLock()
         try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (e: Exception) { }
         stopSelf()
@@ -314,6 +339,9 @@ class DownloadService : Service() {
 
         /** 服务轮询心跳（同进程）：界面发现心跳过期且有活跃任务就重新拉起服务。 */
         @Volatile var lastLoopAt: Long = 0L
+
+        /** 最近一轮轮询看到的活跃任务状态，onTaskRemoved 据此决定拉不拉回。 */
+        @Volatile var hasActiveTasks: Boolean = false
 
         /** 有活跃任务/守护待办/定时待办时由界面或设置页拉起；重复调用无害。 */
         fun ensureRunning(context: Context) {
@@ -505,20 +533,108 @@ object NotifyStateStore {
                         notifyTaskEvent(context, task, done = false)
                 }
             }
-            // 自动打开/安装：只认状态跃迁、只触发一次、多任务只跳最后一个；
-            // 前台才跳，后台靠通知动作按钮（不硬拉界面、不静默安装）
-            if (settings != null && MainActivity.isForeground) {
-                val eligible = newlyDone.filter { task ->
-                    val f = task.path?.takeIf { it.isNotEmpty() && it != "null" }?.let { java.io.File(it) }
-                    f != null && f.isFile && f.length() > 0 &&
-                        if (f.extension.lowercase() == "apk") settings.autoInstallApk
-                        else settings.autoOpenOnComplete
+            // 自动打开/安装（功课第 4 件）：只认状态跃迁、只触发一次、多任务只跳最后一个；
+            // 前台才跳，后台靠通知动作按钮（不硬拉界面、不静默安装）。
+            // 跳过必记日志写清原因；不在前台但条件齐的记「待自动打开」，
+            // 1 分钟内回前台补跳、超时作废——补「前台但被打断一瞬」的缝，
+            // 不再静默吞掉（旧版去重一消费，回前台也不补，和没触发长得一模一样）。
+            if (settings == null) {
+                if (newlyDone.isNotEmpty()) {
+                    logLine(context, "自动打开跳过：设置未加载，${newlyDone.size} 个刚完成任务未处理")
                 }
-                eligible.lastOrNull()?.let { openTaskFile(context, it, direct = true) }
+            } else {
+                val openNow = mutableListOf<CoreApi.Task>()
+                for (task in newlyDone) {
+                    val f = task.path?.takeIf { it.isNotEmpty() && it != "null" }
+                        ?.let { java.io.File(it) }
+                    val fileOk = f != null && f.isFile && f.length() > 0
+                    val isApk = f?.extension?.lowercase() == "apk" ||
+                        task.name.lowercase().endsWith(".apk")
+                    when (decideAutoOpen(
+                        isApk = isApk,
+                        autoOpenOnComplete = settings.autoOpenOnComplete,
+                        autoInstallApk = settings.autoInstallApk,
+                        fileOk = fileOk,
+                        isForeground = MainActivity.isForeground,
+                    )) {
+                        AutoOpenDecision.OPEN_NOW -> openNow += task
+                        AutoOpenDecision.PENDING -> {
+                            PendingAutoOpenStore.save(context, task)
+                            logLine(
+                                context,
+                                "自动打开待补跳：${task.name} 下完时不在前台，" +
+                                    "1 分钟内回前台补跳，后台先靠通知按钮",
+                            )
+                        }
+                        AutoOpenDecision.SKIP_SWITCH_OFF -> logLine(
+                            context,
+                            "自动打开跳过：${task.name} 对应开关未开" +
+                                if (isApk) "（APK 自动安装）" else "（下完自动打开）",
+                        )
+                        AutoOpenDecision.SKIP_FILE_MISSING -> logLine(
+                            context, "自动打开跳过：${task.name} 文件不在或为空",
+                        )
+                    }
+                }
+                openNow.lastOrNull()?.let { task ->
+                    if (openNow.size > 1) {
+                        logLine(context, "自动打开：${openNow.size} 个同时完成，只打开最后一个 ${task.name}")
+                    }
+                    // 打开动作切主线程：Toast/拉界面在服务轮询线程上不可靠
+                    Handler(Looper.getMainLooper()).post {
+                        openTaskFile(context, task, direct = true)
+                    }
+                }
+                // 之前记的待自动打开：这轮已在前台就顺手补跳（与 onResume 共用消费口防双跳）
+                if (MainActivity.isForeground) PendingAutoOpenStore.consumeAndOpen(context)
             }
         }
         val next = tasks.joinToString(";") { "${it.id}:${it.state}" }
         prefs.edit().putString(KEY, next).putBoolean(KEY_SEEDED, true).apply()
+    }
+}
+
+/**
+ * 待自动打开（功课第 4 件）：下完时不在前台但开关/文件都齐，先记一笔，
+ * 1 分钟内回前台补跳、超时作废并记日志。只记最后一个（多任务同完成与直跳规则一致），
+ * 持久化防进程被杀后回来认不出；消费口 synchronized 先清后跳，防 onResume 与
+ * 轮询两条路双跳。后台期间不跳，完成通知的「打开/安装」按钮照常可用。
+ */
+object PendingAutoOpenStore {
+    private const val KEY_PATH = "pending_auto_open_path"
+    private const val KEY_NAME = "pending_auto_open_name"
+    private const val KEY_EXPIRES = "pending_auto_open_expires"
+
+    @Synchronized
+    fun save(context: Context, task: CoreApi.Task) {
+        val path = task.path?.takeIf { it.isNotEmpty() && it != "null" } ?: return
+        context.getSharedPreferences("blankdown", Context.MODE_PRIVATE).edit()
+            .putString(KEY_PATH, path)
+            .putString(KEY_NAME, task.name)
+            .putLong(KEY_EXPIRES, System.currentTimeMillis() + PENDING_AUTO_OPEN_WINDOW_MS)
+            .apply()
+    }
+
+    /** 回前台时调用：有效期内补跳一次，超时作废记日志；没有待办直接返回。 */
+    @Synchronized
+    fun consumeAndOpen(context: Context) {
+        val prefs = context.getSharedPreferences("blankdown", Context.MODE_PRIVATE)
+        val path = prefs.getString(KEY_PATH, null) ?: return
+        val name = prefs.getString(KEY_NAME, "") ?: ""
+        val expires = prefs.getLong(KEY_EXPIRES, 0L)
+        // 先清再跳：打开的应用切回来触发 onResume 时不会再跳第二次
+        prefs.edit().remove(KEY_PATH).remove(KEY_NAME).remove(KEY_EXPIRES).apply()
+        if (!isPendingAutoOpenValid(System.currentTimeMillis(), expires)) {
+            logLine(context, "待自动打开已超时作废：$name（超过 1 分钟才回前台）")
+            return
+        }
+        val f = java.io.File(path)
+        if (!f.isFile || f.length() == 0L) {
+            logLine(context, "待自动打开补跳失败：$name 文件不在或为空")
+            return
+        }
+        logLine(context, "待自动打开补跳：$name")
+        Handler(Looper.getMainLooper()).post { openFileByPath(context, path, direct = true) }
     }
 }
 

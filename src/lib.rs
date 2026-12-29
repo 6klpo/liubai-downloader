@@ -945,6 +945,49 @@ fn validate_range_response(pos: u64, end: u64, known_total: u64,
         None => Err("206 响应没给 Content-Length，无法校验体长".into()),
     }
 }
+/// HTTP 校验器（RFC 9110）：强 ETag 优先，没有强 ETag 用 Last-Modified 日期退路；
+/// 弱 ETag（W/ 开头）规范明说不能用于 If-Range，绝不采用。
+#[derive(Clone, PartialEq, Debug)]
+pub struct Validator {
+    pub value: String, // If-Range 原文（强 ETag 含引号 / HTTP 日期原文）
+    pub is_etag: bool,
+}
+fn validator_from_headers(etag: Option<&str>, last_modified: Option<&str>) -> Option<Validator> {
+    if let Some(e) = etag.map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        if !e.starts_with("W/") {
+            return Some(Validator { value: e.to_string(), is_etag: true });
+        }
+        // 弱 ETag 不用，落到日期退路
+    }
+    last_modified.map(|v| v.trim()).filter(|v| !v.is_empty())
+        .map(|v| Validator { value: v.to_string(), is_etag: false })
+}
+fn validator_from_response(headers: &ureq::http::HeaderMap) -> Option<Validator> {
+    validator_from_headers(
+        headers.get("etag").and_then(|v| v.to_str().ok()),
+        headers.get("last-modified").and_then(|v| v.to_str().ok()),
+    )
+}
+#[derive(PartialEq, Debug)]
+enum ValidatorDecision {
+    Keep,    // 无新信息或与保存一致
+    Capture, // 还没下到字节，保存这个校验器（与即将写入的字节同源）
+    Changed, // 与保存的不一致：服务器文件已换版，绝不写盘
+}
+/// 校验器判定：同类不一致 = 换版；异类（保存日期、响应强 ETag 等）只在还没字节时
+/// 升级保存，已有字节时不默默覆盖（新校验器可能对应新版字节，覆盖等于没校验）。
+fn decide_validator(saved: Option<&Validator>, observed: Option<&Validator>,
+                    downloaded: u64) -> ValidatorDecision {
+    let Some(obs) = observed else { return ValidatorDecision::Keep };
+    match saved {
+        None => if downloaded == 0 { ValidatorDecision::Capture } else { ValidatorDecision::Keep },
+        Some(sv) if sv.is_etag == obs.is_etag => {
+            if sv.value == obs.value { ValidatorDecision::Keep } else { ValidatorDecision::Changed }
+        }
+        Some(_) => if downloaded == 0 { ValidatorDecision::Capture } else { ValidatorDecision::Keep },
+    }
+}
+
 /// 限速下限钳制：非零限速至少 16KiB/s。librqbit 令牌桶容量小于单块请求（16KiB）时
 /// 请求会被拒、连接直接结束（功课第 2 节的坑）；直链同理避免极小限速假死。
 fn clamp_speed_limit_kbps(kbps: u64) -> u64 {
@@ -998,6 +1041,13 @@ pub struct HttpTask {
     slow_evictions: AtomicUsize,         // 慢连接剔除次数（详情下发，测试证据）
     tail_steals: AtomicUsize,            // 尾部抢占次数（详情下发，测试证据）
     accounting: Mutex<()>,               // 段 done/任务 downloaded 记账锁，防重叠段重复计数
+    // v0.2.13 下午功课：续传校验器（强 ETag/Last-Modified），防同大小换版拼坏文件
+    validator: Mutex<Option<Validator>>, // 与已存字节同源的校验器，持久化随任务记录
+    validator_restarts: AtomicU32,       // 因换版自动整份重下已用次数（只自动一次，手动继续清零）
+    file_changed_pending: AtomicBool,    // 检出换版：停全部 worker 后整份重下（或第二次报错）
+    pending_validator: Mutex<Option<Validator>>, // 换版响应带来的新校验器，重下时才采用
+    pending_total: AtomicU64,            // 换版响应给出的新总长，0=未知
+    no_validator_logged: AtomicBool,     // 「本次续传无校验器」只记一次日志
 }
 impl HttpTask {
     fn part_file(&self, path: &Path) -> PathBuf {
@@ -1295,6 +1345,13 @@ struct SavedTask {
     category: String,
     #[serde(default)]
     part_path: Option<String>, // 直链临时文件实际路径（同名并发唯一化后靠它恢复）
+    // ---- v0.2.13 下午功课：续传校验器（旧任务文件没有 = 无校验器维持现状）----
+    #[serde(default)]
+    validator_value: Option<String>,
+    #[serde(default)]
+    validator_is_etag: bool,
+    #[serde(default)]
+    validator_restarts: u32,
 }
 fn tasks_path() -> PathBuf { data_dir().join("liubai-tasks.json") }
 
@@ -1308,6 +1365,7 @@ fn snapshot_saved_tasks() -> Vec<SavedTask> {
             // v0.2.4 加 part_path 时踩中：加任务卡死在 save_tasks，界面报核心没响应。
             let path = t.path.lock().unwrap().clone();
             let part_path = path.as_ref().map(|p| t.part_file(p).to_string_lossy().into_owned());
+            let validator = t.validator.lock().unwrap().clone();
             SavedTask {
             id: e.id, kind: "http".into(), url: t.url.clone(), headers: t.headers.clone(),
             name: t.name.lock().unwrap().clone(),
@@ -1330,6 +1388,9 @@ fn snapshot_saved_tasks() -> Vec<SavedTask> {
             expected_sha256: t.expected_sha256.lock().unwrap().clone(),
             category: t.category.lock().unwrap().clone(),
             part_path,
+            validator_value: validator.as_ref().map(|v| v.value.clone()),
+            validator_is_etag: validator.as_ref().map(|v| v.is_etag).unwrap_or(false),
+            validator_restarts: t.validator_restarts.load(Ordering::SeqCst),
             }
         }
         TaskKind::Torrent(t) => {
@@ -1358,6 +1419,9 @@ fn snapshot_saved_tasks() -> Vec<SavedTask> {
                 expected_sha256: None,
                 category: t.category.lock().unwrap().clone(),
                 part_path: None,
+                validator_value: None,
+                validator_is_etag: false,
+                validator_restarts: 0,
             }
         }
     }).collect()
@@ -1472,6 +1536,13 @@ fn entry_from_saved(st: SavedTask, id_override: Option<u64>) -> Arc<TaskEntry> {
             slow_evictions: AtomicUsize::new(0),
             tail_steals: AtomicUsize::new(0),
             accounting: Mutex::new(()),
+            validator: Mutex::new(st.validator_value.clone().map(|value| Validator {
+                value, is_etag: st.validator_is_etag })),
+            validator_restarts: AtomicU32::new(st.validator_restarts),
+            file_changed_pending: AtomicBool::new(false),
+            pending_validator: Mutex::new(None),
+            pending_total: AtomicU64::new(0),
+            no_validator_logged: AtomicBool::new(false),
         })) })
     }
 }
@@ -1484,6 +1555,7 @@ pub struct Probe {
     pub content_type: String,
     pub status: u16,
     pub final_url: String,
+    pub validator: Option<Validator>, // 探测响应带的强 ETag/Last-Modified（弱 ETag 已滤掉）
 }
 
 /// 有效代理：手动设置优先；留空读系统代理环境变量（HTTPS_PROXY 等，大小写都认）。
@@ -1853,7 +1925,8 @@ fn probe_once(url: &str, extra: &[(String, String)], ua: &str, head_only: bool) 
                 let ct = h.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                 let filename = filename_from(url, h);
                 if total.is_some() || head_only {
-                    return Ok(Probe { total, range_ok, filename, content_type: ct, status, final_url: url.to_string() });
+                    let validator = validator_from_response(h);
+                    return Ok(Probe { total, range_ok, filename, content_type: ct, status, final_url: url.to_string(), validator });
                 }
             } else if head_only {
                 return Err(format!("服务器返回 {status}，链接可能已失效或需要登录。"));
@@ -1880,15 +1953,17 @@ fn probe_once(url: &str, extra: &[(String, String)], ua: &str, head_only: bool) 
         // 校验 Content-Range 真的是从 0 开始，假 206 不当支持分段
         let cr = h.get("content-range").and_then(|v| v.to_str().ok()).and_then(parse_content_range);
         let _ = resp.body_mut().read_to_vec();
+        let validator = validator_from_response(&h);
         return match cr {
-            Some((0, _, total)) => Ok(Probe { total, range_ok: true, filename, content_type: ct, status, final_url }),
-            _ => Ok(Probe { total: None, range_ok: false, filename, content_type: ct, status, final_url }),
+            Some((0, _, total)) => Ok(Probe { total, range_ok: true, filename, content_type: ct, status, final_url, validator }),
+            _ => Ok(Probe { total: None, range_ok: false, filename, content_type: ct, status, final_url, validator }),
         };
     }
     if status == 200 {
         let total = h.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
         // 不读 body，避免把整个文件下下来；直接丢弃连接
-        return Ok(Probe { total, range_ok: false, filename, content_type: ct, status, final_url });
+        let validator = validator_from_response(&h);
+        return Ok(Probe { total, range_ok: false, filename, content_type: ct, status, final_url, validator });
     }
     Err(format!("服务器返回 {status}，链接可能已失效或需要登录。可以复制链接到浏览器确认能下，再手动粘贴添加。"))
 }
@@ -2029,6 +2104,10 @@ struct Sidecar {
     url: String,
     total: u64,
     segments: Vec<(u64, u64, u64)>, // start, end, done
+    #[serde(default)]
+    validator_value: Option<String>, // 与 .part 已存字节同源的校验器
+    #[serde(default)]
+    validator_is_etag: bool,
 }
 
 fn save_sidecar(task: &HttpTask) {
@@ -2042,7 +2121,10 @@ fn save_sidecar(task: &HttpTask) {
             .filter(|s| !s.duplicate_tail.load(Ordering::SeqCst) || s.tail_settled.load(Ordering::SeqCst))
             .map(|s| (s.start, s.end.load(Ordering::SeqCst), s.done.load(Ordering::SeqCst)))
             .collect();
-        let sc = Sidecar { url: task.url.clone(), total: task.total.load(Ordering::SeqCst), segments: segs };
+        let validator = task.validator.lock().unwrap().clone();
+        let sc = Sidecar { url: task.url.clone(), total: task.total.load(Ordering::SeqCst), segments: segs,
+            validator_value: validator.as_ref().map(|v| v.value.clone()),
+            validator_is_etag: validator.as_ref().map(|v| v.is_etag).unwrap_or(false) };
         if let Ok(t) = serde_json::to_string(&sc) {
             let _ = atomic_write(&task.sidecar_file(&path), &t);
         }
@@ -2127,6 +2209,12 @@ pub fn add_http_opts(url: String, headers: Vec<(String, String)>, opts: AddOptio
         slow_evictions: AtomicUsize::new(0),
         tail_steals: AtomicUsize::new(0),
         accounting: Mutex::new(()),
+        validator: Mutex::new(None),
+        validator_restarts: AtomicU32::new(0),
+        file_changed_pending: AtomicBool::new(false),
+        pending_validator: Mutex::new(None),
+        pending_total: AtomicU64::new(0),
+        no_validator_logged: AtomicBool::new(false),
     });
     app.tasks.lock().unwrap().push(Arc::new(TaskEntry { id, kind: TaskKind::Http(task.clone()) }));
     save_tasks();
@@ -2231,6 +2319,82 @@ fn promote_queued() {
             TaskKind::Torrent(t) => start_torrent(t.clone()),
         }
     }
+}
+
+/// 检出服务器文件换版：记下新校验器/新总长，停全部 worker，
+/// 由调度循环在 worker 停稳后整份重下（只自动一次）或报错。先到者胜，防多 worker 叠加。
+fn signal_file_changed(task: &HttpTask, observed: Option<Validator>, new_total: u64) {
+    if task.file_changed_pending.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    *task.pending_validator.lock().unwrap() = observed;
+    task.pending_total.store(new_total, Ordering::SeqCst);
+    eprintln!("[BlankDown] 任务 {} 检出服务器文件已更新，停全部连接整份重下", task.id);
+}
+
+/// 响应校验器检查（206/200 写盘前必过）：不一致 = 换版，不写盘；
+/// 还没字节时保存（与即将写入的字节同源）。返回 false 表示已检出换版、调用方停手。
+fn check_response_validator(task: &HttpTask, headers: &ureq::http::HeaderMap, new_total: u64) -> bool {
+    let observed = validator_from_response(headers);
+    let decision = {
+        let saved = task.validator.lock().unwrap();
+        decide_validator(saved.as_ref(), observed.as_ref(),
+                         task.downloaded.load(Ordering::SeqCst))
+    };
+    match decision {
+        ValidatorDecision::Keep => true,
+        ValidatorDecision::Capture => {
+            *task.validator.lock().unwrap() = observed;
+            save_tasks(); // 校验器立刻持久化，重启恢复续传仍能拦同大小换版
+            true
+        }
+        ValidatorDecision::Changed => {
+            signal_file_changed(task, observed, new_total);
+            false
+        }
+    }
+}
+
+/// 换版落地：worker 全部停稳后调用。第一次自动整份顺序重下（旧字节全作废、
+/// 不留前缀、新校验器这时才采用）；第二次再变停下报错防无限重下烧流量。
+/// 返回 true 表示已重置可重新派工。
+fn apply_file_change(task: &HttpTask, part: &Path) -> bool {
+    task.file_changed_pending.store(false, Ordering::SeqCst);
+    task.range_downgrade_pending.store(false, Ordering::SeqCst);
+    if task.validator_restarts.load(Ordering::SeqCst) >= 1 {
+        *task.pending_validator.lock().unwrap() = None; // 不采用新校验器，旧字节与旧校验器仍配对
+        task.failed.store(true, Ordering::SeqCst);
+        *task.error.lock().unwrap() = Some(
+            "服务器文件又更新了，已停止下载，避免反复整份重下烧流量。确认链接没问题后点继续可重新下载。".into());
+        eprintln!("[BlankDown] 任务 {} 文件第二次变化，停下报错", task.id);
+        save_tasks();
+        return false;
+    }
+    task.validator_restarts.fetch_add(1, Ordering::SeqCst);
+    *task.validator.lock().unwrap() = task.pending_validator.lock().unwrap().take();
+    let new_total = task.pending_total.swap(0, Ordering::SeqCst);
+    task.total.store(new_total, Ordering::SeqCst);
+    task.sequential_mode.store(true, Ordering::SeqCst); // 整份顺序下：带 If-Range 回 200 也可能是服务器不认 Range，顺序下两种都对
+    task.range_mode.store(false, Ordering::SeqCst);
+    *task.segments.lock().unwrap() = vec![Arc::new(Segment::new(
+        0, if new_total > 0 { new_total } else { u64::MAX }, 0))];
+    task.segments_created.store(1, Ordering::SeqCst);
+    task.downloaded.store(0, Ordering::SeqCst);
+    task.conn_cap.store(1, Ordering::SeqCst);
+    task.allowed_workers.store(1, Ordering::SeqCst);
+    task.clear_error();
+    *task.notice.lock().unwrap() = Some("服务器文件已更新，已重新下载".into());
+    // 旧字节全部作废：截断临时文件，绝不保留旧前缀拼接
+    if let Ok(f) = std::fs::File::create(part) {
+        if new_total > 0 {
+            let _ = f.set_len(new_total);
+        }
+    }
+    if let Some(path) = task.path.lock().unwrap().clone() {
+        let _ = std::fs::remove_file(task.sidecar_file(&path));
+    }
+    save_tasks();
+    true
 }
 
 /// Range 降级落地：所有 worker 已停稳后调用。保留从 0 开始的连续前缀，
@@ -2389,7 +2553,8 @@ fn run_http(task: &Arc<HttpTask>) {
         // 暂停/取消/失败立刻停派工（旧版继续 respawn 立刻退出的 worker，状态迟迟不变）
         if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst)
             || task.failed.load(Ordering::SeqCst)
-            || task.range_downgrade_pending.load(Ordering::SeqCst) {
+            || task.range_downgrade_pending.load(Ordering::SeqCst)
+            || task.file_changed_pending.load(Ordering::SeqCst) {
             break;
         }
         // 所有段都下完就收尾：单连接/降级模式也要判，否则 worker 下完退出后
@@ -2464,6 +2629,19 @@ fn run_http(task: &Arc<HttpTask>) {
             let _ = h.join();
         }
     }
+    // 文件换版：worker 全部停稳后整份重下（只自动一次，第二次报错停下）
+    if task.file_changed_pending.load(Ordering::SeqCst)
+        && !task.paused.load(Ordering::SeqCst)
+        && !task.cancelled.load(Ordering::SeqCst)
+        && !task.failed.load(Ordering::SeqCst) {
+        if apply_file_change(task, &part) {
+            allowed = 1;
+            sample_at = Instant::now();
+            sample_bytes = 0;
+            continue 'manage;
+        }
+        break 'manage;
+    }
     // Range 降级：worker 全部停稳后重置单段顺序下，再重新派工
     if task.range_downgrade_pending.load(Ordering::SeqCst)
         && !task.paused.load(Ordering::SeqCst)
@@ -2483,14 +2661,17 @@ fn run_http(task: &Arc<HttpTask>) {
     if task.cancelled.load(Ordering::SeqCst) {
         return;
     }
+    // 暂停收尾中点继续：resume 处理已把 paused 清掉，所以这里不能只看 paused，
+    // 否则收尾走到完成判定把未下完误报「下载中断」。先认 resume_pending 重跑。
+    if task.resume_pending.swap(false, Ordering::SeqCst)
+        && !task.cancelled.load(Ordering::SeqCst) {
+        task.paused.store(false, Ordering::SeqCst);
+        run_http(task);
+        return;
+    }
     if task.paused.load(Ordering::SeqCst) {
         if task.range_mode.load(Ordering::SeqCst) {
             save_sidecar(task);
-        }
-        if task.resume_pending.swap(false, Ordering::SeqCst) {
-            task.paused.store(false, Ordering::SeqCst);
-            run_http(task);
-            return;
         }
         *task.state.lock().unwrap() = TaskState::Paused;
         return;
@@ -2584,6 +2765,26 @@ fn enrich_from_probe(task: &Arc<HttpTask>, settings: Settings) {
     if task.cancelled.load(Ordering::SeqCst) {
         return;
     }
+    // 探测校验器：还没字节时保存（与即将下的字节同源）；已有保存且不一致是换版证据，
+    // 不默默覆盖，停全部 worker 整份重下。已有字节且没保存时不补存（来源不同等于没校验）。
+    {
+        let decision = {
+            let saved = task.validator.lock().unwrap();
+            decide_validator(saved.as_ref(), p.validator.as_ref(),
+                             task.downloaded.load(Ordering::SeqCst))
+        };
+        match decision {
+            ValidatorDecision::Capture => {
+                *task.validator.lock().unwrap() = p.validator.clone();
+                save_tasks();
+            }
+            ValidatorDecision::Changed => {
+                signal_file_changed(task, p.validator.clone(), p.total.unwrap_or(0));
+                return;
+            }
+            ValidatorDecision::Keep => {}
+        }
+    }
     *task.final_name.lock().unwrap() = Some(p.filename.clone());
     if *task.state.lock().unwrap() == TaskState::Downloading {
         *task.name.lock().unwrap() = p.filename.clone();
@@ -2663,7 +2864,21 @@ fn resume_from_sidecar(task: &Arc<HttpTask>, settings: &Settings, dir: &Path) ->
     if let (Some(total), Some(sidecar_file), Some(part_file)) = (p.total, sidecar_file.clone(), part_file.clone()) {
         if let Some(text) = read_with_bak(&sidecar_file) {
         if let Ok(sc) = serde_json::from_str::<Sidecar>(&text) {
-            if sc.url == task.url && sc.total == total {
+            // sidecar 校验器与 .part 字节同源：先装回任务，再与探测比对
+            let sc_validator = sc.validator_value.clone().map(|value| Validator {
+                value, is_etag: sc.validator_is_etag });
+            if let Some(sv) = &sc_validator {
+                *task.validator.lock().unwrap() = Some(sv.clone());
+            }
+            let validator_changed = decide_validator(
+                sc_validator.as_ref(), p.validator.as_ref(), 1) == ValidatorDecision::Changed;
+            if validator_changed {
+                // 同大小换版：旧 .part 全部作废，下面按新任务整份下，留可见提示
+                *task.validator.lock().unwrap() = p.validator.clone();
+                task.validator_restarts.store(1, Ordering::SeqCst);
+                *task.notice.lock().unwrap() = Some("服务器文件已更新，已重新下载".into());
+                eprintln!("[BlankDown] 任务 {} 恢复时检出服务器文件已更新，整份重下", task.id);
+            } else if sc.url == task.url && sc.total == total {
                 task.total.store(total, Ordering::SeqCst);
                 let segs: Vec<Arc<Segment>> = sc
                     .segments
@@ -2719,8 +2934,9 @@ fn resume_from_sidecar(task: &Arc<HttpTask>, settings: &Settings, dir: &Path) ->
 /// fixed 模式段数固定不切（尾部抢占除外，它不改变段的覆盖范围）。
 /// 最小段：smart 192KB、max 96KB。
 fn claim_segment(task: &HttpTask, worker_index: usize) -> Option<Arc<Segment>> {
-    if task.range_downgrade_pending.load(Ordering::SeqCst) {
-        return None; // 正在降级单连接，别再派新段
+    if task.range_downgrade_pending.load(Ordering::SeqCst)
+        || task.file_changed_pending.load(Ordering::SeqCst) {
+        return None; // 正在降级/换版重下，别再派新段
     }
     let mut segs = task.segments.lock().unwrap();
     for s in segs.iter() {
@@ -2929,8 +3145,9 @@ fn http_worker(task: &Arc<HttpTask>, part: &Path, index: usize) {
         if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst) || task.failed.load(Ordering::SeqCst) {
             return;
         }
-        if task.range_downgrade_pending.load(Ordering::SeqCst) {
-            return; // 降级单连接收尾中，调度循环会重新派工
+        if task.range_downgrade_pending.load(Ordering::SeqCst)
+            || task.file_changed_pending.load(Ordering::SeqCst) {
+            return; // 降级/换版收尾中，调度循环会重新派工
         }
         // 403限连接/429/503 降并发后超出上限的 worker 退出，不抢段空转
         let cc = task.conn_cap.load(Ordering::SeqCst);
@@ -2992,7 +3209,8 @@ fn retry_sleep_task(task: &HttpTask, attempt: u32) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {
         if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst)
-            || task.range_downgrade_pending.load(Ordering::SeqCst) {
+            || task.range_downgrade_pending.load(Ordering::SeqCst)
+            || task.file_changed_pending.load(Ordering::SeqCst) {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -3002,7 +3220,8 @@ fn sleep_interruptible(task: &HttpTask, dur: Duration) {
     let deadline = Instant::now() + dur;
     while Instant::now() < deadline {
         if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst)
-            || task.range_downgrade_pending.load(Ordering::SeqCst) {
+            || task.range_downgrade_pending.load(Ordering::SeqCst)
+            || task.file_changed_pending.load(Ordering::SeqCst) {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -3067,7 +3286,8 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
     loop {
         if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst)
             || seg.cancelled.load(Ordering::SeqCst)
-            || task.range_downgrade_pending.load(Ordering::SeqCst) {
+            || task.range_downgrade_pending.load(Ordering::SeqCst)
+            || task.file_changed_pending.load(Ordering::SeqCst) {
             return true;
         }
         // 429/503/403限连接降并发后，超出上限的 worker 退出（段留给别人认领）
@@ -3095,11 +3315,26 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
         let (ua_key, ua) = &candidates[ua_idx.min(candidates.len() - 1)];
         let ag = agent_for_url(&task.url);
         let mut req = ag.get(&task.url).header("User-Agent", ua.as_str()).header("Accept-Encoding", "identity");
+        let mut sent_if_range = false;
         if range_requested {
             if end == u64::MAX {
                 req = req.header("Range", format!("bytes={pos}-"));
             } else {
                 req = req.header("Range", format!("bytes={}-{}", pos, end - 1));
+            }
+            // 续传校验：还是当初那一版才给这一段，换版就整份发（200）。
+            // 无校验器维持现状靠总长校验，只记一次日志（弱 ETag 从不保存、不会发）。
+            let validator = task.validator.lock().unwrap().clone();
+            match validator {
+                Some(v) => {
+                    req = req.header("If-Range", v.value.as_str());
+                    sent_if_range = true;
+                }
+                None => {
+                    if pos > 0 && !task.no_validator_logged.swap(true, Ordering::SeqCst) {
+                        eprintln!("[BlankDown] 任务 {} 本次续传无校验器（服务器没给强 ETag/Last-Modified），靠总长校验", task.id);
+                    }
+                }
             }
         }
         for (k, v) in &task.headers {
@@ -3199,6 +3434,12 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
         let mut skip_bytes: u64 = 0;
         if status == 206 {
             let cr = headers.get("content-range").and_then(|v| v.to_str().ok()).and_then(parse_content_range);
+            // 第二道防线：服务器忽略 If-Range 照样回 206 新版尾巴时，
+            // 响应强 ETag 与保存不一致就不写盘，停全部 worker 整份重下。
+            let cr_total = cr.and_then(|(_, _, t)| t).unwrap_or(0);
+            if !check_response_validator(task, &headers, cr_total) {
+                return true;
+            }
             match validate_range_response(pos, end, task.total.load(Ordering::SeqCst), cr, content_length) {
                 Ok(total) => {
                     if task.total.load(Ordering::SeqCst) == 0 {
@@ -3206,17 +3447,34 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                     }
                 }
                 Err(why) => {
+                    // 总长变了也是换版证据：整份重下，不再重试拼段
+                    let known = task.total.load(Ordering::SeqCst);
+                    if known > 0 && cr_total > 0 && cr_total != known {
+                        signal_file_changed(task, validator_from_response(&headers), cr_total);
+                        return true;
+                    }
                     fail_or_retry!(format!("服务器返回的分段范围对不上（{why}），已拒绝写盘"));
                 }
             }
         } else if status == 200 {
+            if range_requested && sent_if_range {
+                // 带 If-Range 回 200 = 文件变了（或服务器不认 Range）：
+                // 旧字节全部作废整份从 0 下，绝不保留旧前缀拼接。
+                signal_file_changed(task, validator_from_response(&headers),
+                                    content_length.unwrap_or(0));
+                return true;
+            }
+            // 200 写盘前同样过校验器（顺序续传跳前缀、首段保存校验器都在这里）
+            if !check_response_validator(task, &headers, content_length.unwrap_or(0)) {
+                return true;
+            }
             if range_requested {
                 let total = task.total.load(Ordering::SeqCst);
                 if total > 0 && pos >= total {
                     task.clear_error();
                     return true;
                 }
-                // 降级：通知调度循环停掉所有 worker，重置为单段顺序下（保留连续前缀）
+                // 没带 If-Range 回 200 = 服务器不认 Range：降级单连接保留连续前缀
                 *task.notice.lock().unwrap() = Some(
                     "这个服务器不认分段请求（返回整文件），已自动降级为单连接顺序下载，不会下坏。".into());
                 task.range_downgrade_pending.store(true, Ordering::SeqCst);
@@ -3227,10 +3485,13 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                 let total = task.total.load(Ordering::SeqCst);
                 if let Some(cl) = content_length {
                     if total > 0 && cl != total {
-                        fail_or_retry!(format!("服务器返回整文件大小 {cl} 与已知总长 {total} 不一致，文件可能已变化"));
+                        // 整文件大小变了 = 换版：整份重下不拼前缀
+                        signal_file_changed(task, validator_from_response(&headers), cl);
+                        return true;
                     }
                     if cl < pos {
-                        fail_or_retry!("服务器返回内容比已下部分还短".to_string());
+                        signal_file_changed(task, validator_from_response(&headers), cl);
+                        return true;
                     }
                 }
                 skip_bytes = pos;
@@ -3283,7 +3544,8 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
         loop {
             if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst)
                 || seg.cancelled.load(Ordering::SeqCst)
-                || task.range_downgrade_pending.load(Ordering::SeqCst) {
+                || task.range_downgrade_pending.load(Ordering::SeqCst)
+                || task.file_changed_pending.load(Ordering::SeqCst) {
                 return true;
             }
             let cur_pos = seg.start + seg.done.load(Ordering::SeqCst);
@@ -4570,6 +4832,9 @@ fn resume_task_inner(id: u64, manual: bool) {
                         t.scheduled_at.store(0, Ordering::SeqCst);
                         t.auto_retry_count.store(0, Ordering::SeqCst);
                         t.next_retry_at.store(0, Ordering::SeqCst);
+                        if state == TaskState::Error {
+                            t.validator_restarts.store(0, Ordering::SeqCst); // 报错后用户点继续：换版重下额度恢复（暂停再继续不清）
+                        }
                     }
                     return;
                 }
@@ -4577,6 +4842,9 @@ fn resume_task_inner(id: u64, manual: bool) {
                     t.scheduled_at.store(0, Ordering::SeqCst);
                     t.auto_retry_count.store(0, Ordering::SeqCst);
                     t.next_retry_at.store(0, Ordering::SeqCst);
+                    if state == TaskState::Error {
+                        t.validator_restarts.store(0, Ordering::SeqCst); // 报错后用户点继续：换版重下额度恢复（暂停再继续不清）
+                    }
                 }
                 spawn_http(t.clone());
             }
@@ -5971,6 +6239,7 @@ mod tests {
             hash_sha256: None, auto_retry_count: 2,
             expected_sha256: Some("a".repeat(64)), category: "压缩包".into(),
             part_path: Some("/tmp/x/a.zip.part.7".into()),
+            validator_value: Some("\"v1\"".into()), validator_is_etag: true, validator_restarts: 1,
         }];
         let backup = make_backup(&s, &tasks);
         let (settings, parsed) = parse_backup(&backup).unwrap();
@@ -5978,6 +6247,9 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].speed_limit_kbps, 512);
         assert_eq!(parsed[0].scheduled_at, 9999999999);
+        assert_eq!(parsed[0].validator_value.as_deref(), Some("\"v1\""));
+        assert!(parsed[0].validator_is_etag);
+        assert_eq!(parsed[0].validator_restarts, 1);
         // 外面包一层 {backup, mode} 也认
         let wrapped = serde_json::json!({"backup": backup, "mode": "merge"});
         assert!(parse_backup(&wrapped).is_ok());
@@ -6268,6 +6540,42 @@ mod tests {
     }
 
     #[test]
+    fn validator_strong_weak_and_date_fallback() {
+        // 强 ETag 优先
+        let v = validator_from_headers(Some("\"abc\""), Some("Wed, 21 Oct 2015 07:28:00 GMT")).unwrap();
+        assert!(v.is_etag && v.value == "\"abc\"");
+        // 弱 ETag 不用，落日期退路
+        let v = validator_from_headers(Some("W/\"abc\""), Some("Wed, 21 Oct 2015 07:28:00 GMT")).unwrap();
+        assert!(!v.is_etag);
+        // 只有弱 ETag = 无校验器
+        assert!(validator_from_headers(Some("W/\"abc\""), None).is_none());
+        // 都没有 = 无校验器
+        assert!(validator_from_headers(None, None).is_none());
+        assert!(validator_from_headers(Some("  "), Some("")).is_none());
+    }
+
+    #[test]
+    fn validator_decision_capture_change_keep() {
+        let a = Validator { value: "\"a\"".into(), is_etag: true };
+        let b = Validator { value: "\"b\"".into(), is_etag: true };
+        let d1 = Validator { value: "Wed, 21 Oct 2015 07:28:00 GMT".into(), is_etag: false };
+        let d2 = Validator { value: "Thu, 22 Oct 2015 07:28:00 GMT".into(), is_etag: false };
+        // 没保存、没字节 -> 保存；已有字节不补存（来源不同）
+        assert_eq!(decide_validator(None, Some(&a), 0), ValidatorDecision::Capture);
+        assert_eq!(decide_validator(None, Some(&a), 100), ValidatorDecision::Keep);
+        // 同类一致 Keep，不一致 Changed（强 ETag 与日期都算）
+        assert_eq!(decide_validator(Some(&a), Some(&a), 100), ValidatorDecision::Keep);
+        assert_eq!(decide_validator(Some(&a), Some(&b), 100), ValidatorDecision::Changed);
+        assert_eq!(decide_validator(Some(&d1), Some(&d2), 100), ValidatorDecision::Changed);
+        // 异类：没字节可升级保存，已有字节不默默覆盖也不误报换版
+        assert_eq!(decide_validator(Some(&d1), Some(&a), 0), ValidatorDecision::Capture);
+        assert_eq!(decide_validator(Some(&d1), Some(&a), 100), ValidatorDecision::Keep);
+        assert_eq!(decide_validator(Some(&a), Some(&d1), 100), ValidatorDecision::Keep);
+        // 响应没校验器 -> Keep（维持现状）
+        assert_eq!(decide_validator(Some(&a), None, 100), ValidatorDecision::Keep);
+    }
+
+    #[test]
     fn cors_origin_and_expected_hash() {
         assert!(allowed_origin(None).is_none());
         assert!(allowed_origin(Some("http://127.0.0.1:17890")).is_some());
@@ -6293,6 +6601,7 @@ mod tests {
             active_ms: 1000, finished_at: 123, save_dir: Some("/tmp/dl".into()),
             speed_limit_kbps: 64, scheduled_at: 0, hash_sha256: None, auto_retry_count: 0,
             expected_sha256: None, category: "其他".into(), part_path: None,
+            validator_value: None, validator_is_etag: false, validator_restarts: 0,
         }];
         let backup = make_backup(&s, &tasks);
         let text = backup.to_string();

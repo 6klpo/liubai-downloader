@@ -1139,6 +1139,11 @@ fun openTaskFile(context: Context, task: CoreApi.Task, direct: Boolean = false) 
         Toast.makeText(context, "还没拿到文件路径，文件在 Download/LiubaiDownloads 里找。", Toast.LENGTH_LONG).show()
         return
     }
+    openFileByPath(context, path, direct)
+}
+
+/** 按路径打开完成文件（待自动打开补跳只有路径没有任务对象，共用同一套打开/安装逻辑）。 */
+fun openFileByPath(context: Context, path: String, direct: Boolean = false) {
     val file = File(path)
     if (!file.exists()) {
         Toast.makeText(context, "文件不在了，可能被移动或删了。原路径：$path", Toast.LENGTH_LONG).show()

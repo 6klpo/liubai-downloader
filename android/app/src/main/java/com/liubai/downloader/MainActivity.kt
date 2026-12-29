@@ -286,6 +286,9 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         isForeground = true
+        // 待自动打开补跳（功课第 4 件）：下完时被打断/不在前台记的那笔，
+        // 1 分钟内回前台在这里补跳，超时作废记日志；消费口防双跳。
+        try { PendingAutoOpenStore.consumeAndOpen(this) } catch (e: Exception) { }
         // 安卓 10+ 只有拿到窗口焦点才能读剪贴板，onResume 时焦点常还没到，
         // 这里只做一件事：若已有焦点就启动轮询；没焦点等 onWindowFocusChanged。
         if (hasWindowFocus()) startClipPolling()
