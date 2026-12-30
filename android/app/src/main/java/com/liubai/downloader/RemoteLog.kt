@@ -2,11 +2,18 @@ package com.liubai.downloader
 
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import kotlin.random.Random
 
 /**
  * 远程日志（v0.2.14，用户拍板默认上传、要大量日志改进）：
@@ -18,58 +25,158 @@ import kotlin.concurrent.thread
  * 「magnet」不记 hash；错误文本里的链接同样抹掉。文件名不上传。
  * 应用里不塞任何可读日志的钥匙：上传端点只收不发，读日志在服务端侧。
  *
- * 通道状态：端点常量 [ENDPOINT] 目前为空占位——Cloudflare 中转还没建
- * （用户尚无 Cloudflare 账号，见 FIXLIST-v0.2.14）。端点为空时只入队
- * 不上传，队列封顶滚动；中转建好后填上地址即开始补传，客户端不用改。
+ * 通道状态：端点常量 [ENDPOINT] 目前为空占位——Cloudflare 中转还没建好。
+ * 端点为空时只入队不上传，队列封顶滚动；中转建好后填上地址即开始补传。
+ *
+ * 上传节奏（2026-12-30 审查清单全修）：攒满 50 条立即发、没满 5 分钟发；
+ * 失败按状态码分开退避并持久化；坏行/毒丸批次丢弃不堵队列；批次带
+ * 内容哈希头 X-Batch-Id 供服务端去重；关开关删队列。
  */
 object RemoteLog {
     /** Cloudflare 中转上传地址（只收日志的 POST 端点）。空 = 未开通，只入队。 */
-    const val ENDPOINT = ""
+    const val ENDPOINT = "https://blankdown-log.liubai2337.workers.dev"
 
     private const val QUEUE_FILE = "remote-log-queue.jsonl"
     private const val MAX_QUEUE_BYTES = 512_000L
     private const val MAX_BATCH = 50
-    private const val MIN_FLUSH_INTERVAL_MS = 60_000L
-    private const val FAIL_BACKOFF_MS = 5 * 60_000L
+    private const val FLUSH_INTERVAL_MS = 5 * 60_000L
+    private const val MERGE_WINDOW_MS = 60_000L
+    private const val PREFS = "remote_log_state"
 
     private val lock = Any()
     @Volatile private var lastFlushAt = 0L
     @Volatile private var nextRetryAt = 0L
+    @Volatile private var failCount = 0
     @Volatile private var flushing = false
+    @Volatile private var stateLoaded = false
+    @Volatile private var queueCount = -1
+    @Volatile private var cachedAppVersion: String? = null
+    @Volatile private var appContextRef: Context? = null
+
+    // 入队写盘走单线程 executor 串行化，调用方（可能主线程）只投递；
+    // 队列设上限，刷屏时丢新日志也不堆积内存。
+    private val writer = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS,
+        ArrayBlockingQueue(256),
+        { r -> Thread(r, "remote-log-writer").apply { isDaemon = true } },
+        ThreadPoolExecutor.DiscardPolicy(),
+    )
+
+    private val handler = Handler(Looper.getMainLooper())
+    @Volatile private var flushScheduled = false
+    private val scheduledFlush = Runnable {
+        flushScheduled = false
+        appContextRef?.let { maybeFlush(it) }
+    }
+
+    // app_log 合并状态：相同 msg 60 秒窗口内只记次数，窗口外/不同 msg 时入队合并条
+    private var mergeMsg: String? = null
+    private var mergeCount = 0
+    private var mergeFirstAt = 0L
+    private val mergeFlush = Runnable { flushMerged() }
 
     fun enabled(context: Context): Boolean {
         UiPrefs.load(context)
         return UiPrefs.remoteLogEnabled
     }
 
-    /** 入队一条事件（已脱敏的字段）。开关关着直接丢弃。 */
-    fun enqueue(context: Context, event: String, fields: Map<String, Any?> = emptyMap()) {
-        if (!enabled(context)) return
-        try {
-            val obj = JSONObject()
-            obj.put("ts", System.currentTimeMillis())
-            obj.put("event", event)
-            obj.put("app", appVersion(context))
-            obj.put("android", Build.VERSION.RELEASE ?: "")
-            obj.put("sdk", Build.VERSION.SDK_INT)
-            obj.put("brand", (Build.BRAND ?: "").lowercase())
-            for ((k, v) in fields) if (v != null) obj.put(k, v)
-            synchronized(lock) {
-                val f = File(context.filesDir, QUEUE_FILE)
-                f.appendText(obj.toString() + "\n")
-                if (f.length() > MAX_QUEUE_BYTES) {
-                    // 封顶滚动：只留最近一半，宁丢旧日志不撑爆存储
-                    val lines = f.readLines()
-                    f.writeText(lines.takeLast(lines.size / 2).joinToString("\n", postfix = "\n"))
-                }
-            }
-            maybeFlush(context)
-        } catch (e: Exception) {
-            // 日志入队失败绝不影响下载
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private fun ensureState(context: Context) {
+        if (stateLoaded) return
+        synchronized(lock) {
+            if (stateLoaded) return
+            val p = prefs(context)
+            lastFlushAt = p.getLong("last_flush_at", 0L)
+            nextRetryAt = p.getLong("next_retry_at", 0L)
+            failCount = p.getInt("fail_count", 0)
+            stateLoaded = true
         }
     }
 
-    /** 任务状态跃迁事件：探测/下载/暂停/完成/失败都记，含分段与速度。 */
+    private fun persistState(context: Context) {
+        prefs(context).edit()
+            .putLong("last_flush_at", lastFlushAt)
+            .putLong("next_retry_at", nextRetryAt)
+            .putInt("fail_count", failCount)
+            .apply()
+    }
+
+    private fun queueFile(context: Context) = File(context.filesDir, QUEUE_FILE)
+
+    /** 当前队列条数（首次从文件数，之后内存维护）。调用方须持 lock 或在 writer 线程。 */
+    private fun countLocked(context: Context): Int {
+        if (queueCount < 0) {
+            val f = queueFile(context)
+            queueCount = if (f.exists()) f.readLines().count { it.isNotBlank() } else 0
+        }
+        return queueCount
+    }
+
+    /** 原子重写队列：写临时文件再 rename，写一半被杀不损坏原队列。须持 lock。 */
+    private fun writeQueueAtomicLocked(context: Context, lines: List<String>) {
+        val f = queueFile(context)
+        if (lines.isEmpty()) {
+            f.delete()
+            queueCount = 0
+            return
+        }
+        val tmp = File(context.filesDir, "$QUEUE_FILE.tmp")
+        tmp.writeText(lines.joinToString("\n", postfix = "\n"))
+        if (!tmp.renameTo(f)) {
+            f.delete()
+            tmp.renameTo(f)
+        }
+        queueCount = lines.size
+    }
+
+    private fun appVersion(context: Context): String {
+        cachedAppVersion?.let { return it }
+        val v = try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
+        } catch (e: Exception) {
+            ""
+        }
+        cachedAppVersion = v
+        return v
+    }
+
+    /** 入队一条事件（已脱敏的字段）。开关关着直接丢弃。写盘异步串行。 */
+    fun enqueue(context: Context, event: String, fields: Map<String, Any?> = emptyMap()) {
+        if (!enabled(context)) return
+        val appContext = context.applicationContext
+        appContextRef = appContext
+        val obj = JSONObject()
+        obj.put("ts", System.currentTimeMillis())
+        obj.put("event", event)
+        obj.put("app", appVersion(appContext))
+        obj.put("android", Build.VERSION.RELEASE ?: "")
+        obj.put("sdk", Build.VERSION.SDK_INT)
+        obj.put("brand", (Build.BRAND ?: "").lowercase())
+        for ((k, v) in fields) if (v != null) obj.put(k, v)
+        val lineText = obj.toString()
+        writer.execute {
+            try {
+                ensureState(appContext)
+                synchronized(lock) {
+                    val f = queueFile(appContext)
+                    f.appendText(lineText + "\n")
+                    if (queueCount >= 0) queueCount++
+                    if (f.length() > MAX_QUEUE_BYTES) {
+                        // 封顶滚动：只留最近一半，宁丢旧日志不撑爆存储（原子重写）
+                        val lines = f.readLines().filter { it.isNotBlank() }
+                        writeQueueAtomicLocked(appContext, lines.takeLast(lines.size / 2))
+                    }
+                }
+                maybeFlush(appContext)
+            } catch (e: Exception) {
+                // 日志入队失败绝不影响下载
+            }
+        }
+    }
+
+    /** 任务状态跃迁事件：探测/下载/暂停/完成/失败都记，含分段与速度。不合并、不限速。 */
     fun taskTransition(context: Context, task: CoreApi.Task, before: String?) {
         enqueue(
             context, "task_state",
@@ -90,82 +197,308 @@ object RemoteLog {
         )
     }
 
-    /** 安卓层运行日志同步一份（logLine 调用，msg 已在那边抹过链接，这里再抹一遍兜底）。 */
+    /**
+     * 安卓层运行日志同步一份（logLine 调用，msg 已在那边抹过链接，这里再抹一遍兜底）。
+     * 相同 msg 在 60 秒窗口内合并计数，窗口外或来不同 msg 时把合并条入队，
+     * 防错误循环刷屏挤掉 task_state 重要事件。
+     */
     fun line(context: Context, msg: String) {
-        enqueue(context, "app_log", mapOf("msg" to RemoteLogLogic.sanitize(msg)))
+        val clean = RemoteLogLogic.sanitize(msg)
+        appContextRef = context.applicationContext
+        val now = System.currentTimeMillis()
+        var toEnqueue: String? = null
+        synchronized(lock) {
+            when {
+                mergeMsg == clean && now - mergeFirstAt < MERGE_WINDOW_MS -> mergeCount++
+                mergeMsg == null -> {
+                    mergeMsg = clean; mergeCount = 1; mergeFirstAt = now
+                    handler.removeCallbacks(mergeFlush)
+                    handler.postDelayed(mergeFlush, MERGE_WINDOW_MS)
+                }
+                else -> {
+                    toEnqueue = mergedTextLocked()
+                    mergeMsg = clean; mergeCount = 1; mergeFirstAt = now
+                    handler.removeCallbacks(mergeFlush)
+                    handler.postDelayed(mergeFlush, MERGE_WINDOW_MS)
+                }
+            }
+        }
+        toEnqueue?.let { enqueue(context, "app_log", mapOf("msg" to it)) }
     }
 
-    private fun appVersion(context: Context): String = try {
-        context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
-    } catch (e: Exception) {
-        ""
+    private fun mergedTextLocked(): String {
+        val m = mergeMsg ?: return ""
+        return if (mergeCount > 1) "$m ×$mergeCount" else m
+    }
+
+    private fun flushMerged() {
+        val ctx = appContextRef ?: return
+        val text: String
+        synchronized(lock) {
+            if (mergeMsg == null) return
+            text = mergedTextLocked()
+            mergeMsg = null; mergeCount = 0
+        }
+        enqueue(ctx, "app_log", mapOf("msg" to text))
+    }
+
+    /** 关开关时删残留队列：文案承诺「关掉立刻停止记录和上传」，旧日志不许日后补传。 */
+    fun clearQueue(context: Context) {
+        val appContext = context.applicationContext
+        handler.removeCallbacks(scheduledFlush)
+        flushScheduled = false
+        handler.removeCallbacks(mergeFlush)
+        synchronized(lock) { mergeMsg = null; mergeCount = 0 }
+        writer.execute {
+            synchronized(lock) {
+                queueFile(appContext).delete()
+                File(appContext.filesDir, "$QUEUE_FILE.tmp").delete()
+                queueCount = 0
+            }
+        }
+    }
+
+    private fun scheduleFlush(context: Context, delayMs: Long) {
+        appContextRef = context.applicationContext
+        if (flushScheduled) return
+        flushScheduled = true
+        handler.postDelayed(scheduledFlush, delayMs.coerceAtLeast(0L))
     }
 
     /**
-     * 尝试上传队列：端点未开通/开关关/限流间隔没到/失败退避中都直接返回。
-     * 一次最多 [MAX_BATCH] 条，服务端 2xx 才从队列删，失败留队列等补传。
+     * 尝试上传队列：攒满 [MAX_BATCH] 条立即发、没满等 5 分钟间隔；
+     * 被间隔/退避挡下时排延时任务到期再发，最后一批不会躺死。
+     * 服务端 2xx 才按内容删队列；400 整批丢弃、413 对半拆重试，
+     * 其余按状态码退避（持久化，进程重启不清零）。
      */
     fun maybeFlush(context: Context) {
         if (ENDPOINT.isEmpty() || flushing || !enabled(context)) return
+        val appContext = context.applicationContext
+        appContextRef = appContext
+        ensureState(appContext)
         val now = System.currentTimeMillis()
-        if (now - lastFlushAt < MIN_FLUSH_INTERVAL_MS || now < nextRetryAt) return
+        val count = synchronized(lock) { countLocked(appContext) }
+        if (count == 0) return
+        val full = count >= MAX_BATCH
+        if (now < nextRetryAt) {
+            scheduleFlush(appContext, nextRetryAt - now)
+            return
+        }
+        if (!full && now - lastFlushAt < FLUSH_INTERVAL_MS) {
+            scheduleFlush(appContext, lastFlushAt + FLUSH_INTERVAL_MS - now)
+            return
+        }
         flushing = true
         lastFlushAt = now
-        val appContext = context.applicationContext
+        persistState(appContext)
         thread(name = "remote-log-flush", isDaemon = true) {
             try {
-                val batch: List<String>
-                synchronized(lock) {
-                    val f = File(appContext.filesDir, QUEUE_FILE)
-                    if (!f.exists()) return@thread
-                    batch = f.readLines().filter { it.isNotBlank() }.take(MAX_BATCH)
-                }
-                if (batch.isEmpty()) return@thread
-                val body = batch.joinToString("\n")
+                flushLoop(appContext)
+            } catch (e: Exception) {
+                // 上传失败绝不影响下载；退避已在 flushLoop 内处理
+            } finally {
+                flushing = false
+            }
+        }
+    }
+
+    private fun flushLoop(context: Context) {
+        var batchSize = MAX_BATCH
+        while (true) {
+            // 取一批：逐行校验，坏行（进程被杀写半行等）直接从队列剔除，不堵队头
+            val batch: List<String>
+            synchronized(lock) {
+                val f = queueFile(context)
+                if (!f.exists()) { queueCount = 0; return }
+                val all = f.readLines().filter { it.isNotBlank() }
+                val valid = all.filter { RemoteLogLogic.isValidJsonLine(it) }
+                if (valid.size != all.size) writeQueueAtomicLocked(context, valid)
+                else queueCount = valid.size
+                if (valid.isEmpty()) return
+                batch = valid.take(batchSize)
+            }
+            val body = batch.joinToString("\n")
+            val code: Int
+            var retryAfter: String? = null
+            try {
                 val conn = URL(ENDPOINT).openConnection() as HttpURLConnection
                 conn.requestMethod = "POST"
                 conn.connectTimeout = 10_000
                 conn.readTimeout = 15_000
                 conn.doOutput = true
                 conn.setRequestProperty("Content-Type", "application/x-ndjson")
+                conn.setRequestProperty("X-Batch-Id", RemoteLogLogic.batchId(body))
                 conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-                val code = conn.responseCode
-                if (code in 200..299) {
-                    synchronized(lock) {
-                        val f = File(appContext.filesDir, QUEUE_FILE)
-                        val rest = f.readLines().filter { it.isNotBlank() }.drop(batch.size)
-                        if (rest.isEmpty()) f.delete()
-                        else f.writeText(rest.joinToString("\n", postfix = "\n"))
-                    }
-                } else {
-                    nextRetryAt = System.currentTimeMillis() + FAIL_BACKOFF_MS
-                }
+                code = conn.responseCode
+                retryAfter = conn.getHeaderField("Retry-After")
                 conn.disconnect()
             } catch (e: Exception) {
-                nextRetryAt = System.currentTimeMillis() + FAIL_BACKOFF_MS
-            } finally {
-                flushing = false
+                applyBackoff(context, RemoteLogLogic.backoffFor(-1, failCount + 1, null))
+                return
+            }
+            when {
+                code in 200..299 -> {
+                    dropBatchPrefix(context, batch)
+                    if (failCount != 0) { failCount = 0; persistState(context) }
+                    val remaining = synchronized(lock) { countLocked(context) }
+                    when {
+                        remaining == 0 -> return
+                        remaining >= MAX_BATCH -> continue // 攒满下一批，接着发
+                        else -> {
+                            scheduleFlush(context, FLUSH_INTERVAL_MS)
+                            return
+                        }
+                    }
+                }
+                code == 400 -> {
+                    // 毒丸批次：服务端判定整批坏，丢弃防永久堵队列
+                    dropBatchPrefix(context, batch)
+                    scheduleFlush(context, FLUSH_INTERVAL_MS)
+                    return
+                }
+                code == 413 -> {
+                    if (batch.size <= 1) {
+                        dropBatchPrefix(context, batch)
+                        scheduleFlush(context, FLUSH_INTERVAL_MS)
+                        return
+                    }
+                    batchSize = (batch.size + 1) / 2
+                    continue
+                }
+                else -> {
+                    applyBackoff(context, RemoteLogLogic.backoffFor(code, failCount + 1, retryAfter))
+                    return
+                }
             }
         }
     }
+
+    /** 按内容删：只删与 batch 前缀逐行相等的部分，上传期间滚动截断也不会误删新日志。 */
+    private fun dropBatchPrefix(context: Context, batch: List<String>) {
+        synchronized(lock) {
+            val f = queueFile(context)
+            if (!f.exists()) { queueCount = 0; return }
+            val all = f.readLines().filter { it.isNotBlank() }
+            var drop = 0
+            while (drop < batch.size && drop < all.size && all[drop] == batch[drop]) drop++
+            writeQueueAtomicLocked(context, all.drop(drop))
+        }
+    }
+
+    private fun applyBackoff(context: Context, delayMs: Long) {
+        failCount++
+        nextRetryAt = System.currentTimeMillis() + delayMs
+        persistState(context)
+        scheduleFlush(context, delayMs)
+    }
 }
 
-/** 纯逻辑（单测覆盖）：域名提取与文本脱敏。 */
+/** 纯逻辑（单测覆盖）：域名提取、文本脱敏、退避计算、批次号、坏行判定。 */
 object RemoteLogLogic {
     private val urlRegex = Regex("""https?://[^\s"'<>]+""")
     private val magnetRegex = Regex("""magnet:\?[^\s"'<>]+""")
     private val hostRegex = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/@?#]*@)?([^/:?#]+)""")
 
-    /** 链接只留域名；磁力/无域名返回协议名，不带路径参数账号。 */
+    // 本地绝对路径（如 /storage/emulated/0/Download/xxx.apk）整段抹掉：
+    // 错误文本和 logLine 里常带路径，路径尾巴就是文件名，违背「文件名不上传」。
+    private val pathRegex = Regex("""(?:/[^\s"'<>:]+)+/?""")
+
+    // 裸文件名（带常见下载扩展名）抹掉，兜底 logLine 里拼进去的任务名。
+    private val fileNameRegex = Regex(
+        """[^\s"'<>/\\]+\.(?:apk|zip|rar|7z|tar|gz|xz|iso|img|bin|exe|msi|dmg|mp4|mkv|avi|mov|mp3|flac|wav|pdf|epub|torrent)(?![a-zA-Z0-9])""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val emailRegex = Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""")
+    private val bareHashRegex = Regex("""\b[0-9a-fA-F]{40}\b""")
+    private val windowsPathRegex = Regex("""[A-Za-z]:\\[^\s"'<>]*""")
+    private val contentUriRegex = Regex("""content://[^\s"'<>]+""")
+
+    /**
+     * 链接只留域名；磁力/无域名返回协议名，不带路径参数账号。
+     * 超过 20 字符且随机-looking 的子域段（带令牌/用户名的签名 CDN 主机名）打码，
+     * 正常镜像子域（mirrors.tuna.tsinghua.edu.cn 这类）原样保留。
+     */
     fun hostOf(url: String): String {
         if (url.startsWith("magnet:", ignoreCase = true)) return "magnet"
         val host = hostRegex.find(url)?.groupValues?.get(1)?.lowercase()
-        return host?.takeIf { it.isNotBlank() } ?: "unknown"
+            ?.takeIf { it.isNotBlank() } ?: return "unknown"
+        val labels = host.split('.')
+        if (labels.size <= 2) return host
+        return labels.mapIndexed { i, label ->
+            if (i < labels.size - 2 && label.length > 20 &&
+                label.any { it.isDigit() } && label.any { it.isLetter() }
+            ) "*" else label
+        }.joinToString(".")
     }
 
-    /** 错误/日志文本脱敏：完整链接换成域名，磁力整段抹掉。 */
+    /** 错误/日志文本脱敏：完整链接换成域名，磁力/路径/文件名/邮箱/裸 hash 等整段抹掉。 */
     fun sanitize(text: String): String = text
         .replace(magnetRegex, "[magnet]")
+        .replace(contentUriRegex, "[content-uri]")
+        .replace(windowsPathRegex, "[路径已隐藏]")
+        .replace(emailRegex, "[邮箱已隐藏]")
+        .replace(bareHashRegex, "[hash已隐藏]")
         .replace(urlRegex) { m -> hostOf(m.value) }
+        .replace(pathRegex, "[路径已隐藏]")
+        .replace(fileNameRegex, "[文件已隐藏]")
         .take(500)
+
+    /** 队列行是否像完整 JSON 对象（防进程被杀写半行的毒丸）。不依赖 org.json，单测可跑。 */
+    fun isValidJsonLine(line: String): Boolean {
+        val s = line.trim()
+        if (s.length < 2 || s.first() != '{' || s.last() != '}') return false
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (c in s) {
+            when {
+                escaped -> escaped = false
+                c == '\\' && inString -> escaped = true
+                c == '"' -> inString = !inString
+                !inString && c == '{' -> depth++
+                !inString && c == '}' -> {
+                    depth--
+                    if (depth < 0) return false
+                }
+            }
+        }
+        return depth == 0 && !inString
+    }
+
+    /** 批次号：body 内容哈希前 16 位十六进制，服务端拼进 KV 键名天然去重。 */
+    fun batchId(body: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(body.toByteArray(Charsets.UTF_8))
+        return digest.take(8).joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * 失败退避（毫秒）：网络错误（code=-1）/5xx 指数退避 5→10→20→40 分钟封顶 1 小时加抖动；
+     * 429 按 Retry-After 封顶 1 小时；503（KV 额度满，按天重置）退避 6 小时；
+     * 404/403（端点配错）退避 24 小时。failCount 为含本次的连续失败次数（从 1 起）。
+     */
+    fun backoffFor(code: Int, failCount: Int, retryAfterHeader: String?): Long {
+        val minute = 60_000L
+        return when (code) {
+            429 -> {
+                val sec = retryAfterHeader?.trim()?.toLongOrNull()
+                if (sec != null && sec > 0) (sec * 1000).coerceAtMost(60 * minute)
+                else exponentialBackoff(failCount)
+            }
+            503 -> 6 * 60 * minute
+            404, 403 -> 24 * 60 * minute
+            else -> exponentialBackoff(failCount)
+        }
+    }
+
+    /** 指数退避基数（不含抖动，单测断言用）：5 分钟起翻倍，封顶 1 小时。 */
+    fun exponentialBaseMs(failCount: Int): Long {
+        val minute = 60_000L
+        val shift = (failCount - 1).coerceIn(0, 10)
+        return (5 * minute shl shift).coerceAtMost(60 * minute)
+    }
+
+    private fun exponentialBackoff(failCount: Int): Long =
+        exponentialBaseMs(failCount) + Random.nextLong(0, 30_000L)
 }

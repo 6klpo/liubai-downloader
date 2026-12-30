@@ -1324,7 +1324,7 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, hasActiveTasks: Boo
     }
     SwitchRow(pal, "远程日志", "默认开：每次下载的关键事件（探测、分段、速度、成功/失败原因）脱敏后上传，用来改进下载。链接只记域名，不记完整地址和账号信息；关掉立刻停止记录和上传。", UiPrefs.remoteLogEnabled) {
         UiPrefs.remoteLogEnabled = it; UiPrefs.save(context)
-        if (it) RemoteLog.maybeFlush(context)
+        if (it) RemoteLog.maybeFlush(context) else RemoteLog.clearQueue(context)
     }
 
 }

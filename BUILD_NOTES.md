@@ -148,3 +148,14 @@
 - 远程日志客户端已做（默认开、脱敏、本地队列），ENDPOINT 空占位只入队不上传，
   通道待 Cloudflare 账号开通后填地址补传。
 - 自测：Rust 49、Kotlin 35、核心矩阵 16/16、assembleRelease 成功。真机待验开魔法下载/通知/锁屏/图标/首次弹窗。
+
+## v0.2.15 备注
+- 远程日志通道开通：Cloudflare Worker blankdown-log + KV blankdown-logs（绑定 LOGS），
+  地址 https://blankdown-log.liubai2337.workers.dev 已填 ENDPOINT。服务端：POST NDJSON、
+  64KB/50 行封顶、字段白名单+再脱敏、IP 限流 30 次/60 秒、一批一键 30 天过期、
+  额度满 503、X-Batch-Id 内容哈希拼键去重。实测 POST 返回 stored 1、去重生效。
+  坑：Worker 代码逐字输入把 batch 打成 bat、expirationTtl 少个 0，POST 1101，
+  查日志定位后修正。workers.dev 国内直连是否通待真机验，不通则开魔法补传。
+- 日志审查 12 条全修（毒丸/删队列竞态/最后一批补发/退避分状态码持久化/批次号/
+  关开关删队列/5 分钟节奏/异步入队/原子写/脱敏补漏/app_log 合并），单测 41/41。
+- 全面测试 2 bug 并入：429 首请求 cap=1 不落盘、远程日志不带文件名。

@@ -3538,6 +3538,15 @@ fn retry_jitter_ms(seed: u64, attempt: u32) -> u64 {
     x ^= x >> 32;
     x % 401
 }
+/// 429/503 后要不要把域名并发上限落盘记 24 小时、记多少。
+/// 任务刚起步只有乐观首连接时 cur=1，减半得 1——那不是服务器给的上限证据，
+/// 只是「还没来得及多开连接」，落盘记 cap=1 会让该域名 24 小时全单连接
+/// （v0.2.14 全面测试实测：首请求 429 后 40MB 文件 26.7 秒 vs 正常 1.7 秒）。
+/// cur<=2 不落盘、不设任务 conn_cap（本任务 allowed 照样减半+Retry-After 退避）；
+/// cur 更大时减半但下限 2，同理不把瞬时低估记成 1。
+fn rate_limit_persist_cap(cur: usize) -> Option<usize> {
+    if cur <= 2 { None } else { Some((cur / 2).max(2)) }
+}
 /// 解析 Retry-After（只认秒数形式，HTTP 日期形式忽略走常规退避），封顶 60 秒
 /// 与段重试封顶一致，防服务器给个天文数字把任务挂死。
 fn retry_after_secs(headers: &ureq::http::HeaderMap) -> Option<u64> {
@@ -3771,10 +3780,14 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                 let cur = task.allowed_workers.load(Ordering::SeqCst)
                     .max(task.active_connections.load(Ordering::SeqCst)).max(1);
                 let halved = (cur / 2).max(1);
-                let prev = task.conn_cap.load(Ordering::SeqCst);
-                task.conn_cap.store(if prev == 0 { halved } else { prev.min(halved) }, Ordering::SeqCst);
                 task.allowed_workers.store(halved, Ordering::SeqCst);
-                note_host_conn_cap(&task.url, halved);
+                // 起步低并发撞 429 不落盘记上限（见 rate_limit_persist_cap），
+                // 否则首请求被限流就把域名记成单连接 24 小时。
+                if let Some(cap) = rate_limit_persist_cap(cur) {
+                    let prev = task.conn_cap.load(Ordering::SeqCst);
+                    task.conn_cap.store(if prev == 0 { cap } else { prev.min(cap) }, Ordering::SeqCst);
+                    note_host_conn_cap(&task.url, cap);
+                }
                 // 服务器明说了等多久就等多久（封顶 60 秒），别按 1 秒退避抢跑再撞限流
                 retry_after = retry_after_secs(&headers);
             }
@@ -6769,6 +6782,13 @@ mod tests {
         h.insert("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap());
         assert_eq!(retry_after_secs(&h), None);
         assert_eq!(retry_after_secs(&ureq::http::HeaderMap::new()), None);
+        // 起步低并发撞 429 不落盘记上限，防首请求限流把域名记成单连接 24 小时
+        assert_eq!(rate_limit_persist_cap(1), None);
+        assert_eq!(rate_limit_persist_cap(2), None);
+        assert_eq!(rate_limit_persist_cap(3), Some(2));
+        assert_eq!(rate_limit_persist_cap(4), Some(2));
+        assert_eq!(rate_limit_persist_cap(9), Some(4));
+        assert_eq!(rate_limit_persist_cap(16), Some(8));
     }
     #[test]
     fn segment_modes_initial_and_plan() {

@@ -642,21 +642,25 @@ object NotifyStateStore {
                                 context,
                                 "自动打开待补跳：${task.name} 下完时不在前台，" +
                                     "1 分钟内回前台补跳，后台先靠通知按钮",
+                                remoteMsg = "自动打开待补跳：下完时不在前台，1 分钟内回前台补跳",
                             )
                         }
                         AutoOpenDecision.SKIP_SWITCH_OFF -> logLine(
                             context,
                             "自动打开跳过：${task.name} 对应开关未开" +
                                 if (isApk) "（APK 自动安装）" else "（下完自动打开）",
+                            remoteMsg = "自动打开跳过：对应开关未开" +
+                                if (isApk) "（APK 自动安装）" else "（下完自动打开）",
                         )
                         AutoOpenDecision.SKIP_FILE_MISSING -> logLine(
                             context, "自动打开跳过：${task.name} 文件不在或为空",
+                            remoteMsg = "自动打开跳过：文件不在或为空",
                         )
                     }
                 }
                 openNow.lastOrNull()?.let { task ->
                     if (openNow.size > 1) {
-                        logLine(context, "自动打开：${openNow.size} 个同时完成，只打开最后一个 ${task.name}")
+                        logLine(context, "自动打开：${openNow.size} 个同时完成，只打开最后一个 ${task.name}", remoteMsg = "自动打开：${openNow.size} 个同时完成，只打开最后一个")
                     }
                     // 打开动作切主线程：Toast/拉界面在服务轮询线程上不可靠
                     Handler(Looper.getMainLooper()).post {
@@ -705,15 +709,15 @@ object PendingAutoOpenStore {
         // 先清再跳：打开的应用切回来触发 onResume 时不会再跳第二次
         prefs.edit().remove(KEY_PATH).remove(KEY_NAME).remove(KEY_EXPIRES).apply()
         if (!isPendingAutoOpenValid(System.currentTimeMillis(), expires)) {
-            logLine(context, "待自动打开已超时作废：$name（超过 1 分钟才回前台）")
+            logLine(context, "待自动打开已超时作废：$name（超过 1 分钟才回前台）", remoteMsg = "待自动打开已超时作废（超过 1 分钟才回前台）")
             return
         }
         val f = java.io.File(path)
         if (!f.isFile || f.length() == 0L) {
-            logLine(context, "待自动打开补跳失败：$name 文件不在或为空")
+            logLine(context, "待自动打开补跳失败：$name 文件不在或为空", remoteMsg = "待自动打开补跳失败：文件不在或为空")
             return
         }
-        logLine(context, "待自动打开补跳：$name")
+        logLine(context, "待自动打开补跳：$name", remoteMsg = "待自动打开补跳")
         Handler(Looper.getMainLooper()).post { openFileByPath(context, path, direct = true) }
     }
 }
@@ -731,8 +735,13 @@ private val logUrlRegex = Regex("https?://[^\\s]+")
 private val logTimeFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
 private val logLock = Any()
 
-/** 简单运行日志（导出日志分享用），只记安卓层事件，滚动保留最近约 200KB。 */
-fun logLine(context: Context, msg: String) {
+/**
+ * 简单运行日志（导出日志分享用），只记安卓层事件，滚动保留最近约 200KB。
+ * [remoteMsg] 是同步给远程日志的版本：msg 里带任务名/文件名时必须传不带名的
+ * 版本（远程日志承诺文件名不上传，v0.2.14 全面测试抓到 logLine 带名漏出）；
+ * 不传则用脱敏后的 msg。
+ */
+fun logLine(context: Context, msg: String, remoteMsg: String? = null) {
     // 多线程（服务/界面/闹钟）同时写日志要串行：旧版无锁，追加和截断
     // 撞上会互相覆盖丢日志；SimpleDateFormat 也不是线程安全的。
     synchronized(logLock) {
@@ -744,7 +753,7 @@ fun logLine(context: Context, msg: String) {
             val f = File(context.filesDir, "blankdown.log")
             val time = logTimeFmt.format(Date())
             f.appendText("[$time] $safe\n")
-            RemoteLog.line(context, safe)
+            RemoteLog.line(context, remoteMsg ?: safe)
             if (f.length() > 200_000) {
                 val tail = f.readText().takeLast(100_000)
                 f.writeText(tail)
@@ -837,7 +846,7 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
     } catch (e: Exception) {
         toastOnMain(context, if (done) "下载完成：${task.name}" else "下载失败：${task.name}")
     }
-    logLine(context, if (done) "下载完成 ${task.name}" else "下载失败 ${task.name} ${task.error ?: ""}")
+    logLine(context, if (done) "下载完成 ${task.name}" else "下载失败 ${task.name} ${task.error ?: ""}", remoteMsg = if (done) "下载完成" else "下载失败 ${task.error ?: ""}")
 }
 
 /** 完成文件媒体扫描：通知系统索引，文件管理器/图库可见；失败静默降级。 */
