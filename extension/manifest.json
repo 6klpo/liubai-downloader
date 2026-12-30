@@ -1,1 +1,0 @@
-{"action":{"default_popup":"popup.html","default_title":"BlankDown 接管"},"background":{"service_worker":"background.js"},"description":"智能接管浏览器下载：先配对，再让下载器探测能不能下，能下才接管，不能下放行给浏览器。","host_permissions":["<all_urls>"],"manifest_version":3,"name":"BlankDown 接管","optional_permissions":["webRequest"],"permissions":["downloads","cookies","storage","contextMenus"],"version":"0.2.0"}
