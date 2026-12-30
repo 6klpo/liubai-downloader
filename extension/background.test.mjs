@@ -12,7 +12,7 @@ function ok(name, cond) {
   console.log("ok -", name);
 }
 
-function makeEnv({ store = {}, fetchImpl }) {
+function makeEnv({ store = {}, fetchImpl, cookiesImpl }) {
   const calls = { pause: [], resume: [], cancel: [], erase: [], fetch: [], badge: [], removed: [] };
   const listeners = {};
   const chrome = {
@@ -42,7 +42,7 @@ function makeEnv({ store = {}, fetchImpl }) {
       create: () => {}, removeAll: (cb) => cb && cb(),
       onClicked: { addListener: (fn) => { listeners.menu = fn; } }
     },
-    cookies: { getAll: async () => [{ name: "sid", value: "abc" }] },
+    cookies: { getAll: cookiesImpl || (async () => [{ name: "sid", value: "abc" }]) },
     downloads: {
       onCreated: { addListener: (fn) => { listeners.created = fn; } },
       onDeterminingFilename: { addListener: (fn) => { listeners.determiningFilename = fn; } },
@@ -242,6 +242,22 @@ const settle = () => new Promise((r) => setTimeout(r, 30));
   await env.listeners.created(item({ byExtensionId: "blankdown-ext-id" }));
   await env.listeners.created(item({ id: 8, incognito: true }));
   ok("byExtensionId 与无痕下载放行", env.calls.pause.length === 0 && env.calls.fetch.length === 0);
+}
+
+// 15. cookies 读取挂住：2 秒超时无 Cookie 继续 probe，不把已暂停下载扣死
+{
+  const env = makeEnv({
+    store: { token: "t" },
+    fetchImpl: async () => json(200, { take: false }),
+    cookiesImpl: () => new Promise(() => {})
+  });
+  await settle();
+  const t0 = Date.now();
+  await env.listeners.created(item());
+  const dt = Date.now() - t0;
+  const body = JSON.parse(env.calls.fetch[0].opts.body);
+  ok(`cookies 挂住 2s 超时放行（实测 ${dt}ms）`,
+    env.calls.resume.length === 1 && dt >= 1900 && dt < 4000 && !body.headers.Cookie);
 }
 
 console.log(`\n全部 ${passed} 项通过`);

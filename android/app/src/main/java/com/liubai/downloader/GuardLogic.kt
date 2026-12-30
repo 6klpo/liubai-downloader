@@ -20,6 +20,13 @@ enum class AutoOpenDecision {
 
     /** 开关开了但文件不在/是空文件：不跳，记日志。 */
     SKIP_FILE_MISSING,
+
+    /** 给了期望哈希但还没算完（核心异步算）：先不跳，等哈希结果出来再判，
+     *  不能赶在校验前把 APK 拉进安装器（哈希门禁 P0-10 真接线）。 */
+    SKIP_HASH_PENDING,
+
+    /** 期望哈希对不上：绝不自动打开/安装，记日志并提醒。 */
+    SKIP_HASH_MISMATCH,
 }
 
 /** 待自动打开有效期：隔太久突然跳界面比不跳更吓人，超时作废。 */
@@ -31,10 +38,20 @@ fun decideAutoOpen(
     autoInstallApk: Boolean,
     fileOk: Boolean,
     isForeground: Boolean,
+    hasExpectedHash: Boolean = false,
+    hashOk: Boolean? = null,
 ): AutoOpenDecision {
     val switchOn = if (isApk) autoInstallApk else autoOpenOnComplete
     if (!switchOn) return AutoOpenDecision.SKIP_SWITCH_OFF
     if (!fileOk) return AutoOpenDecision.SKIP_FILE_MISSING
+    // 哈希门禁（ToolsLogic.hashGate 同口径）：有期望值时没算完等、对不上拦。
+    when (ToolsLogic.hashGate(hasExpectedHash, hashOk, computeFailed = false)) {
+        ToolsLogic.HashGate.BLOCK_MISMATCH ->
+            return if (hashOk == false) AutoOpenDecision.SKIP_HASH_MISMATCH
+            else AutoOpenDecision.SKIP_HASH_PENDING
+        ToolsLogic.HashGate.BLOCK_ERROR -> return AutoOpenDecision.SKIP_HASH_MISMATCH
+        else -> {}
+    }
     return if (isForeground) AutoOpenDecision.OPEN_NOW else AutoOpenDecision.PENDING
 }
 

@@ -88,7 +88,12 @@ async function collectHeaders(url, referrer) {
   if (referrer) headers["Referer"] = referrer;
   headers["User-Agent"] = navigator.userAgent;
   try {
-    const cookies = await chrome.cookies.getAll({ url });
+    // cookies 读取设 2 秒上限：此时浏览器下载已被暂停，挂住等于把
+    // 用户的下载无限期扣住；超时就无 Cookie 继续 probe（失败会放行）。
+    const cookies = await Promise.race([
+      chrome.cookies.getAll({ url }),
+      new Promise((res) => setTimeout(() => res([]), 2000))
+    ]);
     if (cookies.length) {
       headers["Cookie"] = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
     }

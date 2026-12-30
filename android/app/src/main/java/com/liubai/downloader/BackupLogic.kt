@@ -139,6 +139,25 @@ object BackupLogic {
         )
     }
 
+    /**
+     * 导入前目录回落（与预览文案同口径）：备份里的下载目录在本机不存在/
+     * 不可写时回落本机现值——旧版预览说回落、ALL 策略却照样把不存在的
+     * 目录写进设置，之后下载全往坏目录走。分类目录同理逐个回落同名本机值。
+     */
+    fun sanitizeRestoredDirs(
+        current: CoreApi.Settings,
+        restored: CoreApi.Settings,
+        dirUsable: (String) -> Boolean,
+    ): CoreApi.Settings = restored.copy(
+        downloadDir = if (restored.downloadDir.isEmpty() || dirUsable(restored.downloadDir)) {
+            restored.downloadDir
+        } else current.downloadDir,
+        categories = restored.categories.map { c ->
+            if (c.dir.isEmpty() || dirUsable(c.dir)) c
+            else c.copy(dir = current.categories.firstOrNull { it.name == c.name }?.dir ?: "")
+        },
+    )
+
     fun proxyNote(current: CoreApi.Settings, restored: CoreApi.Settings?, strategy: Strategy): String? {
         if (restored == null || strategy == Strategy.TASKS_ONLY) return null
         return when {

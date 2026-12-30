@@ -250,6 +250,8 @@ class DownloadService : Service() {
     private var lastGrowthAt = 0L
     private var lastGuardReason: String? = null
     private var lastBadVerdict: GuardNetworkLogic.NetVerdict? = null
+    // 计费做种阻断状态：计费→无网过渡期保持阻断，防移动数据接上先烧一轮
+    private var seedBlockedState = false
     private var lastAutoCleanAt = 0L
     @Volatile private var forceNotifRefresh = true
     private val scheduledFmt by lazy { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
@@ -353,7 +355,10 @@ class DownloadService : Service() {
                     val verdict = GuardNetworkLogic.netVerdict(defaultNetCaps(this))
                     if (verdict != GuardNetworkLogic.NetVerdict.OK) lastBadVerdict = verdict
                     val netPaused = netDebounce.update(verdict, System.currentTimeMillis())
-                    seedBlocked = GuardNetworkLogic.seedMeteredBlocked(netPaused, lastBadVerdict)
+                    seedBlockedState = GuardNetworkLogic.seedBlockedNext(
+                        seedBlockedState, verdict, netPaused,
+                    )
+                    seedBlocked = seedBlockedState
                     if (curSettings.wifiOnly && netPaused) {
                         downloadBlocked = true
                         guardReason = when (verdict) {
@@ -392,20 +397,31 @@ class DownloadService : Service() {
                         downloadBlocked, seedBlocked,
                     )
                     if (plan.pauseIds.isNotEmpty()) {
-                        plan.pauseIds.forEach { CoreApi.taskAction(it, "pause") }
-                        GuardStore.add(this, plan.pauseIds)
-                        guardWaiting = true
-                        toast(guardReason ?: "已暂停")
-                        logLine(this, "守护暂停 ${plan.pauseIds.size} 个任务：$guardReason")
+                        // 只记真暂停成功的：失败的留在名单外下一轮重试，
+                        // 旧版无条件入名单，暂停失败的做种在计费网络上一直烧
+                        // 且永不重试（guardPlan 排除已在名单里的）。
+                        val pausedOk = plan.pauseIds.filter { CoreApi.taskAction(it, "pause") }
+                        if (pausedOk.isNotEmpty()) {
+                            GuardStore.add(this, pausedOk)
+                            guardWaiting = true
+                            toast(guardReason ?: "已暂停")
+                            logLine(this, "守护暂停 ${pausedOk.size} 个任务：$guardReason")
+                        }
+                        if (pausedOk.size < plan.pauseIds.size) {
+                            logLine(this, "守护暂停失败 ${plan.pauseIds.size - pausedOk.size} 个，下一轮重试")
+                        }
                     }
                     if (plan.clearOverrides) GuardStore.clearOverrides(this)
                     if (plan.resumeIds.isNotEmpty()) {
-                        plan.resumeIds.forEach { CoreApi.taskAction(it, "resume") }
-                        // 只摘恢复了的；计费仍挡着的做种留在名单里等网络恢复
-                        GuardStore.remove(this, plan.resumeIds)
+                        // 只摘真恢复成功的；失败的留在名单里下一轮重试，
+                        // 计费仍挡着的做种也留在名单里等网络恢复
+                        val resumedOk = plan.resumeIds.filter { CoreApi.taskAction(it, "resume") }
+                        if (resumedOk.isNotEmpty()) {
+                            GuardStore.remove(this, resumedOk)
+                            toast("网络/电量已恢复，继续 ${resumedOk.size} 个任务")
+                            logLine(this, "守护恢复 ${resumedOk.size} 个任务")
+                        }
                         guardWaiting = GuardStore.ids(this).isNotEmpty()
-                        toast("网络/电量已恢复，继续 ${plan.resumeIds.size} 个任务")
-                        logLine(this, "守护恢复 ${plan.resumeIds.size} 个任务")
                     }
                 }
 
@@ -497,7 +513,12 @@ class DownloadService : Service() {
         val doneBytes = active.sumOf { it.downloaded }
         val percent = if (totalBytes > 0) (doneBytes * 100 / totalBytes).toInt().coerceIn(0, 100) else -1
         val speed = active.sumOf { it.speed }
-        val title = if (active.size == 1) active[0].name else "${active.size} 个任务下载中"
+        // 隐私显示开着时常驻通知也不带文件名（锁屏可见，旧版只脱敏完成通知）
+        val title = when {
+            UiPrefs.privacyDisplay(this) -> "BlankDown 下载中"
+            active.size == 1 -> active[0].name
+            else -> "${active.size} 个任务下载中"
+        }
         val text = buildString {
             if (percent >= 0) append("$percent% · ")
             append(fmtSpeedText(speed))
@@ -687,6 +708,62 @@ object GuardStore {
 }
 
 /**
+ * 哈希待判自动打开名单（P0-10 门禁）：给了期望哈希的任务下完时核心
+ * 还在异步算哈希，先记下 id，等 hashOk 出结果再判自动打开/安装；
+ * 对不上绝不跳。10 分钟没结果（核心算哈希失败静默）过期作废记日志。
+ */
+object HashPendingStore {
+    private const val KEY = "hash_pending_auto_open"
+    private const val TTL_MS = 10 * 60_000L
+
+    private fun read(context: Context): Map<Long, Long> =
+        (context.getSharedPreferences("blankdown", Context.MODE_PRIVATE)
+            .getString(KEY, "") ?: "")
+            .split(',').mapNotNull {
+                val p = it.split(':')
+                if (p.size == 2) {
+                    val id = p[0].toLongOrNull(); val ts = p[1].toLongOrNull()
+                    if (id != null && ts != null) id to ts else null
+                } else null
+            }.toMap()
+
+    private fun write(context: Context, map: Map<Long, Long>) {
+        context.getSharedPreferences("blankdown", Context.MODE_PRIVATE).edit()
+            .putString(KEY, map.entries.joinToString(",") { "${it.key}:${it.value}" })
+            .apply()
+    }
+
+    @Synchronized
+    fun add(context: Context, id: Long) {
+        val cur = read(context)
+        if (id !in cur) write(context, cur + (id to System.currentTimeMillis()))
+    }
+
+    /** 返回仍在等哈希的 id；顺手清掉过期与任务已不存在的。 */
+    @Synchronized
+    fun pendingIds(context: Context, aliveIds: Set<Long>): Set<Long> {
+        val now = System.currentTimeMillis()
+        val cur = read(context)
+        val keep = cur.filter { (id, ts) -> id in aliveIds && now - ts <= TTL_MS }
+        if (keep.size != cur.size) {
+            write(context, keep)
+            val expired = cur.keys - keep.keys - (cur.keys - aliveIds)
+            if (expired.isNotEmpty()) {
+                logLine(context, "哈希校验超时未出结果，${expired.size} 个任务不再自动打开（文件保留，可手动打开）")
+            }
+        }
+        return keep.keys
+    }
+
+    @Synchronized
+    fun remove(context: Context, ids: Collection<Long>) {
+        val cur = read(context)
+        val next = cur - ids.toSet()
+        if (next.size != cur.size) write(context, next)
+    }
+}
+
+/**
  * 完成/失败通知去重表（持久化）：记录每个任务上次见到的状态，
  * 服务轮询与界面共用，避免重复弹、也避免历史任务重启后补弹一堆。
  * 首次运行只播种不通知；之后新出现且已完成/失败的任务照常通知。
@@ -709,7 +786,8 @@ object NotifyStateStore {
         settings: CoreApi.Settings? = null,
     ) {
         RemoteLog.progressHeartbeat(context, tasks)
-        val nextSig = tasks.joinToString(";") { "${it.id}:${it.state}" }
+        // 签名带 hashOk：哈希异步算完时状态不变也要进来判门禁/补自动打开
+        val nextSig = tasks.joinToString(";") { "${it.id}:${it.state}:${it.hashOk}" }
         if (nextSig == lastSig) {
             // 状态没变没有新跃迁；但待自动打开可能刚满足回前台条件，补跳照查
             if (settings != null && MainActivity.isForeground) {
@@ -721,7 +799,7 @@ object NotifyStateStore {
         val raw = prefs.getString(KEY, "") ?: ""
         val prev = raw.split(';').mapNotNull {
             val parts = it.split(':')
-            if (parts.size == 2) parts[0].toLongOrNull()?.let { id -> id to parts[1] } else null
+            if (parts.size >= 2) parts[0].toLongOrNull()?.let { id -> id to parts[1] } else null
         }.toMap()
         val seeded = prefs.getBoolean(KEY_SEEDED, false)
         if (seeded) {
@@ -735,6 +813,10 @@ object NotifyStateStore {
                         newlyDone += task
                         scanMediaFile(context, task) // 让文件管理器/图库能看见（鸿蒙容器尤其需要）
                         if (notifyComplete) notifyTaskEvent(context, task, done = true)
+                        // 哈希门禁：有期望值还没算完，先记待判，算完再判自动打开
+                        if (!task.expectedSha256.isNullOrEmpty() && task.hashOk == null) {
+                            HashPendingStore.add(context, task.id)
+                        }
                     }
                     task.state == "error" && before != "error" && notifyError ->
                         notifyTaskEvent(context, task, done = false)
@@ -750,8 +832,24 @@ object NotifyStateStore {
                     logLine(context, "自动打开跳过：设置未加载，${newlyDone.size} 个刚完成任务未处理")
                 }
             } else {
+                // 哈希刚算完的待判任务与刚下完的一起判（门禁结果这轮才知道）
+                val newlyIds = newlyDone.map { it.id }.toSet()
+                val hashPending = HashPendingStore.pendingIds(
+                    context, tasks.map { it.id }.toSet(),
+                )
+                val hashResolved = tasks.filter {
+                    it.state == "done" && it.id !in newlyIds && it.hashOk != null &&
+                        it.id in hashPending
+                }
+                if (hashResolved.isNotEmpty()) {
+                    HashPendingStore.remove(context, hashResolved.map { it.id })
+                    // 对不上的把完成通知换成哈希不一致提醒，不让用户以为下好了
+                    hashResolved.filter { it.hashOk == false }.forEach {
+                        if (notifyComplete) notifyTaskEvent(context, it, done = true)
+                    }
+                }
                 val openNow = mutableListOf<CoreApi.Task>()
-                for (task in newlyDone) {
+                for (task in newlyDone + hashResolved) {
                     val f = task.path?.takeIf { it.isNotEmpty() && it != "null" }
                         ?.let { java.io.File(it) }
                     val fileOk = f != null && f.isFile && f.length() > 0
@@ -763,6 +861,8 @@ object NotifyStateStore {
                         autoInstallApk = settings.autoInstallApk,
                         fileOk = fileOk,
                         isForeground = MainActivity.isForeground,
+                        hasExpectedHash = !task.expectedSha256.isNullOrEmpty(),
+                        hashOk = task.hashOk,
                     )) {
                         AutoOpenDecision.OPEN_NOW -> openNow += task
                         AutoOpenDecision.PENDING -> {
@@ -784,6 +884,14 @@ object NotifyStateStore {
                         AutoOpenDecision.SKIP_FILE_MISSING -> logLine(
                             context, "自动打开跳过：${task.name} 文件不在或为空",
                             remoteMsg = "自动打开跳过：文件不在或为空",
+                        )
+                        AutoOpenDecision.SKIP_HASH_PENDING -> logLine(
+                            context, "自动打开等哈希校验：${task.name} 算完对上了再判",
+                            remoteMsg = "自动打开等哈希校验",
+                        )
+                        AutoOpenDecision.SKIP_HASH_MISMATCH -> logLine(
+                            context, "自动打开拦截：${task.name} 哈希与期望不一致，不自动打开/安装",
+                            remoteMsg = "自动打开拦截：哈希不一致",
                         )
                     }
                 }
@@ -990,10 +1098,22 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
                 if (done) android.R.drawable.stat_sys_download_done
                 else android.R.drawable.stat_notify_error,
             )
-            .setContentTitle(if (done) "下载完成" else "下载失败")
-            .setContentText(if (done) shownName else "$shownName${task.error?.let { "：$it" } ?: ""}")
+            .setContentTitle(
+                when {
+                    done && task.hashOk == false -> "哈希不一致，文件可能坏了"
+                    done -> "下载完成"
+                    else -> "下载失败"
+                },
+            )
+            .setContentText(
+                if (done && task.hashOk == false) "$shownName：SHA-256 与期望对不上，建议重新下载"
+                else if (done) shownName
+                else "$shownName${task.error?.let { "：$it" } ?: ""}",
+            )
             .setStyle(NotificationCompat.BigTextStyle().bigText(
-                if (done) shownName else "$shownName\n${task.error ?: ""}",
+                if (done && task.hashOk == false) "$shownName\nSHA-256 与期望对不上，建议重新下载"
+                else if (done) shownName
+                else "$shownName\n${task.error ?: ""}",
             ))
             .setContentIntent(pending)
             .setAutoCancel(true)
@@ -1004,7 +1124,8 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
             val fileOk = task.path?.let { java.io.File(it).isFile } ?: false
             val isApk = task.name.lowercase().endsWith(".apk")
             val actions = GuardNetworkLogic.notifyActions(isApk, task.kind == "torrent", fileOk)
-            if (actions.any { it == "打开" || it == "安装" }) {
+            // 哈希对不上不给「打开/安装」动作（门禁），目录/分享保留供排查
+            if (task.hashOk != false && actions.any { it == "打开" || it == "安装" }) {
                 buildOpenPendingIntent(context, task, notifId)?.let { (label, pi) ->
                     builder.addAction(android.R.drawable.stat_sys_download_done, label, pi)
                 }
@@ -1217,10 +1338,13 @@ fun notifyHealthOf(context: Context): GuardNetworkLogic.NotifyHealth {
         val progressImp = if (Build.VERSION.SDK_INT >= 26) {
             nm.getNotificationChannel(DownloadService.CHANNEL_PROGRESS)?.importance
         } else null
+        // 只查当前声音/震动组合实际用的渠道：旧版四渠道取最小重要性，
+        // 用户关掉一个用不上的静音渠道就误报「完成提醒被折叠」。
+        UiPrefs.load(context)
+        val eventChannel = "download_event_${if (UiPrefs.notifySound) "s" else "n"}" +
+            if (UiPrefs.notifyVibrate) "v" else "n"
         val eventImp = if (Build.VERSION.SDK_INT >= 26) {
-            listOf("download_event_sv", "download_event_sn", "download_event_nv", "download_event_nn")
-                .mapNotNull { nm.getNotificationChannel(it)?.importance }
-                .minOrNull()
+            nm.getNotificationChannel(eventChannel)?.importance
         } else null
         GuardNetworkLogic.notifyHealth(nm.areNotificationsEnabled(), progressImp, eventImp)
     } catch (e: Exception) {

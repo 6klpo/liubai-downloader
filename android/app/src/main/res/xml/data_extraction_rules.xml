@@ -7,20 +7,28 @@
     <cloud-backup>
         <!-- 全部私有数据都不靠系统备份/换机迁移带走：任务文件含 cookie/链接、日志与队列含域名记录、令牌设备绑定；换机走应用内导出备份（带剥离/预览）。新增 filesDir 文件默认加进本清单。 -->
         <exclude domain="file" path="liubai-tasks.json" />
+        <exclude domain="file" path="liubai-tasks.json.bak" />
         <exclude domain="file" path="liubai-settings.json" />
+        <exclude domain="file" path="liubai-settings.json.bak" />
         <exclude domain="file" path="liubai-journal.jsonl" />
         <exclude domain="file" path="liubai-stats.json" />
+        <exclude domain="file" path="liubai-stats.json.bak" />
         <exclude domain="file" path="liubai-clipboard-dismissed.json" />
+        <exclude domain="file" path="liubai-clipboard-dismissed.json.bak" />
         <exclude domain="file" path="liubai-import-snapshot.json" />
+        <exclude domain="file" path="liubai-import-snapshot.json.bak" />
         <exclude domain="file" path="liubai-next-id.txt" />
+        <exclude domain="file" path="liubai-next-id.txt.bak" />
         <exclude domain="file" path="liubai-panic.log" />
         <exclude domain="file" path="dht.json" />
         <exclude domain="file" path="ext-tokens.json" />
+        <exclude domain="file" path="ext-tokens.json.bak" />
         <exclude domain="file" path="core-token.txt" />
         <exclude domain="file" path="core-port.txt" />
         <exclude domain="file" path="blankdown.log" />
         <exclude domain="file" path="blankdown.log.1" />
         <exclude domain="file" path="remote-log-queue.jsonl" />
+        <exclude domain="file" path="remote-log-queue.jsonl.tmp" />
         <exclude domain="file" path="backup-snapshot.json" />
         <exclude domain="file" path="background.img" />
         <exclude domain="file" path="background.mp4" />
@@ -33,20 +41,28 @@
     <device-transfer>
         <!-- 全部私有数据都不靠系统备份/换机迁移带走：任务文件含 cookie/链接、日志与队列含域名记录、令牌设备绑定；换机走应用内导出备份（带剥离/预览）。新增 filesDir 文件默认加进本清单。 -->
         <exclude domain="file" path="liubai-tasks.json" />
+        <exclude domain="file" path="liubai-tasks.json.bak" />
         <exclude domain="file" path="liubai-settings.json" />
+        <exclude domain="file" path="liubai-settings.json.bak" />
         <exclude domain="file" path="liubai-journal.jsonl" />
         <exclude domain="file" path="liubai-stats.json" />
+        <exclude domain="file" path="liubai-stats.json.bak" />
         <exclude domain="file" path="liubai-clipboard-dismissed.json" />
+        <exclude domain="file" path="liubai-clipboard-dismissed.json.bak" />
         <exclude domain="file" path="liubai-import-snapshot.json" />
+        <exclude domain="file" path="liubai-import-snapshot.json.bak" />
         <exclude domain="file" path="liubai-next-id.txt" />
+        <exclude domain="file" path="liubai-next-id.txt.bak" />
         <exclude domain="file" path="liubai-panic.log" />
         <exclude domain="file" path="dht.json" />
         <exclude domain="file" path="ext-tokens.json" />
+        <exclude domain="file" path="ext-tokens.json.bak" />
         <exclude domain="file" path="core-token.txt" />
         <exclude domain="file" path="core-port.txt" />
         <exclude domain="file" path="blankdown.log" />
         <exclude domain="file" path="blankdown.log.1" />
         <exclude domain="file" path="remote-log-queue.jsonl" />
+        <exclude domain="file" path="remote-log-queue.jsonl.tmp" />
         <exclude domain="file" path="backup-snapshot.json" />
         <exclude domain="file" path="background.img" />
         <exclude domain="file" path="background.mp4" />

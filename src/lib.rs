@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 17890;
+/// 本地服务实际监听端口（17890 被占时随机，bind 后写入；tracker relay 用它拼回环地址）
+static CORE_PORT: AtomicU64 = AtomicU64::new(PORT as u64);
 const MIN_SPLIT: u64 = 192 * 1024; // 智能模式最小段（128–256KB 量级，中等文件也能多段）
 const MIN_SPLIT_MAX: u64 = 96 * 1024; // 极速模式最小段（64–128KB 量级）
 const UA_BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -3612,6 +3614,15 @@ fn friendly_error_text(raw_in: &str) -> String {
         "文件不存在（404），链接可能已失效。".into()
     } else if s.contains("timed out") || s.contains("timeout") {
         "连接超时，网络或服务器太慢，已自动重试仍失败。可以稍后再试。".into()
+    } else if s.contains("Connection refused") || s.contains("connection refused") {
+        "连接被拒绝，服务器没开这个端口或地址写错了。可以复制链接到浏览器确认。".into()
+    } else if s.contains("invalid HTTP version") || s.contains("http parse fail") {
+        "服务器返回的不是正常下载响应（可能被网络拦截或地址指向的不是文件服务）。可以关魔法再试，或复制链接到浏览器确认。".into()
+    } else if s.contains("Connection reset") || s.contains("connection reset")
+        || s.contains("Broken pipe") || s.contains("broken pipe") {
+        "连接中途被断开，网络不稳定。已自动重试仍失败，可以稍后再试。".into()
+    } else if s.to_ascii_lowercase().contains("certificate") || s.contains("TLS") || s.contains("tls") {
+        "安全连接（TLS）校验失败，服务器证书有问题或被网络拦截。可以关魔法再试，或复制链接到浏览器确认。".into()
     } else {
         format!("下载失败：{s}。可以复制链接到浏览器确认能下，再手动粘贴添加。")
     }
@@ -6384,7 +6395,8 @@ async fn ensure_torrent_session(app: &Arc<App>, settings: &Settings, private: bo
     let _ = std::fs::create_dir_all(&dir);
     // private 独立会话：关 DHT、空 tracker，只用种子自带 announce（P0-7 闸门）
     let trackers: std::collections::HashSet<url::Url> = if private { Default::default() } else {
-        effective_trackers(settings).iter().filter_map(|l| url::Url::parse(l).ok()).collect()
+        effective_trackers(settings).iter()
+            .filter_map(|l| url::Url::parse(&engine_tracker_url(l)).ok()).collect()
     };
     let mut disable_dht = private || !settings.bt_dht;
     if !disable_dht && std::fs::create_dir_all(data_dir()).is_err() { disable_dht = true; }
@@ -6701,9 +6713,11 @@ fn start_torrent(task: Arc<TorrentTask>) {
             }
         };
         let add = if url.starts_with("magnet:") && torrent_bytes.is_none() {
-            librqbit::AddTorrent::from_url(url.clone())
+            librqbit::AddTorrent::from_url(rewrite_magnet_trackers(&url))
         } else {
-            librqbit::AddTorrent::from_bytes(torrent_bytes.clone().unwrap_or_default())
+            // announce 带 passkey 时换 relay 再喂引擎（info 不变，见 rewrite_torrent_announce）
+            librqbit::AddTorrent::from_bytes(
+                rewrite_torrent_announce(&torrent_bytes.clone().unwrap_or_default()))
         };
         let pinned = task.save_dir_pinned.load(Ordering::SeqCst);
         let saved_dir = task.save_dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -6738,7 +6752,8 @@ fn start_torrent(task: Arc<TorrentTask>) {
             overwrite: true,
             output_folder,
             only_files: if only_files.is_empty() { None } else { Some(only_files) },
-            trackers: if task_trackers.is_empty() { None } else { Some(task_trackers) },
+            trackers: if task_trackers.is_empty() { None }
+                else { Some(engine_trackers(&task_trackers)) },
             ratelimits: librqbit::limits::LimitsConfig {
                 upload_bps: kbps_to_bps(task.upload_limit_kbps.load(Ordering::SeqCst)),
                 download_bps: kbps_to_bps(task.speed_limit_kbps.load(Ordering::SeqCst)),
@@ -9223,6 +9238,249 @@ fn update_trackers() -> Result<TrackerUpdate, String> {
 
 
 
+/// 带查询串的 HTTP(S) tracker（private 站 passkey 多在 ?passkey= 里）不能直喂引擎：
+/// librqbit 8.1 announce 时 set_query 整体覆盖原查询串，passkey 被吞、PT 站直接拒
+/// （2026-12-30 本地 mock 实测：announce 到达但 passkey 为空；scrape 自家实现保留）。
+/// 绕法：喂引擎一个回环 relay 地址（路径里只有随机 id，不带 passkey），引擎 announce
+/// 打到本地服务，relay 把原查询串与 announce 参数合并后转发、原样回响应。
+/// 注册表只在内存（id 不可猜、Host 白名单照旧），原地址仍存任务/设置，不落 relay 映射。
+fn tracker_relay_registry() -> &'static Mutex<std::collections::HashMap<String, String>> {
+    static REG: OnceLock<Mutex<std::collections::HashMap<String, String>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+/// 喂引擎的 tracker 地址：http/https 且带非空查询串 → relay 地址；其余原样。
+fn engine_tracker_url(tracker: &str) -> String {
+    let t = tracker.trim();
+    let Ok(u) = url::Url::parse(t) else { return t.to_string() };
+    if !matches!(u.scheme(), "http" | "https")
+        || u.query().map(|q| q.is_empty()).unwrap_or(true) {
+        return t.to_string();
+    }
+    let mut reg = tracker_relay_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let id = match reg.iter().find(|(_, v)| v.as_str() == t) {
+        Some((id, _)) => id.clone(),
+        None => {
+            let id = new_uuid();
+            reg.insert(id.clone(), t.to_string());
+            id
+        }
+    };
+    format!("http://127.0.0.1:{}/tracker-relay/{}", CORE_PORT.load(Ordering::SeqCst), id)
+}
+fn engine_trackers(trackers: &[String]) -> Vec<String> {
+    trackers.iter().map(|t| engine_tracker_url(t)).collect()
+}
+/// relay 转发目标：原查询串（passkey）+ 引擎 announce 参数合并。
+/// 同名键以引擎参数为准（info_hash/peer_id 等不许被原串覆盖），原串独有键保留。
+fn tracker_relay_target(original: &str, incoming_query: &str) -> Option<String> {
+    let mut u = url::Url::parse(original).ok()?;
+    let incoming_keys: Vec<&str> = incoming_query.split('&')
+        .filter_map(|kv| kv.split('=').next()).filter(|k| !k.is_empty()).collect();
+    let mut parts: Vec<String> = Vec::new();
+    if !incoming_query.is_empty() { parts.push(incoming_query.to_string()); }
+    if let Some(q) = u.query() {
+        for kv in q.split('&').filter(|kv| !kv.is_empty()) {
+            let key = kv.split('=').next().unwrap_or("");
+            if !incoming_keys.contains(&key) { parts.push(kv.to_string()); }
+        }
+    }
+    let merged = parts.join("&");
+    u.set_query(if merged.is_empty() { None } else { Some(&merged) });
+    Some(u.to_string())
+}
+fn tracker_failure_body(reason: &str) -> Vec<u8> {
+    format!("d14:failure reason{}:{}e", reason.len(), reason).into_bytes()
+}
+/// relay 请求处理（GET /tracker-relay/<id>?<announce 参数>）：转发并原样回响应。
+/// 失败回 bencode failure reason，引擎日志能看到原因，不回 HTML 错误页。
+fn handle_tracker_relay(req: tiny_http::Request, id: &str, incoming_query: &str) {
+    let original = tracker_relay_registry().lock()
+        .unwrap_or_else(|e| e.into_inner()).get(id).cloned();
+    let Some(original) = original else {
+        let _ = req.respond(tiny_http::Response::from_data(
+            tracker_failure_body("unknown relay id")).with_status_code(404));
+        return;
+    };
+    let Some(target) = tracker_relay_target(&original, incoming_query) else {
+        let _ = req.respond(tiny_http::Response::from_data(
+            tracker_failure_body("bad tracker url")).with_status_code(502));
+        return;
+    };
+    let result = agent_timed_for_url(5, 15, &target).and_then(|ag| {
+        ag.get(&target).header("User-Agent", ua_preset("blankdown").as_str())
+            .header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY).call()
+    });
+    match result {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let content_type = resp.headers().get("content-type")
+                .and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+            let encodings = content_encodings(resp.headers());
+            let raw = resp.into_body().into_reader();
+            let mut reader: Box<dyn Read> = match decodable_encoding(&encodings) {
+                Some("gzip") => Box::new(flate2::read::GzDecoder::new(raw)),
+                Some(_) => Box::new(flate2::read::ZlibDecoder::new(raw)),
+                None => Box::new(raw),
+            };
+            let mut data = Vec::new();
+            if reader.by_ref().take(1024 * 1024).read_to_end(&mut data).is_err() {
+                let _ = req.respond(tiny_http::Response::from_data(
+                    tracker_failure_body("tracker response read failed")).with_status_code(502));
+                return;
+            }
+            let mut out = tiny_http::Response::from_data(data).with_status_code(status);
+            if let Some(ct) = content_type {
+                if let Ok(h) = tiny_http::Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()) {
+                    out = out.with_header(h);
+                }
+            }
+            let _ = req.respond(out);
+        }
+        Err(e) => {
+            // 错误文案脱敏：不带目标链接（passkey 在里面）
+            let reason = friendly_http_error(&e);
+            let _ = req.respond(tiny_http::Response::from_data(
+                tracker_failure_body(&reason)).with_status_code(502));
+        }
+    }
+}
+
+/// bencode 值跨度 [start,end)：只定位不解析内容（info 字典原样保留，info_hash 不变）
+fn bencode_span(data: &[u8], start: usize) -> Option<usize> {
+    match *data.get(start)? {
+        b'i' => {
+            let end = data[start..].iter().position(|&c| c == b'e')? + start;
+            Some(end + 1)
+        }
+        b'l' | b'd' => {
+            let mut pos = start + 1;
+            loop {
+                match data.get(pos)? {
+                    b'e' => return Some(pos + 1),
+                    _ => pos = bencode_span(data, pos)?,
+                }
+            }
+        }
+        b'0'..=b'9' => {
+            let colon = data[start..].iter().position(|&c| c == b':')? + start;
+            let len: usize = std::str::from_utf8(&data[start..colon]).ok()?.parse().ok()?;
+            let end = colon + 1 + len;
+            if end <= data.len() { Some(end) } else { None }
+        }
+        _ => None,
+    }
+}
+fn bencode_string_span(data: &[u8], start: usize) -> Option<(usize, String)> {
+    let end = bencode_span(data, start)?;
+    let colon = data[start..end].iter().position(|&c| c == b':')? + start;
+    Some((end, String::from_utf8_lossy(&data[colon + 1..end]).into_owned()))
+}
+fn bencode_string(s: &str) -> Vec<u8> {
+    let mut out = format!("{}:", s.len()).into_bytes();
+    out.extend_from_slice(s.as_bytes());
+    out
+}
+/// announce-list 值重写：tier 结构保留，带查询串的 tracker 换 relay
+fn rewrite_announce_list(data: &[u8]) -> Option<Vec<u8>> {
+    if data.first() != Some(&b'l') { return None; }
+    let mut out = vec![b'l'];
+    let mut pos = 1;
+    while data.get(pos) != Some(&b'e') {
+        if data.get(pos) == Some(&b'l') {
+            out.push(b'l');
+            pos += 1;
+            while data.get(pos) != Some(&b'e') {
+                let (end, url) = bencode_string_span(data, pos)?;
+                out.extend_from_slice(&bencode_string(&engine_tracker_url(&url)));
+                pos = end;
+            }
+            out.push(b'e');
+            pos += 1;
+        } else {
+            let (end, url) = bencode_string_span(data, pos)?;
+            out.extend_from_slice(&bencode_string(&engine_tracker_url(&url)));
+            pos = end;
+        }
+    }
+    out.push(b'e');
+    Some(out)
+}
+/// 喂引擎的种子字节：顶层 announce/announce-list 里带查询串的 tracker 换 relay。
+/// 必须改字节本身——引擎把元数据 announce 排在自定义 tracker 前，private 种子
+/// 只取第一个 tracker，靠 AddTorrentOptions.trackers 追加 relay 抢不到位置
+/// （2026-12-30 本地 mock 实测 private announce passkey 仍为空）。
+/// info 字典及其余顶层键逐字节原样，info_hash 不变；解析不了回退原字节。
+fn rewrite_torrent_announce(bytes: &[u8]) -> Vec<u8> {
+    if bytes.first() != Some(&b'd') { return bytes.to_vec(); }
+    let mut replacements: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let mut pos = 1;
+    while let Some(&c) = bytes.get(pos) {
+        if c == b'e' { break; }
+        let Some((key_end, key)) = bencode_string_span(bytes, pos) else {
+            return bytes.to_vec();
+        };
+        let Some(val_end) = bencode_span(bytes, key_end) else {
+            return bytes.to_vec();
+        };
+        match key.as_str() {
+            "announce" => {
+                if let Some((_, url)) = bencode_string_span(bytes, key_end) {
+                    let relay = engine_tracker_url(&url);
+                    if relay != url {
+                        replacements.push((key_end, val_end, bencode_string(&relay)));
+                    }
+                }
+            }
+            "announce-list" => {
+                if let Some(new_val) = rewrite_announce_list(&bytes[key_end..val_end]) {
+                    if new_val != bytes[key_end..val_end] {
+                        replacements.push((key_end, val_end, new_val));
+                    }
+                }
+            }
+            _ => {}
+        }
+        pos = val_end;
+    }
+    if replacements.is_empty() { return bytes.to_vec(); }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut last = 0;
+    for (start, end, new_val) in replacements {
+        out.extend_from_slice(&bytes[last..start]);
+        out.extend_from_slice(&new_val);
+        last = end;
+    }
+    out.extend_from_slice(&bytes[last..]);
+    out
+}
+/// 喂引擎的磁力：tr= 里带查询串的 tracker 换 relay（任务存的原文不动）
+fn rewrite_magnet_trackers(magnet: &str) -> String {
+    let Some((head, query)) = magnet.split_once('?') else {
+        return magnet.to_string();
+    };
+    let mut changed = false;
+    let parts: Vec<String> = query.split('&').map(|kv| {
+        if let Some(v) = kv.strip_prefix("tr=") {
+            let decoded = percent_decode(v);
+            let relay = engine_tracker_url(&decoded);
+            if relay != decoded {
+                changed = true;
+                let mut enc = String::new();
+                for b in relay.bytes() {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                        enc.push(b as char);
+                    } else {
+                        enc.push_str(&format!("%{b:02X}"));
+                    }
+                }
+                return format!("tr={enc}");
+            }
+        }
+        kv.to_string()
+    }).collect();
+    if changed { format!("{head}?{}", parts.join("&")) } else { magnet.to_string() }
+}
+
 /// 种子进度展示口径：引擎 Initializing（校验已有数据）时 progress_bytes
 /// 是已校验字节、不是已下载量——downloaded 必须用历史值，校验进度单独报，
 /// 否则界面显示「已下载」从 0 往上爬、像在重新下。
@@ -9956,6 +10214,17 @@ fn handle_request_inner(mut req: tiny_http::Request) {
         let _ = req.respond(tiny_http::Response::empty(421));
         return;
     }
+    // tracker relay：引擎 announce 不带 token，靠路径随机 id + Host 白名单；
+    // 只转发注册过的带 passkey tracker，id 不对回 failure reason（见 engine_tracker_url）
+    if method == "GET" {
+        if let Some(id) = path.strip_prefix("/tracker-relay/") {
+            if !id.is_empty() && !id.contains('/') {
+                let query = url.split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
+                handle_tracker_relay(req, id, &query);
+                return;
+            }
+        }
+    }
     let origin_header = req.headers().iter()
         .find(|h| h.field.to_string().eq_ignore_ascii_case("origin"))
         .map(|h| h.value.as_str().to_string());
@@ -10628,22 +10897,6 @@ pub fn run_server() {
             global_limit_tick();
         });
     });
-    // 启动时自动继续未完成（设置开启时）：只续已暂停的，失败的不自动重试
-    if current_settings().resume_on_start {
-        let seed_enabled = current_settings().bt_seed_enabled;
-        let ids: Vec<u64> = app.tasks.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|e| {
-            let resume = match &e.kind {
-                TaskKind::Http(t) => *t.state.lock().unwrap_or_else(|e| e.into_inner()) == TaskState::Paused,
-                // 已完成种子重启后继续做种（设置允许时）
-                TaskKind::Torrent(t) => *t.state.lock().unwrap_or_else(|e| e.into_inner()) == TaskState::Paused
-                    || (*t.state.lock().unwrap_or_else(|e| e.into_inner()) == TaskState::Done && seed_enabled),
-            };
-            if resume { Some(e.id) } else { None }
-        }).collect();
-        for id in ids {
-            resume_task(id);
-        }
-    }
     // 17890 被旧进程占着时先重试几轮（旧进程可能正在退出），实在不行随机端口，
     // 并把实际端口写 data_dir/core-port.txt，安卓侧读它跟随，不再对着死端口喊没响应。
     let mut bound = None;
@@ -10661,7 +10914,24 @@ pub fn run_server() {
     });
     STARTED.store(true, Ordering::SeqCst); // bind 成功后才置位（P0-13）
     if let tiny_http::ListenAddr::IP(addr) = server.server_addr() {
+        CORE_PORT.store(addr.port() as u64, Ordering::SeqCst);
         let _ = std::fs::write(data_dir().join("core-port.txt"), addr.port().to_string());
+    }
+    // 启动时自动继续未完成（设置开启时）：只续已暂停的，失败的不自动重试
+    if current_settings().resume_on_start {
+        let seed_enabled = current_settings().bt_seed_enabled;
+        let ids: Vec<u64> = app.tasks.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|e| {
+            let resume = match &e.kind {
+                TaskKind::Http(t) => *t.state.lock().unwrap_or_else(|e| e.into_inner()) == TaskState::Paused,
+                // 已完成种子重启后继续做种（设置允许时）
+                TaskKind::Torrent(t) => *t.state.lock().unwrap_or_else(|e| e.into_inner()) == TaskState::Paused
+                    || (*t.state.lock().unwrap_or_else(|e| e.into_inner()) == TaskState::Done && seed_enabled),
+            };
+            if resume { Some(e.id) } else { None }
+        }).collect();
+        for id in ids {
+            resume_task(id);
+        }
     }
     println!("BlankDown 已启动：http://{}", server.server_addr());
     let mut threads = Vec::new();
@@ -11662,6 +11932,65 @@ mod tests {
         assert!(m.contains("域名解析失败"), "{m}");
         let m = friendly_error_text("invalid proxy url");
         assert!(m.contains("代理地址格式不对") && m.contains("socks5h"), "{m}");
+        // 连接类英文原文不许直达用户（2026-12-30 本地 mock 实测 parse fail 裸奔）
+        let m = friendly_error_text("protocol: http parse fail: invalid HTTP version");
+        assert!(m.contains("不是正常下载响应"), "{m}");
+        let m = friendly_error_text("io: Connection refused (os error 111)");
+        assert!(m.contains("连接被拒绝"), "{m}");
+        let m = friendly_error_text("io: Connection reset by peer (os error 104)");
+        assert!(m.contains("连接中途被断开"), "{m}");
+    }
+
+    #[test]
+    fn tracker_relay_preserves_passkey() {
+        // 带 passkey 的 http tracker 喂引擎必须走 relay，relay 地址不带 passkey
+        let relay = engine_tracker_url("http://tracker.example.com/announce?passkey=SECRET1");
+        assert!(relay.starts_with("http://127.0.0.1:"), "{relay}");
+        assert!(relay.contains("/tracker-relay/"), "{relay}");
+        assert!(!relay.contains("SECRET1"), "{relay}");
+        // 同一 tracker 重复注册复用同一 id（引擎里不堆重复 announce）
+        assert_eq!(relay,
+            engine_tracker_url("http://tracker.example.com/announce?passkey=SECRET1"));
+        // 无查询串 / UDP 原样直喂
+        assert_eq!(engine_tracker_url("http://tracker.example.com/announce"),
+            "http://tracker.example.com/announce");
+        assert_eq!(engine_tracker_url("udp://tracker.example.com:1337/announce"),
+            "udp://tracker.example.com:1337/announce");
+        // 转发合并：passkey 保留，引擎参数齐全，同名键引擎赢
+        let target = tracker_relay_target(
+            "http://tracker.example.com/announce?passkey=SECRET1&compact=0",
+            "info_hash=%01%02&peer_id=-LB0200-xxxx&port=16881&compact=1").unwrap();
+        assert!(target.contains("passkey=SECRET1"), "{target}");
+        assert!(target.contains("info_hash=%01%02"), "{target}");
+        assert!(target.contains("compact=1") && !target.contains("compact=0"), "{target}");
+        assert_eq!(tracker_failure_body("nope"), b"d14:failure reason4:nopee".to_vec());
+        // 种子字节重写：announce/announce-list 换 relay，info 逐字节不变
+        let info = b"d6:lengthi100e4:name4:test12:piece lengthi16384e6:pieces20:012345678901234567897:privatei1ee";
+        let mut torrent = Vec::new();
+        torrent.extend_from_slice(b"d8:announce42:http://tr.example/announce?passkey=SECRET2");
+        torrent.extend_from_slice(b"13:announce-listll42:http://tr.example/announce?passkey=SECRET2e");
+        torrent.extend_from_slice(b"l32:udp://open.example:1337/announceee");
+        torrent.extend_from_slice(b"4:info");
+        torrent.extend_from_slice(info);
+        torrent.push(b'e');
+        let rewritten = rewrite_torrent_announce(&torrent);
+        let text = String::from_utf8_lossy(&rewritten);
+        assert!(!text.contains("SECRET2"), "{text}");
+        assert_eq!(text.matches("/tracker-relay/").count(), 2, "{text}");
+        assert!(text.contains("udp://open.example:1337/announce"), "{text}");
+        assert!(rewritten.windows(info.len()).any(|w| w == info), "info 必须原样");
+        let meta = parse_torrent_meta(&rewritten).expect("重写后仍可解析");
+        assert!(meta.private);
+        // 无查询串种子原样返回；坏字节原样返回
+        let plain = b"d8:announce32:udp://open.example:1337/announce4:infodee";
+        assert_eq!(rewrite_torrent_announce(plain), plain.to_vec());
+        assert_eq!(rewrite_torrent_announce(b"garbage"), b"garbage".to_vec());
+        // 磁力 tr= 带 passkey 换 relay，其余参数不动
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=x&tr=http%3A%2F%2Ftr.example%2Fannounce%3Fpasskey%3DSECRET3";
+        let rewritten = rewrite_magnet_trackers(magnet);
+        assert!(!rewritten.contains("SECRET3"), "{rewritten}");
+        assert!(rewritten.contains("tracker-relay"), "{rewritten}");
+        assert!(rewritten.contains("dn=x"), "{rewritten}");
     }
 
     #[test]

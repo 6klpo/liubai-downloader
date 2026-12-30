@@ -82,6 +82,19 @@ object GuardNetworkLogic {
     fun seedMeteredBlocked(debouncePaused: Boolean, lastBadVerdict: NetVerdict?): Boolean =
         debouncePaused && lastBadVerdict == NetVerdict.METERED_PAUSE
 
+    /**
+     * 计费做种阻断的状态推进（自测分工2）：计费出现即阻断；之后转无网
+     * （断 WiFi 还没切上移动数据）不解除——旧口径无网就恢复做种，移动
+     * 数据一接上先烧一轮才再暂停。只在网络回到不计费且防抖期满才解除。
+     * 从未计费过时无网不阻断（prev=false 保持 false）。
+     */
+    fun seedBlockedNext(prevBlocked: Boolean, verdict: NetVerdict, debouncePaused: Boolean): Boolean =
+        when {
+            verdict == NetVerdict.METERED_PAUSE -> true
+            verdict == NetVerdict.OK && !debouncePaused -> false
+            else -> prevBlocked
+        }
+
     data class GuardTaskSnap(val id: Long, val state: String, val seeding: Boolean, val active: Boolean)
     data class GuardPlan(
         val pauseIds: List<Long>,

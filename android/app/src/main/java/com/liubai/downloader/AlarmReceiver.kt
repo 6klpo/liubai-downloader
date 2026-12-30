@@ -182,16 +182,27 @@ class BootReceiver : BroadcastReceiver() {
         Thread {
             try {
                 CoreBootstrap.ensureStarted(context)
-                DownloadService.ensureRunning(context)
                 val tasks = try { CoreApi.fetchTasks(light = true) } catch (e: Exception) { null }
                 if (tasks != null) {
                     ScheduleAlarm.scheduleNext(
                         context, tasks.map { it.scheduledAtMillis }.filter { it > 0 },
                     )
+                    // 无活跃/做种/守护待办就不拉前台服务：旧版每次开机都
+                    // 闪一条常驻通知再自停；定时任务靠闹钟到点唤醒即可。
+                    val needService = tasks.any { it.active || it.seeding } ||
+                        GuardStore.ids(context).isNotEmpty()
+                    if (needService) DownloadService.ensureRunning(context)
+                    logLine(
+                        context,
+                        if (needService) "开机/升级恢复：已拉起下载服务并对齐定时闹钟"
+                        else "开机/升级恢复：无活跃任务，只对齐定时闹钟",
+                    )
                 } else {
+                    // 核心没响应保守拉起服务+重试闹钟，不丢定时/守护恢复
+                    DownloadService.ensureRunning(context)
                     ScheduleAlarm.scheduleRetry(context)
+                    logLine(context, "开机/升级恢复：核心未响应，已拉起服务并排重试")
                 }
-                logLine(context, "开机/升级恢复：已拉起下载服务并对齐定时闹钟")
             } finally {
                 try { pending.finish() } catch (e: Exception) { }
             }

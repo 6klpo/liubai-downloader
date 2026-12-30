@@ -248,6 +248,9 @@ object RemoteLog {
      * 防错误循环刷屏挤掉 task_state 重要事件。
      */
     fun line(context: Context, msg: String) {
+        // 同意门/开关关着时连合并缓存都不进：旧版先在内存攒着，
+        // 用户之后点同意，同意前的日志行会被 flushMerged 补上传。
+        if (!enabled(context)) return
         val clean = RemoteLogLogic.sanitize(msg)
         appContextRef = context.applicationContext
         val now = System.currentTimeMillis()

@@ -645,8 +645,17 @@ object CoreApi {
         return tld.length >= 2 && tld.all { it.isLetter() }
     }
 
+    /**
+     * 核心响应是否真成功：核心所有响应都是 HTTP 200，成败在 body 的
+     * ok 字段里（json_response 不设状态码）。旧版只看 HTTP 层，删除
+     * 不存在的任务/暂停失败都报成功（假成功）。无 ok 字段按旧核心
+     * 兼容算成功；纯字符串判定不依赖 org.json，单测可覆盖。
+     */
+    fun responseOk(text: String?): Boolean =
+        text != null && !Regex(""""ok"\s*:\s*false""").containsMatchIn(text)
+
     fun taskAction(id: Long, action: String): Boolean =
-        request("POST", "/api/task/$id/$action", JSONObject()) != null
+        responseOk(request("POST", "/api/task/$id/$action", JSONObject()))
 
     /**
      * 全部暂停走核心批量端点 POST /api/tasks/pause-all（P0-21）：核心一次
@@ -670,9 +679,11 @@ object CoreApi {
         }
     }
 
-    /** 删除任务；deleteFile=true 连下好的文件一起删（核心 delete 接口支持该参数）。 */
+    /** 删除任务；deleteFile=true 连下好的文件一起删。核心回 ok:false（如任务不存在）算失败不假报。 */
     fun deleteTask(id: Long, deleteFile: Boolean): Boolean =
-        request("POST", "/api/task/$id/delete", JSONObject().put("delete_file", deleteFile)) != null
+        responseOk(
+            request("POST", "/api/task/$id/delete", JSONObject().put("delete_file", deleteFile)),
+        )
 
     /**
      * 单任务限速（KB/s，0=不限）。依次试核心可能的接口名，哪个返回 2xx 用哪个；
@@ -716,7 +727,17 @@ object CoreApi {
         if (r != null && r.first in 200..299) {
             try {
                 val o = JSONObject(r.second)
-                if (o.optBoolean("ok", false)) return o.optInt("count", ids.size)
+                if (o.optBoolean("ok", false)) {
+                    // 核心批量端点回 results 逐条 ok，没有 count 字段；
+                    // 旧版缺 count 就按全部成功报，单条失败被吞（假成功）。
+                    val results = o.optJSONArray("results")
+                    if (results != null) {
+                        return (0 until results.length()).count {
+                            results.optJSONObject(it)?.optBoolean("ok", false) == true
+                        }
+                    }
+                    return o.optInt("count", ids.size)
+                }
             } catch (e: Exception) { }
         }
         var ok = 0
@@ -817,6 +838,7 @@ object CoreApi {
     fun clearDone(includeError: Boolean): Int {
         val text = request("POST", "/api/tasks/clear-done", JSONObject().put("include_error", includeError))
             ?: return -1
+        if (!responseOk(text)) return -1
         return try { JSONObject(text).optInt("removed", 0) } catch (e: Exception) { -1 }
     }
 

@@ -1714,17 +1714,33 @@ private fun BackupPage(
 
     fun executeImport(parsed: BackupData, strategy: BackupLogic.Strategy) {
         scope.launch {
-            withContext(Dispatchers.IO) {
+            // 快照写失败就中止导入：旧版吞掉失败照样导入，撤销时拿的是
+            // 上一次的旧快照，设置/任务回滚全错位。
+            val snapshotOk = withContext(Dispatchers.IO) {
                 try {
                     File(context.filesDir, "backup-snapshot.json")
                         .writeText(buildBackupJson(tasks, settings))
-                } catch (e: Exception) { }
+                    true
+                } catch (e: Exception) {
+                    false
+                }
+            }
+            if (!snapshotOk) {
+                Toast.makeText(
+                    context, "导入前快照没存上，已中止导入（没动任何设置和任务）",
+                    Toast.LENGTH_LONG,
+                ).show()
+                return@launch
             }
             hasSnapshot = true
             val restoredSettings = parsed.settings
             var settingsErr: String? = null
             if (restoredSettings != null && strategy != BackupLogic.Strategy.TASKS_ONLY) {
-                val effective = BackupLogic.applyStrategy(settings, restoredSettings, strategy)
+                // 目录回落与预览文案同口径：不存在的目录不写进设置
+                val sanitized = BackupLogic.sanitizeRestoredDirs(
+                    settings, restoredSettings,
+                ) { dir -> File(dir).let { it.isDirectory && it.canWrite() } }
+                val effective = BackupLogic.applyStrategy(settings, sanitized, strategy)
                 settingsErr = withContext(Dispatchers.IO) { CoreApi.saveSettings(effective) }
                 if (settingsErr != null) {
                     Toast.makeText(
@@ -1739,6 +1755,7 @@ private fun BackupPage(
             var bad = 0
             var skippedDone = 0
             var skippedExisting = 0
+            val importedUrls = mutableListOf<String>()
             val existingKeys = tasks.map { ImportPreviewLogic.dedupeKey(it.url) }.toSet()
             withContext(Dispatchers.IO) {
                 for (task in parsed.tasks) {
@@ -1754,6 +1771,7 @@ private fun BackupPage(
                     val err = CoreApi.add(task.url)
                     if (err == null) {
                         ok++
+                        importedUrls += task.url
                         if (task.state in setOf("paused", "error", "scheduled")) {
                             val added = CoreApi.fetchTasks(light = true)
                                 ?.filter { it.url == task.url }
@@ -1763,6 +1781,10 @@ private fun BackupPage(
                     } else bad++
                 }
             }
+            // 记下这次真导入的链接：撤销只删这些，不误删导入后手动加的任务
+            context.getSharedPreferences("blankdown", Context.MODE_PRIVATE).edit()
+                .putString("backup_imported_urls", importedUrls.joinToString("\n"))
+                .apply()
             if (ok > 0) DownloadService.ensureRunning(context)
             Toast.makeText(
                 context,
@@ -1903,16 +1925,39 @@ private fun BackupPage(
                 }
                 val snapshotUrls = snapshot.tasks.map { it.url }.toSet()
                 val currentUrls = tasks.map { it.url }.toSet()
+                // 只删上次导入真加进来的：旧版把「当前全部链接」当导入
+                // 名单，撤销会删掉导入后手动加的所有任务记录。
+                val importedUrls = (
+                    context.getSharedPreferences("blankdown", Context.MODE_PRIVATE)
+                        .getString("backup_imported_urls", "") ?: ""
+                    ).split('\n').filter { it.isNotEmpty() }.toSet()
                 val (toDeleteUrls, _) = BackupLogic.undoPlan(
-                    snapshotUrls, currentUrls, currentUrls,
+                    snapshotUrls, importedUrls, currentUrls,
                 )
                 var deleted = 0
+                var settingsErr: String? = null
                 withContext(Dispatchers.IO) {
-                    snapshot.settings?.let { CoreApi.saveSettings(it) }
-                    tasks.filter { it.url in toDeleteUrls }.forEach {
-                        if (CoreApi.deleteTask(it.id, false)) deleted++
+                    settingsErr = snapshot.settings?.let { CoreApi.saveSettings(it) }
+                    if (settingsErr == null) {
+                        tasks.filter { it.url in toDeleteUrls }.forEach {
+                            if (CoreApi.deleteTask(it.id, false)) deleted++
+                        }
+                        // 撤销成功后清快照与导入名单，按钮消失，不留着日后误删
+                        try {
+                            File(context.filesDir, "backup-snapshot.json").delete()
+                        } catch (e: Exception) { }
+                        context.getSharedPreferences("blankdown", Context.MODE_PRIVATE)
+                            .edit().remove("backup_imported_urls").apply()
                     }
                 }
+                if (settingsErr != null) {
+                    Toast.makeText(
+                        context, "撤销失败：设置没回滚（$settingsErr），任务没删，快照保留可重试",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return@launch
+                }
+                hasSnapshot = false
                 snapshot.settings?.let { onSettingsChange(it) }
                 Toast.makeText(
                     context, "已撤销导入：设置已回滚，删了 $deleted 条导入新增记录（文件保留）",

@@ -406,6 +406,12 @@ class MainActivity : ComponentActivity() {
                 android.content.pm.ShortcutInfo.Builder(this, id)
                     .setShortLabel(label)
                     .setLongLabel(label)
+                    // 带图标：无图标的动态快捷方式部分桌面不显示/显示空白
+                    .setIcon(
+                        android.graphics.drawable.Icon.createWithResource(
+                            this, android.R.drawable.stat_sys_download,
+                        ),
+                    )
                     .setRank(rank)
                     .setIntent(
                         Intent(this, MainActivity::class.java)
@@ -457,6 +463,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startClipPolling() {
+        // 同意门没选之前不读剪贴板：旧版只挡监听注册，onResume/焦点
+        // 轮询照样读（同意弹窗还挂着就先看剪贴板，与承诺不符）。
+        if (PrivacyConsent.shouldPrompt(
+                UiPrefs.consentState(this), UiPrefs.consentVersion(this),
+            )
+        ) return
         if (!ClipboardGuard.enabled(this) || clipPolling) return
         clipPolling = true
         clipHandler.post(clipPollRunnable)
@@ -617,6 +629,10 @@ class MainActivity : ComponentActivity() {
      */
     private fun checkClipboard() {
         try {
+            if (PrivacyConsent.shouldPrompt(
+                    UiPrefs.consentState(this), UiPrefs.consentVersion(this),
+                )
+            ) return // 同意门未选：不读剪贴板（所有入口统一挡）
             if (!ClipboardGuard.enabled(this)) return
             if (!hasWindowFocus()) return // 没焦点读不到（安卓 10+），等焦点回调/轮询
             val cm = clipboard ?: return
@@ -645,18 +661,22 @@ class MainActivity : ComponentActivity() {
             lastRawClip = text
             return
         }
-        lastRawClip = text
-        ClipboardGuard.saveClipFingerprint(this, text)
-        lastHandledLink = ""
-        if (text.isNullOrEmpty()) return
-        // 敏感剪贴板跳过（批6 P1-10）：系统标记敏感的内容不看
+        // 敏感剪贴板跳过（批6 P1-10）：系统标记敏感的内容不看，
+        // 且不存指纹——旧版先存指纹再判敏感，敏感内容也留了痕。
         try {
             val desc = clipboard?.primaryClip?.description
             if (Build.VERSION.SDK_INT >= 33 && desc?.extras?.getBoolean(
                     android.content.ClipDescription.EXTRA_IS_SENSITIVE,
                 ) == true
-            ) return
+            ) {
+                lastRawClip = text
+                return
+            }
         } catch (e: Exception) { }
+        lastRawClip = text
+        ClipboardGuard.saveClipFingerprint(this, text)
+        lastHandledLink = ""
+        if (text.isNullOrEmpty()) return
         val links = CoreApi.extractLinks(text)
         // 弱意图（长文夹链接）不弹窗（批6 P1-10）；私网地址不自动探测
         if (links.isNotEmpty() &&

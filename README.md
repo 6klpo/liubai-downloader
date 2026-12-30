@@ -84,7 +84,7 @@ BlankDown 没有账号系统、没有广告、没有第三方统计/广告 SDK�
 
 - 开发者：留白（6klpo）
 - 项目地址：https://github.com/6klpo/liubai-downloader
-- 版本：0.2.16（测试版）
+- 版本：0.2.17（测试版）
 - 参考声明：当前版本（过渡版）界面布局参考 FluxDown 手机版的路子，界面与下载核心代码自写，后期将整体替换为自有 UI。
 - 反馈与参与：[CONTRIBUTING.md](CONTRIBUTING.md)（提 Issue 前先看，链接只写域名）；安全漏洞走 [SECURITY.md](SECURITY.md) 私密通道，不要开公开 Issue。
 
