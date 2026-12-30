@@ -12,8 +12,8 @@ android {
         applicationId = "com.liubai.downloader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 21
-        versionName = "0.2.17"
+        versionCode = 22
+        versionName = "0.2.18"
         ndk {
             abiFilters += "arm64-v8a"
         }

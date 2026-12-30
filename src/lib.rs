@@ -1,5 +1,5 @@
 #![recursion_limit = "256"]
-//! BlankDown 留白下载器核心：直链多线程动态分段下载 + 种子/磁力下载，本地网页界面。
+//! BlankDown 留白下载器核心：直链多线程动态分段下载 + 种子/磁力下载，安卓原生界面后端。
 //! 借鉴思路（代码自写）：IDM 动态分段/剪贴板识别、aria2 断点续传、
 //! Motrix 简洁界面、FDM 自动分类、qBittorrent 做种信息。
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ const UA_ALT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 F
 /// Content-Encoding 识别兜底（gzip/deflate 单连接解压，br/zstd 明确报错），
 /// 绝不把压缩流当文件写盘。
 const ACCEPT_ENCODING_IDENTITY: &str = "identity, *;q=0";
-/// 外部接管头里不许注入的保留头（大小写不敏感）：注入 Accept-Encoding
+/// 外部传入头里不许注入的保留头（大小写不敏感）：注入 Accept-Encoding
 /// 会绕过 identity 策略，注入 Range/Host 等会污染分段账本。
 fn is_reserved_header(name: &str) -> bool {
     matches!(name.trim().to_ascii_lowercase().as_str(),
@@ -284,7 +284,7 @@ pub struct Settings {
     #[serde(default)] pub night_speed_limit_kbps: u64, // 夜间限速，0=关
     #[serde(default)] pub night_start_min: u64, // 分钟 of day
     #[serde(default)] pub night_end_min: u64,
-    #[serde(default)] pub tz_offset_mins: i64, // 本地时区偏移（安卓层写入；桌面按系统时区近似）
+    #[serde(default)] pub tz_offset_mins: i64, // 本地时区偏移（安卓层写入）
     #[serde(default = "d_true")] pub adaptive_shadow: bool, // 自适应调度影子模式：只算不执行
     #[serde(default = "d_true")] pub domain_stats_enabled: bool, // 域名账本（可关可清，不进备份/日志）
     #[serde(default)] pub integrity_patrol_mode: u64, // 0关 1充电+空闲 2手动
@@ -1470,7 +1470,7 @@ impl TaskMeta {
 pub struct HttpTask {
     id: u64,
     url: String,
-    headers: Vec<(String, String)>, // Cookie/Referer 等（浏览器接管时带入）
+    headers: Vec<(String, String)>, // Cookie/Referer 等（外部传入时带入）
     name: Mutex<String>,
     path: Mutex<Option<PathBuf>>,
     total: AtomicU64,
@@ -1983,7 +1983,7 @@ fn remember_dismissed(link: &str) {
 }
 // ---------- 本机接口鉴权 token ----------
 // 核心启动生成随机 token 写 data_dir/core-token.txt（0600），安卓侧读同一文件，
-// 请求带 header X-BlankDown-Token 或 ?token=。桌面 ui 同源打开时走 ?token= 兼容。
+// 请求带 header X-BlankDown-Token。
 fn core_token() -> String {
     static TOKEN: OnceLock<String> = OnceLock::new();
     TOKEN.get_or_init(|| {
@@ -2705,7 +2705,7 @@ fn entry_from_saved(st: SavedTask, id_override: Option<u64>) -> Arc<TaskEntry> {
     }
 }
 
-// ---------- 直链探测（智能接管判断也用它） ----------
+// ---------- 直链探测 ----------
 #[derive(Clone)]
 pub struct Probe {
     pub total: Option<u64>,
@@ -3628,29 +3628,6 @@ fn friendly_error_text(raw_in: &str) -> String {
     }
 }
 
-/// 智能接管判断：能下才接管，不能下放行给浏览器。
-pub fn judge_takeover(url: &str, extra: &[(String, String)]) -> (bool, String) {
-    let lower = url.to_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return (false, "不是直链".into());
-    }
-    match probe(url, extra) {
-        Ok(p) => {
-            if is_login_page_probe(&p) {
-                return (false, "返回的是网页不是文件，交给浏览器".into());
-            }
-            if p.total.is_none() && !p.range_ok {
-                return (false, "服务器不给文件大小也不支持断点续传（可能是流媒体），交给浏览器".into());
-            }
-            if p.total.map(|t| t < 1024 * 1024).unwrap_or(false) {
-                return (false, "小文件浏览器下就够了".into());
-            }
-            (true, format!("可接管：{}，{}，{}", p.filename, p.total.map(|t| format!("{} 字节", t)).unwrap_or_default(), if p.range_ok { "支持多段" } else { "仅单段" }))
-        }
-        Err(e) => (false, format!("探测失败不接管：{e}")),
-    }
-}
-
 // ---------- 直链下载引擎：动态分段 + work stealing（借鉴 IDM） ----------
 /// v0.2.8 智能模式活跃连接保底：至少 8 条（线程上限更低时按上限；
 /// 429/503 记下的域名并发上限 conn_cap 更低时按 conn_cap，conn_cap=0 表示无上限）。
@@ -3806,7 +3783,7 @@ pub struct AddOptions {
     pub note: String,
     pub tags: Vec<String>,
     pub desired_name: Option<String>,
-    pub filename: Option<String>, // 浏览器接管文件名优先
+    pub filename: Option<String>, // 外部指定文件名优先
     pub incognito: bool,
     pub auto_unzip: bool,
     pub backup_urls: Vec<String>,
@@ -3832,7 +3809,7 @@ pub fn add_http(url: String, headers: Vec<(String, String)>) -> u64 {
 }
 pub fn add_http_opts(url: String, headers: Vec<(String, String)>, mut opts: AddOptions) -> u64 {
     // 入口规范化：中文域名/路径在此转成可请求形态，存任务的就是规范形；
-    // 接管头在此剔除保留头，存进去的就干净
+    // 外部头在此剔除保留头，存进去的就干净
     let url = normalize_http_url(&url);
     let headers = sanitize_external_headers(&headers);
     opts.backup_urls = opts.backup_urls.iter().map(|u| normalize_http_url(u)).collect();
@@ -3940,7 +3917,7 @@ pub fn add_link(link: &str, headers: Vec<(String, String)>, mut opts: AddOptions
         return Err("FTP/SFTP 链接当前版本还下不了（协议未接入），请用 http/https 直链或磁力。".into());
     }
     if lower_link.split(['?', '#']).next().map(|p| p.ends_with(".m3u8")).unwrap_or(false) {
-        return Err("这是 HLS 流媒体播放列表（.m3u8），当前版本不接管流媒体下载。".into());
+        return Err("这是 HLS 流媒体播放列表（.m3u8），当前版本不支持流媒体下载。".into());
     }
     if let Some(h) = &opts.expected_sha256 {
         if normalize_expected_hash(h).is_none() {
@@ -4853,7 +4830,7 @@ fn enrich_from_probe(task: &Arc<HttpTask>, settings: Settings) {
             *task.hash_source.lock().unwrap_or_else(|e| e.into_inner()) = p.digest_source.clone();
         }
     }
-    // 浏览器文件名优先（desired_name），探测名只作兜底
+    // 外部指定文件名优先（desired_name），探测名只作兜底
     let probe_name = task.meta.desired_name.lock().unwrap_or_else(|e| e.into_inner()).clone()
         .map(|n| sanitize_filename(&n)).filter(|n| !n.is_empty())
         .unwrap_or_else(|| p.filename.clone());
@@ -7618,21 +7595,6 @@ pub fn looks_like_download_link(text: &str) -> bool {
 }
 
 // ---------- 剪贴板识别（借鉴 IDM/Motrix，只认链接样子，隐私优先） ----------
-#[cfg(not(target_os = "android"))]
-fn clipboard_thread() {
-    let app = app();
-    loop {
-        std::thread::sleep(Duration::from_secs(1));
-        if !app.settings.lock().unwrap_or_else(|e| e.into_inner()).clipboard_watch {
-            continue;
-        }
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            if let Ok(text) = cb.get_text() {
-                report_clipboard(&text);
-            }
-        }
-    }
-}
 /// 免打扰剪贴板：直接建任务并记住这条链接，剪贴板里还是它时不再重复建。
 /// 种子功能关闭时不偷偷建失败任务，只给一条原因提示。
 fn silent_add_clipboard(link: &str) {
@@ -8936,34 +8898,10 @@ fn task_json_with(entry: &TaskEntry, settings: &Settings) -> serde_json::Value {
     }
 }
 
-// ---------- 本地网页界面服务 ----------
-const UI_HTML: &str = include_str!("../ui/ui.html");
-
-thread_local! {
-    static CURRENT_ORIGIN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-/// CORS 只允许无 Origin（非浏览器客户端）或 localhost 来源；允许时回显该 Origin，绝不用 *。
-fn allowed_origin(origin: Option<&str>) -> Option<String> {
-    let origin = origin?;
-    let rest = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"))?;
-    let host = rest.split(['/', ':']).next().unwrap_or("");
-    if matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
-        Some(origin.to_string())
-    } else {
-        None
-    }
-}
 fn json_response(v: serde_json::Value) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
     let body = serde_json::to_vec(&v).unwrap_or_default();
-    let mut resp = tiny_http::Response::from_data(body)
-        .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap());
-    let origin = CURRENT_ORIGIN.with(|o| o.borrow().clone());
-    if let Some(origin) = origin {
-        if let Ok(h) = tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], origin.as_bytes()) {
-            resp = resp.with_header(h);
-        }
-    }
-    resp
+    tiny_http::Response::from_data(body)
+        .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap())
 }
 fn json_status(v: serde_json::Value, status: u16) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
     json_response(v).with_status_code(status)
@@ -10102,85 +10040,6 @@ fn migrate_dir_execute(new_dir: &str) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({"ok": true, "moved": moved, "skipped": skipped}))
 }
 
-// ---------- 浏览器接管配对（P0-14）：一次性码换 scoped 扩展令牌，只存哈希 ----------
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum OriginKind { None, Local, Extension, Other }
-fn origin_kind(origin: Option<&str>) -> OriginKind {
-    let Some(o) = origin else { return OriginKind::None };
-    if o.starts_with("chrome-extension://") || o.starts_with("moz-extension://")
-        || o.starts_with("safari-web-extension://") {
-        return OriginKind::Extension;
-    }
-    if allowed_origin(Some(o)).is_some() { OriginKind::Local } else { OriginKind::Other }
-}
-struct PairState { code_hash: String, expires_at: u64, attempts: u32 }
-fn pair_state() -> &'static Mutex<Option<PairState>> {
-    static P: OnceLock<Mutex<Option<PairState>>> = OnceLock::new();
-    P.get_or_init(|| Mutex::new(None))
-}
-fn sha256_hex_str(s: &str) -> String {
-    let mut h = Sha256::new(); h.update(s.as_bytes());
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
-fn ext_tokens_path() -> PathBuf { data_dir().join("ext-tokens.json") }
-fn load_ext_tokens() -> Vec<serde_json::Value> {
-    parse_with_bak::<Vec<serde_json::Value>>(&ext_tokens_path()).unwrap_or_default()
-}
-fn save_ext_tokens(v: &[serde_json::Value]) -> Result<(), String> {
-    atomic_write(&ext_tokens_path(), &serde_json::to_string(v).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())
-}
-fn pair_start() -> serde_json::Value {
-    let code = format!("{:06}", (now_unix() ^ (std::process::id() as u64).wrapping_mul(2654435761)
-        ^ random_hex_32().bytes().take(4).fold(0u64, |a, b| a * 31 + b as u64)) % 1_000_000);
-    *pair_state().lock().unwrap_or_else(|e| e.into_inner()) = Some(PairState {
-        code_hash: sha256_hex_str(&code), expires_at: now_unix() + 300, attempts: 0 });
-    serde_json::json!({"ok": true, "code": code, "expires_in": 300})
-}
-fn pair_claim(code: &str, name: &str, origin: &str) -> Result<serde_json::Value, String> {
-    let mut guard = pair_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(state) = guard.as_mut() else { return Err("没有待配对的验证码，先在桌面端生成。".into()) };
-    if now_unix() > state.expires_at {
-        *guard = None;
-        return Err("验证码过期了，重新生成一个。".into());
-    }
-    if sha256_hex_str(code.trim()) != state.code_hash {
-        state.attempts += 1;
-        if state.attempts >= 5 {
-            *guard = None;
-            return Err("验证码错太多次已作废，重新生成。".into());
-        }
-        return Err("验证码不对。".into());
-    }
-    *guard = None; // 单次使用
-    drop(guard);
-    let token = random_hex_32();
-    let mut tokens = load_ext_tokens();
-    let id = new_uuid();
-    tokens.push(serde_json::json!({"id": id, "name": name.chars().take(40).collect::<String>(),
-        "origin": origin, "token_hash": sha256_hex_str(&token),
-        "created_at": now_unix(), "last_used_at": now_unix()}));
-    save_ext_tokens(&tokens)?;
-    Ok(serde_json::json!({"ok": true, "token": token, "id": id, "protocol": 1}))
-}
-fn ext_token_ok(given: &str, origin: &str) -> bool {
-    if given.is_empty() { return false; }
-    let hash = sha256_hex_str(given);
-    let mut tokens = load_ext_tokens();
-    let mut found = false;
-    for t in tokens.iter_mut() {
-        if t["token_hash"].as_str() == Some(hash.as_str())
-            && t["origin"].as_str() == Some(origin) {
-            t["last_used_at"] = serde_json::json!(now_unix());
-            found = true;
-        }
-    }
-    if found { let _ = save_ext_tokens(&tokens); }
-    found
-}
-fn ext_scope_allowed(method: &str, path: &str) -> bool {
-    matches!((method, path), ("POST", "/api/probe") | ("POST", "/api/add") | ("GET", "/api/ext/hello"))
-}
 fn handle_request(req: tiny_http::Request) {
     install_panic_hook();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -10225,66 +10084,25 @@ fn handle_request_inner(mut req: tiny_http::Request) {
             }
         }
     }
-    let origin_header = req.headers().iter()
-        .find(|h| h.field.to_string().eq_ignore_ascii_case("origin"))
-        .map(|h| h.value.as_str().to_string());
-    let cors_origin = allowed_origin(origin_header.as_deref());
-    CURRENT_ORIGIN.with(|o| *o.borrow_mut() = cors_origin.clone());
-    if method == "OPTIONS" {
-        // 预检不带 token，只验 Origin：无 Origin 或 localhost 才放行
-        if origin_header.is_some() && cors_origin.is_none() {
-            let _ = req.respond(tiny_http::Response::empty(403));
-            return;
-        }
-        let mut resp = tiny_http::Response::empty(204)
-            .with_header(tiny_http::Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET,POST,OPTIONS"[..]).unwrap())
-            .with_header(tiny_http::Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type, X-BlankDown-Token"[..]).unwrap());
-        if let Some(origin) = &cors_origin {
-            if let Ok(h) = tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], origin.as_bytes()) {
-                resp = resp.with_header(h);
-            }
-        }
-        let _ = req.respond(resp);
+    // 鉴权：只认安卓原生层（无 Origin）+ core token 请求头；
+    // 带 Origin 的网页/扩展请求一律拒，不再有桌面网页界面与浏览器扩展入口。
+    let has_origin = req.headers().iter()
+        .any(|h| h.field.to_string().eq_ignore_ascii_case("origin"));
+    if has_origin {
+        let _ = req.respond(json_status(serde_json::json!({"ok": false, "error": "未授权"}), 403));
         return;
     }
-    // 鉴权（P0-14）：core token 只认无 Origin/本机；扩展令牌只认扩展 Origin+白名单路由；
-    // 网页 Origin 一律拒；claim 必须扩展 Origin。core token 永不进扩展。
     if path.starts_with("/api") {
-        let kind = origin_kind(origin_header.as_deref());
-        let header_token = req.headers().iter()
+        let given = req.headers().iter()
             .find(|h| h.field.to_string().eq_ignore_ascii_case("x-blankdown-token"))
-            .map(|h| h.value.as_str().to_string());
-        let ext_token = req.headers().iter()
-            .find(|h| h.field.to_string().eq_ignore_ascii_case("x-blankdown-ext-token"))
-            .map(|h| h.value.as_str().to_string());
-        let query_token = url.split('?').nth(1).and_then(|q| {
-            q.split('&').find_map(|kv| kv.strip_prefix("token=")).map(|v| percent_decode(v))
-        });
-        let given = header_token.or(query_token).unwrap_or_default();
-        let authed = if path == "/api/pair/claim" {
-            kind == OriginKind::Extension
-        } else if let Some(et) = &ext_token {
-            kind == OriginKind::Extension
-                && ext_scope_allowed(&method, &path)
-                && ext_token_ok(et, origin_header.as_deref().unwrap_or(""))
-        } else {
-            matches!(kind, OriginKind::None | OriginKind::Local) && token_matches(&given)
-        };
-        if !authed {
+            .map(|h| h.value.as_str().to_string())
+            .unwrap_or_default();
+        if !token_matches(&given) {
             let _ = req.respond(json_status(serde_json::json!({"ok": false, "error": "未授权"}), 401));
             return;
         }
-        if kind == OriginKind::Extension {
-            CURRENT_ORIGIN.with(|o| *o.borrow_mut() = origin_header.clone());
-        }
     }
     match (method.as_str(), path.as_str()) {
-        ("GET", "/") => {
-            let _ = req.respond(
-                tiny_http::Response::from_string(UI_HTML)
-                    .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap()),
-            );
-        }
         ("GET", "/api/tasks") => {
             let entries: Vec<Arc<TaskEntry>> = app.tasks.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let settings = current_settings();
@@ -10390,27 +10208,6 @@ fn handle_request_inner(mut req: tiny_http::Request) {
         ("POST", "/api/tasks/resume-all") => {
             let n = resume_all_tasks();
             let _ = req.respond(json_response(serde_json::json!({"ok": true, "count": n})));
-        }
-        ("POST", "/api/probe") => {
-            // 浏览器扩展智能接管：先探测，能下才接管
-            let body = read_body(&mut req);
-            let link = body["url"].as_str().unwrap_or("").trim().to_string();
-            let mut headers: Vec<(String, String)> = Vec::new();
-            if let Some(h) = body["headers"].as_object() {
-                for (k, v) in h {
-                    if let Some(v) = v.as_str() {
-                        headers.push((k.clone(), v.to_string()));
-                    }
-                }
-            }
-            let (take, reason) = judge_takeover(&link, &headers);
-            let detail = probe(&link, &headers).ok().map(|p| serde_json::json!({
-                "total": p.total, "filename": p.filename, "content_type": p.content_type,
-                "range_ok": p.range_ok, "final_url": p.final_url, "attachment": p.attachment,
-                "digest_source": p.digest_source,
-                "login_page": is_login_page_probe(&p),
-                "link_expires_at": link_expires_at(&link)}));
-            let _ = req.respond(json_response(serde_json::json!({"take": take, "reason": reason, "probe": detail})));
         }
         ("GET", "/api/settings") => {
             let s = app.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -10592,36 +10389,6 @@ fn handle_request_inner(mut req: tiny_http::Request) {
                 Some(e) => serde_json::json!({"ok": false, "error": e}),
                 None => serde_json::json!({"ok": true}),
             }));
-        }
-        ("POST", "/api/pair/start") => {
-            let _ = req.respond(json_response(pair_start()));
-        }
-        ("GET", "/api/pair/list") => {
-            let list: Vec<_> = load_ext_tokens().iter().map(|t| serde_json::json!({
-                "id": t["id"], "name": t["name"], "origin": t["origin"],
-                "created_at": t["created_at"], "last_used_at": t["last_used_at"]})).collect();
-            let _ = req.respond(json_response(serde_json::json!({"ok": true, "paired": list})));
-        }
-        ("POST", "/api/pair/revoke") => {
-            let body = read_body(&mut req);
-            let id = body["id"].as_str().unwrap_or("");
-            let mut tokens = load_ext_tokens();
-            tokens.retain(|t| t["id"].as_str() != Some(id));
-            let _ = save_ext_tokens(&tokens);
-            let _ = req.respond(json_response(serde_json::json!({"ok": true})));
-        }
-        ("POST", "/api/pair/claim") => {
-            let body = read_body(&mut req);
-            match pair_claim(body["code"].as_str().unwrap_or(""),
-                             body["name"].as_str().unwrap_or("浏览器扩展"),
-                             origin_header.as_deref().unwrap_or("")) {
-                Ok(v) => { let _ = req.respond(json_response(v)); }
-                Err(e) => { let _ = req.respond(json_response(serde_json::json!({"ok": false, "error": e}))); }
-            }
-        }
-        ("GET", "/api/ext/hello") => {
-            let _ = req.respond(json_response(serde_json::json!({"ok": true, "protocol": 1,
-                "app": "BlankDown", "version": env!("CARGO_PKG_VERSION")})));
         }
         ("POST", "/api/tasks/batch") => {
             let body = read_body(&mut req);
@@ -10871,7 +10638,7 @@ fn handle_request_inner(mut req: tiny_http::Request) {
     }
 }
 
-/// 启动服务（阻塞）。桌面和安卓共用。
+/// 启动服务（阻塞）。安卓原生层经 JNI 启动。
 pub fn run_server() {
     // 重复 nativeStart（Activity 重建）不重复起服务、不漂移端口
     static STARTED: AtomicBool = AtomicBool::new(false);
@@ -10883,8 +10650,9 @@ pub fn run_server() {
     let _ = core_token(); // 启动生成 token 写 core-token.txt，安卓侧读同一文件
     let app = app();
     let _ = std::fs::create_dir_all(&app.settings.lock().unwrap_or_else(|e| e.into_inner()).download_dir);
-    #[cfg(not(target_os = "android"))]
-    std::thread::spawn(clipboard_thread);
+    // 旧版浏览器扩展配对令牌作废并清掉，不留可用的扩展凭据
+    let _ = std::fs::remove_file(data_dir().join("ext-tokens.json"));
+    let _ = std::fs::remove_file(data_dir().join("ext-tokens.json.bak"));
     // 任务历史定期落盘：强杀/断电也不丢（最多丢几秒进度）
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_secs(3));
@@ -10946,17 +10714,6 @@ pub fn run_server() {
     for t in threads {
         let _ = t.join();
     }
-}
-
-pub fn open_browser() {
-    // 桌面 ui 同源带 token 打开，ui 侧从 ?token= 取了带到 /api 请求上
-    let url = format!("http://127.0.0.1:{PORT}/?token={}", core_token());
-    #[cfg(windows)]
-    let _ = std::process::Command::new("cmd").args(["/c", "start", "", &url]).spawn();
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(&url).spawn();
 }
 
 // ---------- 安卓入口（JNI） ----------
@@ -11658,12 +11415,7 @@ mod tests {
     }
 
     #[test]
-    fn cors_origin_and_expected_hash() {
-        assert!(allowed_origin(None).is_none());
-        assert!(allowed_origin(Some("http://127.0.0.1:17890")).is_some());
-        assert!(allowed_origin(Some("http://localhost:3000")).is_some());
-        assert!(allowed_origin(Some("https://evil.example.com")).is_none());
-        assert!(allowed_origin(Some("http://127.0.0.1.evil.com")).is_none());
+    fn expected_hash_normalize() {
         assert_eq!(normalize_expected_hash(&"A".repeat(64)), Some("a".repeat(64)));
         assert!(normalize_expected_hash("xyz").is_none());
         assert!(normalize_expected_hash(&"g".repeat(64)).is_none());
@@ -12359,12 +12111,6 @@ mod tests {
         assert_eq!(guard_decide(true, 100, false, &d), GuardAction::PauseDownloads);
         d.guard_seed_on_metered = false;
         assert_eq!(guard_decide(true, 100, false, &d), GuardAction::PauseAll);
-        // 配对作用域
-        assert!(ext_scope_allowed("POST", "/api/add"));
-        assert!(!ext_scope_allowed("POST", "/api/settings"));
-        assert_eq!(origin_kind(Some("chrome-extension://abc")), OriginKind::Extension);
-        assert_eq!(origin_kind(Some("https://evil.example")), OriginKind::Other);
-        assert_eq!(origin_kind(None), OriginKind::None);
         // 导入预览去重/分类
         let preview = import_preview("https://example.com/a.bin\nhttps://example.com/a.bin\nmagnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567");
         assert_eq!(preview["valid_count"].as_u64(), Some(2));
@@ -12474,7 +12220,7 @@ mod tests {
         assert!(is_multipart_byteranges(Some("Multipart/ByteRanges; boundary=x")));
         assert!(!is_multipart_byteranges(Some("application/octet-stream")));
         assert!(!is_multipart_byteranges(None));
-        // 保留头过滤（大小写不敏感，外部接管头不许污染编码/Range）
+        // 保留头过滤（大小写不敏感，外部传入头不许污染编码/Range）
         let cleaned = sanitize_external_headers(&[
             ("Accept-Encoding".into(), "gzip".into()),
             ("range".into(), "bytes=0-1".into()),

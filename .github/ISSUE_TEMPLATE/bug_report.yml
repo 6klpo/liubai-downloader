@@ -30,7 +30,6 @@ body:
         - 直链（http/https）
         - 磁力链接
         - .torrent 种子文件
-        - 浏览器扩展接管
         - 与下载无关（界面/设置/其他）
     validations:
       required: true

@@ -1,6 +1,6 @@
 [package]
 name = "liubai-downloader"
-version = "0.2.17"
+version = "0.2.18"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "BlankDown 留白下载器：直链多线程动态分段 + 种子/磁力，两种合一"
@@ -25,7 +25,6 @@ libc = "0.2"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 librqbit = { version = "8.1", default-features = false, features = ["rust-tls"] }
-arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # 安卓上不用 aws-lc（交叉编译难），种子走 DHT/HTTP tracker，HTTPS tracker 不可用

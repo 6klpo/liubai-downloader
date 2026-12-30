@@ -1,8 +1,8 @@
 # BlankDown（留白下载器）
 
-直链多线程 + 种子/磁力，两种合一的下载器。用 Rust 写的，Windows 和安卓（鸿蒙手机用卓易通装普通 APK）都能用，核心下载逻辑共用。
+直链多线程 + 种子/磁力，两种合一的安卓下载器（鸿蒙手机用卓易通装普通 APK）。核心下载逻辑用 Rust 写，界面是安卓原生。
 
-安卓版是原生界面（Kotlin + Jetpack Compose，不是网页套壳）：浅色大圆角卡片、蓝色主色可切深色，底部悬浮导航分「下载 / 设置」加蓝色新建按钮，下载页有实时吞吐大卡、状态标签、分类标签，任务详情分常规/速度曲线/高级，设置分组子页。Windows 版打开程序自动在浏览器打开界面。
+安卓版是原生界面（Kotlin + Jetpack Compose，不是网页套壳）：浅色大圆角卡片、蓝色主色可切深色，底部悬浮导航分「下载 / 设置」加蓝色新建按钮，下载页有实时吞吐大卡、状态标签、分类标签，任务详情分常规/速度曲线/高级，设置分组子页。
 
 ## 下载与校验
 
@@ -32,14 +32,9 @@
 - **剪贴板识别**：复制了下载链接/磁力链接时自动提示添加。只识别像链接的内容，不看其他剪贴板内容，可在设置里关。
 - **自动分类**：按视频/音频/图片/文档/压缩包/程序/其他自动分文件夹，可在设置里关。
 - **线程数可调**：1–128，默认智能自适应（加连接涨速才继续加，不涨或报错就回收，不盲目全开）；分段可选智能/极速/固定段数。
-- **浏览器智能接管**（Chrome/Edge 扩展，`extension/` 目录）：浏览器开始下载时先暂停，把链接发给下载器探测（查文件大小、是否支持断点续传、是不是网页），**能下才接管，不能下就放行让浏览器自己下**，不像 IDM 那样抢过来又报错。带 Cookie/Referer，需要登录的文件也能接。
 - **失败友好处理**：直链失败自动重试、换浏览器标识、单线程降级；服务器不支持多段（如网盘直链限速）时明确提示是服务器限制，不是下载器的问题。不做绕过付费/破解限速的事。
 
 ## 用法
-
-### Windows
-双击 `liubai-downloader.exe`，浏览器会自动打开界面。粘贴链接点「下载」。
-浏览器接管扩展：Chrome/Edge 打开扩展管理页，开启开发者模式，「加载已解压的扩展程序」选 `extension` 文件夹。
 
 ### 安卓 / 鸿蒙
 安装普通 APK（不是 XAPK），打开就是界面。其他应用里分享链接到「BlankDown」也能直接添加；复制下载链接后切回应用会提示添加。下载文件在 `Download/LiubaiDownloads`，按类型分好文件夹。
@@ -49,12 +44,6 @@
 需要 Rust（stable）。
 
 ```bash
-# 本机版
-cargo build --release
-
-# Windows 版（在 Linux 上交叉编译，需要 llvm-mingw + nasm，配置见 .cargo/config.toml）
-cargo build --release --target x86_64-pc-windows-gnu
-
 # 安卓核心库（需要 Android NDK）
 cargo build --release --lib --target aarch64-linux-android
 # APK 打包脚本（需要 Android SDK platform-34 + build-tools 34）
@@ -63,7 +52,7 @@ cargo build --release --lib --target aarch64-linux-android
 
 ## 借鉴说明
 
-当前版本（过渡版）的界面布局参考了 FluxDown 手机版的 UI 路子（实时吞吐卡、状态标签、底部悬浮导航等），界面代码自写并与核心下载逻辑分离存放（`ui/` 目录），后期将整体替换为自有 UI。功能思路参考 IDM（动态分段、剪贴板识别）、aria2（断点续传）、Motrix、Free Download Manager（自动分类）、qBittorrent（做种信息）；种子协议用开源库 librqbit。
+当前版本（过渡版）的界面布局参考了 FluxDown 手机版的 UI 路子（实时吞吐卡、状态标签、底部悬浮导航等），界面代码自写，后期将整体替换为自有 UI。功能思路参考 IDM（动态分段、剪贴板识别）、aria2（断点续传）、Motrix、Free Download Manager（自动分类）、qBittorrent（做种信息）；种子协议用开源库 librqbit。
 
 核心体验：点下载立刻开始下，信息探测在后台同时补全——先显示粗略文件名开始流式下载，准确大小/分段/分类随后逐步补上，不等探测完才开始。
 
@@ -84,7 +73,7 @@ BlankDown 没有账号系统、没有广告、没有第三方统计/广告 SDK�
 
 - 开发者：留白（6klpo）
 - 项目地址：https://github.com/6klpo/liubai-downloader
-- 版本：0.2.17（测试版）
+- 版本：0.2.18（测试版）
 - 参考声明：当前版本（过渡版）界面布局参考 FluxDown 手机版的路子，界面与下载核心代码自写，后期将整体替换为自有 UI。
 - 反馈与参与：[CONTRIBUTING.md](CONTRIBUTING.md)（提 Issue 前先看，链接只写域名）；安全漏洞走 [SECURITY.md](SECURITY.md) 私密通道，不要开公开 Issue。
 

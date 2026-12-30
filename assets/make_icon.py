@@ -38,6 +38,4 @@ for name,size in [('mipmap-mdpi',48),('mipmap-hdpi',72),('mipmap-xhdpi',96),('mi
     img.resize((size,size),Image.LANCZOS).save(os.path.join(d,'ic_launcher.png'))
     img.resize((size,size),Image.LANCZOS).save(os.path.join(d,'ic_launcher_round.png'))
 img.resize((512,512),Image.LANCZOS).save(os.path.join(ROOT,'assets/icon-512.png'))
-# ico multi-size
-img.save(os.path.join(ROOT,'assets/icon.ico'),sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
 print('ok')
