@@ -1,11 +1,59 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 数据提取规则（安卓 12+）：云备份和换机迁移都排除代理密码密文。
-     密钥在 Keystore 里不可导出，密文带过去也解不开，换机后让用户重填。 -->
+<!-- 数据提取规则（安卓 12+，批A）：allowBackup=false 只稳关云备份，部分厂商
+     D2D 换机迁移不看它、只看 device-transfer 段。两段同表全排除，堵后门：
+     含 cookie 的任务文件、剪贴板链接清单、日志、core-token 都不跟机。
+     代理密码密文密钥在 Keystore 带不走，换机后重填；远程日志同意换机重新明示。 -->
 <data-extraction-rules>
     <cloud-backup>
+        <!-- 全部私有数据都不靠系统备份/换机迁移带走：任务文件含 cookie/链接、日志与队列含域名记录、令牌设备绑定；换机走应用内导出备份（带剥离/预览）。新增 filesDir 文件默认加进本清单。 -->
+        <exclude domain="file" path="liubai-tasks.json" />
+        <exclude domain="file" path="liubai-settings.json" />
+        <exclude domain="file" path="liubai-journal.jsonl" />
+        <exclude domain="file" path="liubai-stats.json" />
+        <exclude domain="file" path="liubai-clipboard-dismissed.json" />
+        <exclude domain="file" path="liubai-import-snapshot.json" />
+        <exclude domain="file" path="liubai-next-id.txt" />
+        <exclude domain="file" path="liubai-panic.log" />
+        <exclude domain="file" path="dht.json" />
+        <exclude domain="file" path="ext-tokens.json" />
+        <exclude domain="file" path="core-token.txt" />
+        <exclude domain="file" path="core-port.txt" />
+        <exclude domain="file" path="blankdown.log" />
+        <exclude domain="file" path="blankdown.log.1" />
+        <exclude domain="file" path="remote-log-queue.jsonl" />
+        <exclude domain="file" path="backup-snapshot.json" />
+        <exclude domain="file" path="background.img" />
+        <exclude domain="file" path="background.mp4" />
+        <exclude domain="file" path="torrents" />
+        <exclude domain="file" path="crashes" />
         <exclude domain="sharedpref" path="blankdown_secrets.xml" />
+        <exclude domain="sharedpref" path="blankdown.xml" />
+        <exclude domain="sharedpref" path="remote_log_state.xml" />
     </cloud-backup>
     <device-transfer>
+        <!-- 全部私有数据都不靠系统备份/换机迁移带走：任务文件含 cookie/链接、日志与队列含域名记录、令牌设备绑定；换机走应用内导出备份（带剥离/预览）。新增 filesDir 文件默认加进本清单。 -->
+        <exclude domain="file" path="liubai-tasks.json" />
+        <exclude domain="file" path="liubai-settings.json" />
+        <exclude domain="file" path="liubai-journal.jsonl" />
+        <exclude domain="file" path="liubai-stats.json" />
+        <exclude domain="file" path="liubai-clipboard-dismissed.json" />
+        <exclude domain="file" path="liubai-import-snapshot.json" />
+        <exclude domain="file" path="liubai-next-id.txt" />
+        <exclude domain="file" path="liubai-panic.log" />
+        <exclude domain="file" path="dht.json" />
+        <exclude domain="file" path="ext-tokens.json" />
+        <exclude domain="file" path="core-token.txt" />
+        <exclude domain="file" path="core-port.txt" />
+        <exclude domain="file" path="blankdown.log" />
+        <exclude domain="file" path="blankdown.log.1" />
+        <exclude domain="file" path="remote-log-queue.jsonl" />
+        <exclude domain="file" path="backup-snapshot.json" />
+        <exclude domain="file" path="background.img" />
+        <exclude domain="file" path="background.mp4" />
+        <exclude domain="file" path="torrents" />
+        <exclude domain="file" path="crashes" />
         <exclude domain="sharedpref" path="blankdown_secrets.xml" />
+        <exclude domain="sharedpref" path="blankdown.xml" />
+        <exclude domain="sharedpref" path="remote_log_state.xml" />
     </device-transfer>
 </data-extraction-rules>

@@ -230,7 +230,22 @@
 <script>
 const $=id=>document.getElementById(id);
 let allTasks=[], detailId=null, detailTab='normal', stateFilter='all', catFilter='all', speedHist={}, startSeen={};
+const APP_VERSION='0.2.16';
 const stateName={probing:'探测中',downloading:'下载中',paused:'已暂停',done:'已完成',error:'失败'};
+// 连接判读字段（核心 task_json 下发，P0-3）：allowed=当前放行 worker 数，
+// conn_cap=本任务连接上限（0=不限），cap_source=上限来源。种子任务三项恒为 0/0/none，不展示。
+function capSourceName(src){
+  return {none:'无',host_memory:'域名记忆',http_403:'服务器 403 限连接',
+    http_429:'服务器 429 限流',http_503:'服务器 503 限流',
+    sequential:'不支持分段（顺序模式）'}[src]||String(src||'无');
+}
+function connCapText(t){return t.conn_cap>0?String(t.conn_cap):'不限';}
+function connInfoText(t){
+  if(!t||t.kind!=='http')return'';
+  let s='放行 '+(t.allowed||0)+' 连接';
+  if(t.conn_cap>0)s+=' · 上限 '+t.conn_cap+'（'+capSourceName(t.cap_source)+'）';
+  return s;
+}
 function fmtSize(n){if(!n)return'0 B';const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++;}return n.toFixed(i?2:0)+' '+u[i];}
 function fmtEta(s){if(!s)return'—';if(s<60)return s+' 秒';if(s<3600)return Math.floor(s/60)+' 分 '+(s%60)+' 秒';return Math.floor(s/3600)+' 小时 '+Math.floor(s%3600/60)+' 分';}
 function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
@@ -273,7 +288,10 @@ async function togglePauseAll(){
   const actives=allTasks.filter(t=>t.state==='downloading'||t.state==='probing');
   const paused=allTasks.filter(t=>t.state==='paused');
   const targets=actives.length?actives:paused, what=actives.length?'pause':'resume';
-  for(const t of targets)await fetch('/api/task/'+t.id+'/'+what,{method:'POST'});
+  if(!targets.length)return;
+  // 走核心批量端点一次提交（P0-21），别逐个调单任务接口：逐个暂停会把排队任务一个个拉起。
+  await fetch('/api/tasks/batch',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({action:what,ids:targets.map(t=>t.id)})});
   refresh();
 }
 async function acceptClip(){
@@ -311,6 +329,8 @@ function taskCard(t){
   if(t.state==='downloading')meta+='<span style="color:var(--blue);font-weight:650">'+fmtSize(t.speed)+'/s · '+pct.toFixed(1)+'%</span>';
   else meta+='<span>'+stateName[t.state]+(t.total?' · '+pct.toFixed(0)+'%':' · 大小确认中…')+'</span>';
   if(t.kind==='http'&&t.segments)meta+='<span>'+t.segments+' 段</span>';
+  if(t.kind==='http'&&(t.state==='downloading'||t.state==='probing')&&connInfoText(t))
+    meta+='<span>'+esc(connInfoText(t))+'</span>';
   const right=t.state==='done'
     ?'<button class="openbtn" title="打开" onclick="event.stopPropagation();openDetail('+t.id+')">↗</button>'
     :(t.state==='downloading'||t.state==='probing'
@@ -363,7 +383,9 @@ function renderDetail(){
       +'<text x="65" y="72" text-anchor="middle" font-size="21" font-weight="800" fill="var(--text)">'+pct.toFixed(0)+'%</text></svg>'
       +'<div class="legend"><div><span class="dot" style="background:#2563eb"></span>已下载 '+fmtSize(t.downloaded)+'</div>'
       +'<div><span class="dot" style="background:var(--chip)"></span>剩余 '+(t.total?fmtSize(t.total-t.downloaded):'未知')+'</div>'
-      +'<div><span class="dot" style="background:#38bdf8"></span>来源 '+(t.kind==='torrent'?'BitTorrent 对等网络':'HTTP 服务器'+(t.segments?' · '+t.segments+' 段':''))+'</div></div></div></div>';
+      +'<div><span class="dot" style="background:#38bdf8"></span>来源 '+(t.kind==='torrent'?'BitTorrent 对等网络':'HTTP 服务器'+(t.segments?' · '+t.segments+' 段':''))+'</div>'
+      +(t.kind==='http'?'<div><span class="dot" style="background:#f59e0b"></span>连接 '+esc(connInfoText(t))+'</div>':'')
+      +'</div></div></div>';
   }else if(detailTab==='speed'){
     body='<div class="card panel"><div class="grid4">'
       +'<div class="gcell"><div class="gl">当前速度</div><div class="gv">'+fmtSize(t.speed||0)+'/s</div></div>'
@@ -377,6 +399,11 @@ function renderDetail(){
       +'<div class="kv"><span class="k">协议</span><span class="v">'+(t.kind==='torrent'?'BitTorrent（种子/磁力）':'HTTP/HTTPS 直链')+'</span></div>'
       +'<div class="kv"><span class="k">状态</span><span class="v">'+stateName[t.state]+'</span></div>'
       +'<div class="kv"><span class="k">大小</span><span class="v">'+fmtSize(t.downloaded)+(t.total?' / '+fmtSize(t.total):'')+'</span></div>'
+      +(t.kind==='http'
+        ?'<div class="kv"><span class="k">放行连接</span><span class="v">'+(t.allowed||0)+'</span></div>'
+         +'<div class="kv"><span class="k">连接上限</span><span class="v">'+connCapText(t)+'</span></div>'
+         +'<div class="kv"><span class="k">上限来源</span><span class="v">'+esc(capSourceName(t.cap_source))
+         +(t.cap_source&&t.cap_source!=='none'?'（'+esc(t.cap_source)+'）':'')+'</span></div>':'')
       +(t.path?'<div class="kv"><span class="k">保存目录</span><span class="v">'+esc(t.path)+'</span></div>':'')
       +(t.url?'<div class="kv"><span class="k">地址</span><span class="v">'+esc(t.url)+'</span></div>':'')
       +'</div>';
@@ -421,7 +448,8 @@ function drawChart(hist){
 let settingsCache=null;
 const setGroups=[
   ['通用',[['appearance','◐','','外观','浅色 / 深色'],
-           ['about','ℹ️','','关于 BlankDown','版本 0.1.2 · AGPL-3.0']]],
+           ['pair','🔗','','浏览器接管配对','生成 6 位码给浏览器扩展'],
+           ['about','ℹ️','','关于 BlankDown','版本 '+APP_VERSION+' · AGPL-3.0']]],
   ['下载',[['dl','⚡','','下载设置','线程数、动态分段'],
            ['cat','🗂','','分类与识别','自动分类、剪贴板识别'],
            ['store','💾','','存储','下载文件夹']]],
@@ -450,12 +478,17 @@ async function openSub(key,title){
   else if(key==='store')html='<div class="srow"><label>下载文件夹</label><input type="text" id="dldir" value="'+esc(s.download_dir)+'"></div><div class="hint">新任务下到这里，自动分类开启时再按类型分子文件夹。</div>'+save;
   else if(key==='appearance')html='<div class="srow"><label>深色模式</label><span class="switch"><input type="checkbox" id="darkcb" '+(document.body.classList.contains('dark')?'checked':'')+'><span class="slider" onclick="toggleCb(\'darkcb\');toggleDark()"></span></span><span class="hint">浅色大圆角 / 深色毛玻璃，随时切换</span></div>';
   else if(key==='bt')html='<div class="hint" style="font-size:13.5px">磁力链接和 .torrent 文件链接都能下，基于开源库 librqbit。下完会自动做种（上传分享），不想做种在任务详情里暂停或删除。安卓版不支持 HTTPS tracker，DHT / HTTP tracker 可用。</div>';
+  else if(key==='pair')html='<div class="hint" style="font-size:13.5px">1. 点「生成配对码」；2. 打开浏览器扩展弹窗；3. 输入 6 位码。配对码 5 分钟有效、只能用一次。未配对时浏览器下载不受影响。</div>'
+    +'<div class="srow"><button class="savebtn" onclick="pairStart()">生成配对码</button>'
+    +'<span id="pairCode" style="font-size:32px;font-weight:bold;letter-spacing:6px"></span><span class="hint" id="pairCount"></span></div>'
+    +'<div id="pairList" class="hint" style="font-size:13.5px"></div>';
   else if(key==='about')html='<div class="kv"><span class="k">名称</span><span class="v">BlankDown（留白下载器）</span></div>'
-    +'<div class="kv"><span class="k">版本</span><span class="v">0.1.2（测试版）</span></div>'
+    +'<div class="kv"><span class="k">版本</span><span class="v">'+APP_VERSION+'（测试版）</span></div>'
     +'<div class="kv"><span class="k">功能</span><span class="v">直链多线程动态分段 + 断点续传；种子/磁力；剪贴板识别；自动分类；浏览器智能接管扩展</span></div>'
     +'<div class="kv"><span class="k">开源</span><span class="v">github.com/6klpo/liubai-downloader · AGPL-3.0</span></div>';
   $('subBody').innerHTML=html;
   showPage('setsub');
+  if(key==='pair'&&typeof pairRefresh==='function')pairRefresh();
 }
 async function loadSettings(){settingsCache=await (await fetch('/api/settings')).json();return settingsCache;}
 async function saveSettings(){
@@ -488,6 +521,33 @@ async function refresh(){
   }catch(e){}
 }
 renderSetMenu();loadSettings();refresh();setInterval(refresh,1000);
+</script>
+
+<!-- 浏览器接管配对：界面在设置子页（openSub 'pair'），这里只放逻辑 -->
+<script>
+let pairTimer=null;
+async function pairStart(){
+  const r=await (await fetch('/api/pair/start',{method:'POST'})).json();
+  const codeEl=document.getElementById('pairCode');
+  if(codeEl)codeEl.textContent=r.code||'';
+  let left=r.expires_in||300;
+  clearInterval(pairTimer);
+  pairTimer=setInterval(()=>{left--;const c=document.getElementById('pairCount');
+    if(c)c.textContent=left>0?('剩余 '+left+' 秒'):'已过期，重新生成';
+    if(left<=0)clearInterval(pairTimer);},1000);
+  pairRefresh();
+}
+async function pairRefresh(){
+  const listEl=document.getElementById('pairList');
+  if(!listEl)return;
+  const r=await (await fetch('/api/pair/list')).json();
+  listEl.innerHTML=(r.paired||[]).map(p=>
+    '<div>'+esc(p.name)+' <button data-id="'+esc(p.id)+'" onclick="pairRevoke(this.dataset.id)">撤销</button></div>').join('')||'暂无已配对扩展';
+}
+async function pairRevoke(id){
+  await fetch('/api/pair/revoke',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});
+  pairRefresh();
+}
 </script>
 </body>
 </html>

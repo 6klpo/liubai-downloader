@@ -1602,11 +1602,13 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "liubai-downloader"
-version = "0.2.14"
+version = "0.2.16"
 dependencies = [
  "anyhow",
  "arboard",
+ "flate2",
  "jni 0.21.1",
+ "libc",
  "librqbit",
  "librqbit-core",
  "rustls",

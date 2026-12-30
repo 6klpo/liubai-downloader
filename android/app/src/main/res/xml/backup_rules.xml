@@ -1,7 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 云备份规则（安卓 11 及以下 fullBackupContent）：代理密码密文不进备份。
-     密钥在 Keystore 里带不走，密文恢复到新机也解不开。allowBackup 本就是 false，
-     这里再明示排除，双保险。 -->
+<!-- 云备份规则（安卓 11 及以下 fullBackupContent，批A）：与 data_extraction_rules
+     同表全排除。allowBackup 本就是 false，这里明示排除双保险；
+     换机走应用内导出备份，不靠系统迁移。 -->
 <full-backup-content>
+    <!-- 全部私有数据都不靠系统备份/换机迁移带走：任务文件含 cookie/链接、日志与队列含域名记录、令牌设备绑定；换机走应用内导出备份（带剥离/预览）。新增 filesDir 文件默认加进本清单。 -->
+    <exclude domain="file" path="liubai-tasks.json" />
+    <exclude domain="file" path="liubai-settings.json" />
+    <exclude domain="file" path="liubai-journal.jsonl" />
+    <exclude domain="file" path="liubai-stats.json" />
+    <exclude domain="file" path="liubai-clipboard-dismissed.json" />
+    <exclude domain="file" path="liubai-import-snapshot.json" />
+    <exclude domain="file" path="liubai-next-id.txt" />
+    <exclude domain="file" path="liubai-panic.log" />
+    <exclude domain="file" path="dht.json" />
+    <exclude domain="file" path="ext-tokens.json" />
+    <exclude domain="file" path="core-token.txt" />
+    <exclude domain="file" path="core-port.txt" />
+    <exclude domain="file" path="blankdown.log" />
+    <exclude domain="file" path="blankdown.log.1" />
+    <exclude domain="file" path="remote-log-queue.jsonl" />
+    <exclude domain="file" path="backup-snapshot.json" />
+    <exclude domain="file" path="background.img" />
+    <exclude domain="file" path="background.mp4" />
+    <exclude domain="file" path="torrents" />
+    <exclude domain="file" path="crashes" />
     <exclude domain="sharedpref" path="blankdown_secrets.xml" />
+    <exclude domain="sharedpref" path="blankdown.xml" />
+    <exclude domain="sharedpref" path="remote_log_state.xml" />
 </full-backup-content>

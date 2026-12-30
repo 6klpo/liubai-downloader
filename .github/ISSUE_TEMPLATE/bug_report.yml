@@ -1,0 +1,67 @@
+name: 报告问题
+description: 下载不动、闪退、界面不对劲等——填齐环境信息才能复现
+title: "[问题] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issue 是公开的：**不要贴完整下载链接、磁力、账号密码、Cookie 或日志原文**，链接只写域名，截图先打码。
+        安全漏洞不要走这里，见 SECURITY.md 的私密通道。
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本
+      description: 设置 → 关于 BlankDown 里能看到，如 v0.2.16-beta
+      placeholder: v0.2.16-beta
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: 手机型号与系统
+      description: 如 华为畅享 90 Pro Max / 鸿蒙 7.0（卓易通），或 小米 14 / 安卓 15
+    validations:
+      required: true
+  - type: dropdown
+    id: link-type
+    attributes:
+      label: 链接类型
+      options:
+        - 直链（http/https）
+        - 磁力链接
+        - .torrent 种子文件
+        - 浏览器扩展接管
+        - 与下载无关（界面/设置/其他）
+    validations:
+      required: true
+  - type: dropdown
+    id: proxy
+    attributes:
+      label: 当时开了代理/魔法吗
+      options:
+        - 没开
+        - 开了（全局）
+        - 开了（分流/只代理部分应用）
+        - 不确定
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 一步一步写清怎么触发；链接只写域名，如 example.com 的大文件
+    validations:
+      required: true
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: 期望 vs 实际
+      description: 本来应该怎样，实际发生了什么（报错原文可以贴，记得抹掉链接和文件名）
+    validations:
+      required: true
+  - type: checkboxes
+    id: log
+    attributes:
+      label: 日志
+      options:
+        - label: 我愿意在维护者需要时提供应用内导出的脱敏日志（设置 → 导出日志）

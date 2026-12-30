@@ -1,0 +1,29 @@
+name: 功能建议 / 提问
+description: 想要的新功能，或使用上的问题
+title: "[建议] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        下载器不做绕过付费、破解限速、盗链之类的功能，这类建议不会采纳。
+        Issue 是公开的，不要贴完整下载链接、磁力或账号信息。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你遇到了什么问题 / 想达成什么
+      description: 先说场景，再说想要的功能——有时候已有功能就能解决
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你希望它怎么做
+    validations:
+      required: false
+  - type: input
+    id: version-device
+    attributes:
+      label: 应用版本与手机系统（提问时必填）
+      placeholder: v0.2.16-beta / 鸿蒙 7.0
+    validations:
+      required: false

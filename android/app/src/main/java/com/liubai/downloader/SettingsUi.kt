@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,6 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -89,6 +91,22 @@ data class SettingItem(
     val icon: ImageVector,
 )
 
+/** 版本号动态读 PackageInfo（P1-2）：发版只改 build.gradle.kts，不再写死两处。 */
+fun appVersionName(context: Context): String = try {
+    context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        ?.takeIf { it.isNotBlank() } ?: "未知"
+} catch (e: Exception) {
+    "未知"
+}
+
+fun appVersionCode(context: Context): Long = try {
+    val info = context.packageManager.getPackageInfo(context.packageName, 0)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode
+    else @Suppress("DEPRECATION") info.versionCode.toLong()
+} catch (e: Exception) {
+    0L
+}
+
 @Composable
 fun SettingsScreen(
     pal: Pal,
@@ -115,6 +133,7 @@ fun SettingsScreen(
         return
     }
     var query by remember { mutableStateOf("") }
+    val context = LocalContext.current
     val themeLabel = when (themeMode) { 0 -> "跟随系统"; 2 -> "深色模式"; else -> "浅色模式" }
     val packLabel = ThemePacks.getOrElse(UiPrefs.themePack) { ThemePacks[0] }.name
     val accentLabel = AccentColors.getOrElse(accent) { AccentColors[0] }.first
@@ -180,9 +199,23 @@ fun SettingsScreen(
             "导出/恢复任务与设置 · 清理已完成记录",
             BdIcons.File,
         ),
-        SettingItem("about", "关于", "关于 BlankDown", "版本 0.2.14 · AGPL-3.0", BdIcons.Search),
-    ).filter {
-        query.isBlank() || it.title.contains(query) || it.subtitle.contains(query) || it.group.contains(query)
+        SettingItem(
+            "privacy", "系统", "隐私",
+            "远程日志同意 · 隐私政策 · 应用锁 · 隐私显示",
+            BdIcons.Check,
+        ),
+        SettingItem(
+            "tools", "系统", "工具",
+            "文件校验 · 运行日志 · 统计 · 存储清理 · 反馈 · 检查更新",
+            BdIcons.Settings,
+        ),
+        SettingItem("about", "关于", "关于 BlankDown", "版本 ${appVersionName(context)} · AGPL-3.0", BdIcons.Search),
+    )
+    // 设置搜索单项索引（批7 P1-45）：搜具体设置项直达所在页
+    val searchHits = if (query.isBlank()) emptyList() else SettingsSearchIndex.search(query)
+    val visibleItems = if (query.isBlank()) items else items.filter { item ->
+        searchHits.any { it.page == item.page } ||
+            item.title.contains(query) || item.subtitle.contains(query)
     }
 
     LazyColumn(
@@ -202,7 +235,7 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-        val groups = items.groupBy { it.group }
+        val groups = visibleItems.groupBy { it.group }
         for ((group, groupItems) in groups) {
             item {
                 Text(
@@ -244,7 +277,37 @@ fun SettingsScreen(
                 }
             }
         }
-        if (items.isEmpty()) {
+        if (searchHits.isNotEmpty()) {
+            item {
+                Text("具体设置项", color = pal.sub, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 6.dp, top = 4.dp))
+            }
+            item {
+                Surface(shape = RoundedCornerShape(26.dp), color = pal.card, modifier = Modifier.fillMaxWidth()) {
+                    Column {
+                        searchHits.take(12).forEachIndexed { i, hit ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().clickable { onPage(hit.page) }
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(hit.title, color = pal.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("在「${items.firstOrNull { it.page == hit.page }?.title ?: hit.page}」里",
+                                        color = pal.sub, fontSize = 12.sp)
+                                }
+                                Icon(BdIcons.Back, contentDescription = null, tint = pal.sub,
+                                    modifier = Modifier.size(20.dp).graphicsLayer(rotationZ = 180f))
+                            }
+                            if (i < minOf(searchHits.size, 12) - 1) {
+                                Box(modifier = Modifier.fillMaxWidth().padding(start = 70.dp).height(1.dp).background(pal.line))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (visibleItems.isEmpty() && searchHits.isEmpty()) {
             item { Text("没有找到这个设置", color = pal.sub, modifier = Modifier.padding(8.dp)) }
         }
     }
@@ -278,6 +341,8 @@ fun SettingsSubPage(
         "torrent" -> "种子与磁力"
         "system" -> "系统与后台"
         "backup" -> "备份与清理"
+        "privacy" -> "隐私"
+        "tools" -> "工具"
         else -> "关于 BlankDown"
     }
     Column(
@@ -305,6 +370,8 @@ fun SettingsSubPage(
                     "torrent" -> TorrentPage(pal, settings, onSettingsChange)
                     "system" -> SystemPage(pal, settings, hasActiveTasks, onSettingsChange)
                     "backup" -> BackupPage(pal, tasks, settings, onSettingsChange, onRefresh)
+                    "privacy" -> PrivacyPage(pal)
+                    "tools" -> ToolsPage(pal, tasks, settings, onRefresh)
                     else -> AboutPage(pal)
                 }
             }
@@ -562,7 +629,30 @@ private fun AppearancePage(
     SwitchRow(pal, "隐藏任务来源", "打开后列表不显示 HTTP/BT、详情不显示来源地址，截图分享时不泄漏链接。", UiPrefs.hideSource) {
         UiPrefs.hideSource = it; UiPrefs.save(context)
     }
-    Text("状态栏和导航栏会跟界面背景同色。", color = pal.sub, fontSize = 13.sp)
+    Text("动画", color = pal.text, fontWeight = FontWeight.SemiBold)
+    val motion = UiPrefs.motionSettingState
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        listOf("full" to "完整动画", "reduced" to "减少动画").forEach { (value, label) ->
+            val selected = motion == value
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = if (selected) pal.primary else pal.chipBg,
+                modifier = Modifier.clickable {
+                    UiPrefs.saveMotionSetting(context, value)
+                },
+            ) {
+                Text(
+                    label, color = if (selected) Color.White else pal.sub, fontSize = 13.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                )
+            }
+        }
+    }
+    Text(
+        "减少动画会真停滑杆弹簧动画和视频背景播放；系统关了动画缩放或开省电模式时也自动降档。",
+        color = pal.sub, fontSize = 13.sp,
+    )
 }
 
 @Composable
@@ -684,10 +774,14 @@ private fun ClassifyPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange:
                     Text(dirText, color = pal.sub, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 TextButton(onClick = { editing = i }) { Text("编辑") }
-                if (settings.categories.size > 1) {
+                if (settings.categories.size > 1 &&
+                    !ImportPreviewLogic.isFallbackCategory(settings.categories, i)
+                ) {
                     TextButton(onClick = {
                         onSettingsChange(settings.copy(categories = settings.categories.filterIndexed { j, _ -> j != i }))
                     }) { Text("删除", color = Color(0xFFEF4444)) }
+                } else if (ImportPreviewLogic.isFallbackCategory(settings.categories, i)) {
+                    Text("兜底类", color = pal.sub, fontSize = 11.sp)
                 }
             }
         }
@@ -746,13 +840,35 @@ private fun ClassifyPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange:
                             Toast.makeText(context, "已经有叫「$cleanName」的分类了", Toast.LENGTH_SHORT).show()
                             return@Button
                         }
-                        val cat = CoreApi.Category(
-                            cleanName,
-                            exts.split(',', ' ', ';', '\n')
-                                .map { it.trim().trimStart('.').lowercase() }
-                                .filter { it.isNotEmpty() }.distinct(),
-                            dir.trim(),
+                        val rawExts = exts.split(',', ' ', ';', '\n')
+                            .map { it.trim() }.filter { it.isNotEmpty() }
+                        val invalid = ImportPreviewLogic.invalidExtensions(rawExts)
+                        if (invalid.isNotEmpty()) {
+                            Toast.makeText(
+                                context,
+                                "这些扩展名没保存：" + invalid.joinToString("；") { "${it.first}（${it.second}）" },
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                        val cleanExts = rawExts
+                            .filter { raw -> invalid.none { it.first == raw } }
+                            .map { it.trimStart('.').lowercase() }
+                            .filter { it.isNotEmpty() }.distinct()
+                        val conflicts = ImportPreviewLogic.categoryConflicts(
+                            settings.categories,
+                            if (editIndex >= 0) editIndex else settings.categories.size,
+                            cleanExts,
                         )
+                        if (conflicts.isNotEmpty()) {
+                            Toast.makeText(
+                                context,
+                                "注意：" + conflicts.joinToString("、") {
+                                    "${it.ext} 已被前面的「${it.occupiedBy}」占用，轮不到这个分类"
+                                },
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                        val cat = CoreApi.Category(cleanName, cleanExts, dir.trim())
                         val newCats = if (editIndex >= 0) {
                             settings.categories.mapIndexed { j, c -> if (j == editIndex) cat else c }
                         } else {
@@ -844,11 +960,39 @@ private fun StoragePage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
     }
 
     Text("新任务下到新目录，老任务文件不搬家。开启自动分类时文件进类型子文件夹。目录建不了会直接报错，不会偷偷换地方。", color = pal.sub, fontSize = 13.sp)
+    val spaceText = remember(settings.downloadDir) {
+        try {
+            val dir = File(settings.downloadDir.ifEmpty {
+                Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS,
+                ).absolutePath + "/LiubaiDownloads"
+            })
+            val stat = android.os.StatFs(dir.absolutePath)
+            val available = stat.availableBytes
+            val level = ToolsLogic.spaceLevel(available, 0)
+            "可用空间 ${fmtSize(available)}" + when (level) {
+                ToolsLogic.SpaceLevel.RED -> "（很紧张，大文件可能下不完）"
+                ToolsLogic.SpaceLevel.ORANGE -> "（偏紧，注意大文件）"
+                ToolsLogic.SpaceLevel.YELLOW -> "（还行）"
+                ToolsLogic.SpaceLevel.GREEN -> "（充足）"
+            }
+        } catch (e: Exception) {
+            "可用空间读不到"
+        }
+    }
+    Text(spaceText, color = pal.sub, fontSize = 13.sp)
+    Text(
+        "目录迁移（把老文件搬到新目录并更新记录）当前版本还没做，改目录只对新任务生效。",
+        color = pal.sub, fontSize = 13.sp,
+    )
 }
 
 @Composable
 private fun NetworkPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: (CoreApi.Settings) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var proxyText by remember(settings.proxyUrl) { mutableStateOf(settings.proxyUrl) }
+    var testingProxy by remember { mutableStateOf(false) }
     // 代理里带账号密码时默认密码样式遮住，可手动显示
     var proxyVisible by remember { mutableStateOf(false) }
     val proxyHasPassword = proxyText.contains("@") &&
@@ -863,10 +1007,10 @@ private fun NetworkPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
     val proxyCards = listOf(
         Triple("跟随系统", "留空", ""),
         Triple("本机 7890", "http", "http://127.0.0.1:7890"),
-        Triple("本机 1080", "socks5", "socks5://127.0.0.1:1080"),
+        Triple("本机 1080", "socks5h", "socks5h://127.0.0.1:1080"),
         Triple("本机 7891", "http", "http://127.0.0.1:7891"),
-        Triple("本机 10809", "socks5", "socks5://127.0.0.1:10809"),
-        Triple("本机 10808", "socks5", "socks5://127.0.0.1:10808"),
+        Triple("本机 10809", "socks5h", "socks5h://127.0.0.1:10809"),
+        Triple("本机 10808", "socks5h", "socks5h://127.0.0.1:10808"),
     )
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         proxyCards.chunked(3).forEach { rowCards ->
@@ -929,11 +1073,36 @@ private fun NetworkPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
             onClick = { onSettingsChange(settings.copy(proxyUrl = proxyText.trim())) },
             shape = RoundedCornerShape(14.dp),
         ) { Text("保存代理") }
+        Button(
+            onClick = {
+                if (testingProxy) return@Button
+                testingProxy = true
+                scope.launch {
+                    val msg = withContext(Dispatchers.IO) {
+                        CoreApi.testProxy(proxyText.trim())
+                    }
+                    testingProxy = false
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            shape = RoundedCornerShape(14.dp),
+        ) { Text(if (testingProxy) "测试中…" else "测试代理连接") }
         TextButton(onClick = {
             proxyText = ""
             onSettingsChange(settings.copy(proxyUrl = ""))
         }) { Text("清除（跟随系统）") }
     }
+    Text(
+        GuardNetworkLogic.vpnStatusText(DownloadService.isVpnActive(context)) +
+            "。开魔法下国内文件卡/403 时：把魔法切到规则模式（国内直连），" +
+            "或在魔法软件的分应用代理里把 BlankDown 排除；下国外文件再切回来。",
+        color = pal.sub, fontSize = 13.sp,
+    )
+    SwitchRow(
+        pal, "断网自动重试",
+        "断网/切网后自动接着下，不用手动点继续；关掉断网就停在失败等你处理。",
+        settings.networkAutoRetry,
+    ) { onSettingsChange(settings.copy(networkAutoRetry = it)) }
     if (settings.proxyPasswordNeedsRefill) {
         Text(
             "代理密码解不开了（换机或系统密钥失效），请把带密码的完整代理地址重新填一遍再保存；不重填的话代理会因没密码连不上。",
@@ -941,7 +1110,7 @@ private fun NetworkPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
         )
     }
     Text(
-        "支持 http:// 和 socks5:// 代理，可带账号密码（输入框会遮住密码）；只影响直链下载，种子连接不走这里。" +
+        "支持 http://、socks5:// 和 socks5h:// 代理（本机卡片用 socks5h，域名交给代理软件解析，开魔法时更稳），可带账号密码（输入框会遮住密码）；只影响直链下载，种子连接不走这里。" +
             "密码用系统 Keystore 加密存在本机（不可导出、不进备份和导出文件），换手机后要重新填。",
         color = pal.sub, fontSize = 13.sp,
     )
@@ -1046,6 +1215,11 @@ private fun TorrentPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
         onSettingsChange(settings.copy(btSeedEnabled = it))
     }
     Text(
+        "计费网络（移动数据/计费热点）默认暂停做种，连回不计费网络自动继续；" +
+            "想在计费网络硬做种，暂停后手动点继续即可（本次不再被守护覆盖）。",
+        color = pal.sub, fontSize = 13.sp,
+    )
+    Text(
         if (settings.btSeedRatioX100 == 0L) "分享率上限：不限"
         else "分享率上限：${settings.btSeedRatioX100 / 100.0}（上传量达到文件大小的 ${settings.btSeedRatioX100 / 100.0} 倍停）",
         color = pal.text, fontWeight = FontWeight.SemiBold,
@@ -1108,8 +1282,16 @@ private fun TorrentPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Button(
             onClick = {
-                onSettingsChange(settings.copy(btTrackers = trackers.trim()))
-                Toast.makeText(context, "已保存，重启应用后新会话生效", Toast.LENGTH_SHORT).show()
+                val report = ImportPreviewLogic.validateTrackers(trackers)
+                val (capped, over) = ImportPreviewLogic.capTrackers(report.valid)
+                onSettingsChange(settings.copy(btTrackers = capped.joinToString("\n")))
+                Toast.makeText(
+                    context,
+                    "Tracker 保存回报：${report.summary()}" +
+                        if (over > 0) "，超 64 条截断 $over 条" else "" +
+                        "。重启应用后新会话生效",
+                    Toast.LENGTH_LONG,
+                ).show()
             },
             shape = RoundedCornerShape(14.dp),
         ) { Text("保存 Tracker") }
@@ -1132,7 +1314,7 @@ private fun TorrentPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
     }
     Text(
         "已内置一批公开 Tracker，一键更新会联网拉最新列表替换；手动填的保存后重启应用（新会话）生效。" +
-            "安卓版走 DHT 和 HTTP tracker，HTTPS tracker 暂时用不了，个别种子找 peer 会慢。",
+            "安卓版走 DHT 和 HTTP tracker，HTTPS tracker 保留但不生效。私有种子只用自带 Tracker，不外加公开列表。",
         color = pal.sub, fontSize = 13.sp,
     )
 }
@@ -1143,7 +1325,7 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, hasActiveTasks: Boo
     SwitchRow(pal, "下载时保持屏幕常亮", "打开后下载中屏幕不自动熄；锁屏/后台防休眠的唤醒锁下载中始终持有，不用开这个。代价是明显费电。", settings.keepAwake) {
         onSettingsChange(settings.copy(keepAwake = it))
     }
-    SwitchRow(pal, "仅 WiFi 下载", "打开后切到移动数据自动暂停、连回 WiFi 自动继续（只继续被它暂停的，你手动操作的不会被覆盖）；代价是没 WiFi 时下不了。", settings.wifiOnly) {
+    SwitchRow(pal, "仅 WiFi 下载", "按计费口径判：计费网络（移动数据/计费热点）自动暂停、连回不计费网络自动继续；无外网的 WiFi 也会暂停等待。不限量套餐系统报不计费会放行。做种也一并停。", settings.wifiOnly) {
         onSettingsChange(settings.copy(wifiOnly = it))
         if (it) DownloadService.ensureRunning(context)
     }
@@ -1242,52 +1424,55 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, hasActiveTasks: Boo
     // 功课第 2 件（2026-12-29）通知自检行：权限给了但通知栏还是没有，多半是
     // 应用级通知或下载进度渠道被用户在系统设置里关了（createNotificationChannel
     // 再调也打不开，用户设置优先）。自检一眼定位，被关时给直达设置真按钮。
-    val notifyBlocked = remember(tick) {
-        try {
-            DownloadService.ensureChannels(context)
-            val nm = context.getSystemService(android.app.NotificationManager::class.java)
-            val importance = if (Build.VERSION.SDK_INT >= 26) {
-                nm?.getNotificationChannel(DownloadService.CHANNEL_PROGRESS)?.importance
-            } else {
-                null
-            }
-            notificationBlocked(nm?.areNotificationsEnabled() ?: true, importance)
-        } catch (e: Exception) {
-            null
-        }
-    }
+    val notifyHealth = remember(tick) { notifyHealthOf(context) }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                when (notifyBlocked) {
-                    NotificationBlocked.APP_DISABLED -> "通知自检：通知被系统关了（应用级）"
-                    NotificationBlocked.CHANNEL_DISABLED -> "通知自检：通知被系统关了（下载进度渠道）"
-                    null -> "通知自检：正常"
-                },
+                "通知自检：" + GuardNetworkLogic.notifyHealthText(notifyHealth),
                 color = pal.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
             )
             Text(
-                when (notifyBlocked) {
-                    NotificationBlocked.APP_DISABLED ->
-                        "系统里把 BlankDown 的通知整个关了，通知栏什么都看不到。点右边去打开。"
-                    NotificationBlocked.CHANNEL_DISABLED ->
-                        "「下载进度」通知渠道被关了，常驻进度进不了通知栏。点右边直达该渠道设置打开。"
-                    null -> "应用通知和下载进度渠道都没被系统关，通知栏能正常显示。"
+                when (notifyHealth) {
+                    GuardNetworkLogic.NotifyHealth.OK ->
+                        "应用通知和各渠道都没被系统关，通知栏能正常显示。"
+                    GuardNetworkLogic.NotifyHealth.PROGRESS_CHANNEL_FOLDED,
+                    GuardNetworkLogic.NotifyHealth.EVENT_CHANNEL_FOLDED ->
+                        "渠道被改成静默/折叠，通知会进静默区看着像没发。点右边直达渠道设置改回默认。"
+                    else -> "点右边直达系统设置打开。"
                 },
                 color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp),
             )
         }
-        if (notifyBlocked != null) {
+        if (notifyHealth != GuardNetworkLogic.NotifyHealth.OK) {
             Button(
                 onClick = {
-                    if (notifyBlocked == NotificationBlocked.CHANNEL_DISABLED) {
-                        openChannelNotificationSettings(context)
-                    } else {
+                    if (notifyHealth == GuardNetworkLogic.NotifyHealth.APP_DISABLED) {
                         openNotificationSettings(context)
+                    } else {
+                        openChannelNotificationSettings(context)
                     }
                 },
                 shape = RoundedCornerShape(14.dp),
             ) { Text("去打开") }
+        }
+    }
+    val exactGranted = remember(tick) { exactAlarmGranted(context) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                if (exactGranted) "精确闹钟：已允许" else "精确闹钟：未允许",
+                color = pal.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                if (exactGranted) "定时下载能准时开始。"
+                else "没允许时定时下载可能晚几分钟开始（普通闹钟），点右边去允许。",
+                color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+        if (!exactGranted) {
+            Button(onClick = { openExactAlarmSettings(context) }, shape = RoundedCornerShape(14.dp)) {
+                Text("去允许")
+            }
         }
     }
     SwitchRow(pal, "常驻进度通知", "下载中在通知栏常驻显示总进度和速度；关掉只留系统要求的最低保活通知，完成/失败提醒照常。", settings.notifyProgress) {
@@ -1322,7 +1507,7 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, hasActiveTasks: Boo
     SwitchRow(pal, "震动", "完成/失败通知震一下；关掉不震。", UiPrefs.notifyVibrate) {
         UiPrefs.notifyVibrate = it; UiPrefs.save(context)
     }
-    SwitchRow(pal, "远程日志", "默认开：每次下载的关键事件（探测、分段、速度、成功/失败原因）脱敏后上传，用来改进下载。链接只记域名，不记完整地址和账号信息；关掉立刻停止记录和上传。", UiPrefs.remoteLogEnabled) {
+    SwitchRow(pal, "远程日志", "默认开（同意后）：每次下载的关键事件脱敏后上传改进下载。链接只记域名；关掉立刻停止并删本地队列。同意状态和隐私政策在「隐私」页。", UiPrefs.remoteLogEnabled) {
         UiPrefs.remoteLogEnabled = it; UiPrefs.save(context)
         if (it) RemoteLog.maybeFlush(context) else RemoteLog.clearQueue(context)
     }
@@ -1396,17 +1581,33 @@ fun openBatterySettings(context: Context) {
     Toast.makeText(context, "这个环境打不开电池设置，去系统设置里搜「电池优化」给 BlankDown 放行", Toast.LENGTH_LONG).show()
 }
 
+/**
+ * 导出日志（P0-4）：绝不直接分享活文件 blankdown.log（分享期间还在写、
+ * 且原文可能带文件名/链接/账号）。先逐行过 RemoteLogLogic.sanitize 生成
+ * 脱敏快照副本到 cacheDir，只分享副本；调用前界面弹窗提醒（AboutPage）。
+ */
 fun shareLog(context: Context) {
     try {
         val f = File(context.filesDir, "blankdown.log")
         if (!f.exists() || f.length() == 0L) {
             logLine(context, "导出日志（此前暂无记录）")
         }
-        val uri = FileProvider.getUriForFile(context, "com.liubai.downloader.fileprovider", f)
+        val snapshot = try {
+            if (f.exists()) f.readText() else ""
+        } catch (e: Exception) {
+            ""
+        }
+        val sanitized = snapshot.lineSequence()
+            .joinToString("\n") { RemoteLogLogic.sanitize(it, maxLength = 2000) }
+        val copy = File(context.cacheDir, "blankdown-log-sanitized.txt")
+        copy.writeText(
+            "BlankDown 脱敏日志副本（文件名/链接/账号/令牌已隐藏，原文未分享）\n" + sanitized,
+        )
+        val uri = FileProvider.getUriForFile(context, "com.liubai.downloader.fileprovider", copy)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "BlankDown 日志")
+            putExtra(Intent.EXTRA_SUBJECT, "BlankDown 脱敏日志")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(intent, "导出日志").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -1431,6 +1632,11 @@ private fun BackupPage(
     val scope = rememberCoroutineScope()
     var confirmExport by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
+    var pendingImport by remember { mutableStateOf<BackupData?>(null) }
+    var importStrategy by remember { mutableStateOf(BackupLogic.Strategy.SMART_MERGE) }
+    var hasSnapshot by remember {
+        mutableStateOf(File(context.filesDir, "backup-snapshot.json").exists())
+    }
 
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
@@ -1500,63 +1706,83 @@ private fun BackupPage(
                     ).show()
                     return@launch
                 }
-                val restoredSettings = parsed.settings
-                var settingsErr: String? = null
-                if (restoredSettings != null) {
-                    // 备份不带代理密码：恢复时保留本机现有代理，别把密码冲掉
-                    val effective =
-                        if (restoredSettings.proxyUrl.isEmpty() && settings.proxyUrl.isNotEmpty()) {
-                            restoredSettings.copy(proxyUrl = settings.proxyUrl)
-                        } else {
-                            restoredSettings
-                        }
-                    // 先把设置真存进核心再添加任务：旧版只走界面去抖保存
-                    // （250ms 后才存），恢复的任务可能按旧下载目录/旧代理开下。
-                    settingsErr = withContext(Dispatchers.IO) { CoreApi.saveSettings(effective) }
-                    onSettingsChange(effective)
-                }
-                var ok = 0
-                var bad = 0
-                var skippedDone = 0
-                withContext(Dispatchers.IO) {
-                    for (task in parsed.tasks) {
-                        // 已下完且文件还在的不重复下（卸载重装恢复最常见）；
-                        // 文件没了（换手机）才重新添加。旧备份没记路径的
-                        // 已下完任务跳过并计数告知，不冒险多下一份。
-                        val fileExists = task.path?.let { File(it).isFile } ?: false
-                        if (!shouldRestoreBackupTask(task.state, task.path, fileExists)) {
-                            skippedDone++
-                            continue
-                        }
-                        if (CoreApi.add(task.url) == null) ok++ else bad++
-                    }
-                }
-                if (ok > 0) DownloadService.ensureRunning(context)
-                Toast.makeText(
-                    context,
-                    "恢复完成：添加任务 $ok 个" +
-                        (if (skippedDone > 0) "，已下完跳过 $skippedDone 个（不重复下）" else "") +
-                        (if (bad > 0) "（$bad 个没加上，可能已存在）" else "") +
-                        (when {
-                            restoredSettings == null -> ""
-                            settingsErr != null -> "，设置恢复失败：$settingsErr"
-                            else -> "，设置已恢复"
-                        }),
-                    Toast.LENGTH_LONG,
-                ).show()
-                logLine(
-                    context,
-                    "导入备份 添加 $ok 跳过已完成 $skippedDone 失败 $bad 设置 ${restoredSettings != null}",
-                )
-                onRefresh()
+                pendingImport = parsed
+                importStrategy = BackupLogic.Strategy.SMART_MERGE
             }
+        }
+    }
+
+    fun executeImport(parsed: BackupData, strategy: BackupLogic.Strategy) {
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                try {
+                    File(context.filesDir, "backup-snapshot.json")
+                        .writeText(buildBackupJson(tasks, settings))
+                } catch (e: Exception) { }
+            }
+            hasSnapshot = true
+            val restoredSettings = parsed.settings
+            var settingsErr: String? = null
+            if (restoredSettings != null && strategy != BackupLogic.Strategy.TASKS_ONLY) {
+                val effective = BackupLogic.applyStrategy(settings, restoredSettings, strategy)
+                settingsErr = withContext(Dispatchers.IO) { CoreApi.saveSettings(effective) }
+                if (settingsErr != null) {
+                    Toast.makeText(
+                        context, "设置恢复失败：$settingsErr，任务没导入。可撤销或重试。",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return@launch
+                }
+                onSettingsChange(effective)
+            }
+            var ok = 0
+            var bad = 0
+            var skippedDone = 0
+            var skippedExisting = 0
+            val existingKeys = tasks.map { ImportPreviewLogic.dedupeKey(it.url) }.toSet()
+            withContext(Dispatchers.IO) {
+                for (task in parsed.tasks) {
+                    val fileExists = task.path?.let { File(it).isFile } ?: false
+                    if (!shouldRestoreBackupTask(task.state, task.path, fileExists)) {
+                        skippedDone++
+                        continue
+                    }
+                    if (ImportPreviewLogic.dedupeKey(task.url) in existingKeys) {
+                        skippedExisting++
+                        continue
+                    }
+                    val err = CoreApi.add(task.url)
+                    if (err == null) {
+                        ok++
+                        if (task.state in setOf("paused", "error", "scheduled")) {
+                            val added = CoreApi.fetchTasks(light = true)
+                                ?.filter { it.url == task.url }
+                                ?.maxByOrNull { it.id }
+                            if (added != null) CoreApi.taskAction(added.id, "pause")
+                        }
+                    } else bad++
+                }
+            }
+            if (ok > 0) DownloadService.ensureRunning(context)
+            Toast.makeText(
+                context,
+                "恢复完成：添加任务 $ok 个" +
+                    (if (skippedDone > 0) "，已下完跳过 $skippedDone 个" else "") +
+                    (if (skippedExisting > 0) "，已存在跳过 $skippedExisting 个" else "") +
+                    (if (bad > 0) "，$bad 个没加上" else "") +
+                    (if (parsed.strippedCount > 0) "，${parsed.strippedCount} 条剥过令牌可能下不了" else "") +
+                    "。不满意可在本页撤销导入。",
+                Toast.LENGTH_LONG,
+            ).show()
+            logLine(context, "导入备份 添加 $ok 跳过已完成 $skippedDone 已存在 $skippedExisting 失败 $bad")
+            onRefresh()
         }
     }
 
     Text("备份导出", color = pal.text, fontWeight = FontWeight.SemiBold)
     Text(
         "把任务链接和全部设置导出成 JSON 文件，换手机或重装后可恢复。" +
-            "注意：备份里含下载链接和代理设置（可能带代理账号密码），别发给不信任的人。",
+            "导出时签名令牌、私有 Tracker 通行证和代理密码已剥除/脱敏；但链接本身仍是隐私，别发给不信任的人。剥过的任务恢复后可能下不了、代理密码需重填。",
         color = pal.sub, fontSize = 13.sp,
     )
     Button(onClick = { confirmExport = true }, shape = RoundedCornerShape(14.dp)) {
@@ -1564,7 +1790,7 @@ private fun BackupPage(
     }
     Text("备份恢复", color = pal.text, fontWeight = FontWeight.SemiBold)
     Text(
-        "选之前导出的 JSON：设置会覆盖当前设置，没下完的任务重新添加续下；已下完且文件还在的跳过不重复下，文件没了的会重新下载。",
+        "选之前导出的 JSON：先出预览（设置变更、任务新增/跳过、剥除条数），选策略确认后才导入；导入前自动存快照，可撤销。",
         color = pal.sub, fontSize = 13.sp,
     )
     Button(onClick = { importLauncher.launch("*/*") }, shape = RoundedCornerShape(14.dp)) {
@@ -1588,7 +1814,7 @@ private fun BackupPage(
 
     Text("清理已完成记录", color = pal.text, fontWeight = FontWeight.SemiBold)
     Text(
-        "只删已完成任务的记录，下好的文件保留不动。做种中的任务记录也会被清掉并停止做种，清之前想清楚。",
+        "只删已完成任务的记录，下好的文件保留不动。做种中的不清理（先停做种再清）。",
         color = pal.sub, fontSize = 13.sp,
     )
     Button(
@@ -1603,7 +1829,7 @@ private fun BackupPage(
             title = { Text("导出备份", color = pal.text, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "备份文件包含全部任务链接和设置，可能含代理账号密码等敏感信息。" +
+                    "备份含全部下载链接和设置。签名令牌、私有通行证、代理密码导出时已剥除/脱敏，但链接本身仍是隐私。" +
                         "请只存在自己手里，不要发到群里或公开网盘。",
                     color = pal.sub, fontSize = 13.sp,
                 )
@@ -1631,7 +1857,7 @@ private fun BackupPage(
             containerColor = pal.card,
             title = { Text("清理已完成记录", color = pal.text, fontWeight = FontWeight.Bold) },
             text = {
-                Text("只删记录、文件保留；做种中的会停止做种。确定清理？", color = pal.sub, fontSize = 13.sp)
+                Text("只删记录、文件保留；做种中的不清理。确定清理？", color = pal.sub, fontSize = 13.sp)
             },
             confirmButton = {
                 Button(
@@ -1655,15 +1881,147 @@ private fun BackupPage(
             },
         )
     }
+    if (hasSnapshot) {
+        Text("撤销上次导入", color = pal.text, fontWeight = FontWeight.SemiBold)
+        Text(
+            "设置/分类回导入前；导入新增的任务只删记录不删文件；导入前已有的任务保留当前进度。",
+            color = pal.sub, fontSize = 13.sp,
+        )
+        Button(onClick = {
+            scope.launch {
+                val snapshotText = withContext(Dispatchers.IO) {
+                    try {
+                        File(context.filesDir, "backup-snapshot.json").readText()
+                    } catch (e: Exception) {
+                        null
+                    }
+                }
+                val snapshot = snapshotText?.let { parseBackupJson(it, settings) }
+                if (snapshot == null) {
+                    Toast.makeText(context, "快照读不出来，没法撤销", Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                val snapshotUrls = snapshot.tasks.map { it.url }.toSet()
+                val currentUrls = tasks.map { it.url }.toSet()
+                val (toDeleteUrls, _) = BackupLogic.undoPlan(
+                    snapshotUrls, currentUrls, currentUrls,
+                )
+                var deleted = 0
+                withContext(Dispatchers.IO) {
+                    snapshot.settings?.let { CoreApi.saveSettings(it) }
+                    tasks.filter { it.url in toDeleteUrls }.forEach {
+                        if (CoreApi.deleteTask(it.id, false)) deleted++
+                    }
+                }
+                snapshot.settings?.let { onSettingsChange(it) }
+                Toast.makeText(
+                    context, "已撤销导入：设置已回滚，删了 $deleted 条导入新增记录（文件保留）",
+                    Toast.LENGTH_LONG,
+                ).show()
+                onRefresh()
+            }
+        }, shape = RoundedCornerShape(14.dp)) { Text("撤销上次导入") }
+    }
+
+    pendingImport?.let { parsed ->
+        val existingKeys = tasks.associate {
+            ImportPreviewLogic.dedupeKey(it.url) to it.state
+        }
+        var newCount = 0
+        var existingSkip = 0
+        var doneSkip = 0
+        for (task in parsed.tasks) {
+            val fileExists = task.path?.let { File(it).isFile } ?: false
+            when {
+                !shouldRestoreBackupTask(task.state, task.path, fileExists) -> doneSkip++
+                ImportPreviewLogic.dedupeKey(task.url) in existingKeys -> existingSkip++
+                else -> newCount++
+            }
+        }
+        val changed = if (parsed.settings != null) {
+            BackupLogic.changedSettingFields(settings, parsed.settings)
+        } else emptySet()
+        val preview = BackupLogic.Preview(
+            exportedAtMillis = parsed.exportedAtMillis,
+            version = parsed.version,
+            fromNewerVersion = parsed.version > BackupLogic.KNOWN_BACKUP_VERSION,
+            unknownFieldCount = parsed.unknownFieldCount,
+            taskTotal = parsed.tasks.size,
+            taskNew = newCount,
+            taskExistingSkip = existingSkip,
+            taskDoneSkip = doneSkip,
+            strippedCount = parsed.strippedCount,
+            settingChanges = BackupLogic.groupChanges(changed),
+            proxyNote = BackupLogic.proxyNote(settings, parsed.settings, importStrategy),
+            invalidDirs = listOfNotNull(
+                parsed.settings?.downloadDir?.takeIf {
+                    it.isNotEmpty() && !File(it).exists()
+                },
+            ),
+            inFlightWarning = tasks.any { it.active } &&
+                changed.any { it in setOf("speedLimitKbps", "maxConcurrent", "proxyUrl") },
+        )
+        AlertDialog(
+            onDismissRequest = { pendingImport = null },
+            containerColor = pal.card,
+            title = { Text("导入预览", color = pal.text, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier.heightIn(max = 440.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    preview.summaryLines().forEach {
+                        Text(it, color = pal.sub, fontSize = 13.sp)
+                    }
+                    Text("导入策略", color = pal.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    listOf(
+                        BackupLogic.Strategy.SMART_MERGE to "智能合并（推荐）：设置用备份，目录/代理保留本机",
+                        BackupLogic.Strategy.ALL to "全部用备份的（代理密码已脱敏仍保留本机）",
+                        BackupLogic.Strategy.TASKS_ONLY to "只导任务，不动设置",
+                    ).forEach { (strategy, label) ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                                .clickable { importStrategy = strategy }
+                                .padding(vertical = 4.dp),
+                        ) {
+                            androidx.compose.material3.RadioButton(
+                                selected = importStrategy == strategy,
+                                onClick = { importStrategy = strategy },
+                            )
+                            Text(label, color = pal.text, fontSize = 13.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val toImport = parsed
+                    val strategy = importStrategy
+                    pendingImport = null
+                    executeImport(toImport, strategy)
+                }, shape = RoundedCornerShape(14.dp)) { Text("确认导入") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingImport = null }) { Text("取消") }
+            },
+        )
+    }
 }
 
 @Composable
 private fun AboutPage(pal: Pal) {
     val context = LocalContext.current
+    var confirmShareLog by remember { mutableStateOf(false) }
+    var showPolicy by remember { mutableStateOf(false) }
     Text("BlankDown", color = pal.text, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-    Text("版本 0.2.14（测试版）", color = pal.sub, fontSize = 13.sp)
+    Text(
+        "版本 ${appVersionName(context)} · 构建 ${appVersionCode(context)}（测试版）",
+        color = pal.sub, fontSize = 13.sp,
+    )
     InfoLine(pal, "开发者", "留白（6klpo）")
-    InfoLine(pal, "许可证", "AGPL-3.0")
+    InfoLine(pal, "许可证", "AGPL-3.0（全文见仓库 LICENSE，应用内全文待打包）")
     Text("项目地址", color = pal.sub, fontSize = 12.sp)
     Text(
         "https://github.com/6klpo/liubai-downloader",
@@ -1703,9 +2061,34 @@ private fun AboutPage(pal: Pal) {
             },
             shape = RoundedCornerShape(14.dp),
         ) { Text("检查更新") }
-        TextButton(onClick = { shareLog(context) }) { Text("导出日志") }
+        TextButton(onClick = { confirmShareLog = true }) { Text("导出日志") }
+        TextButton(onClick = { showPolicy = true }) { Text("隐私政策") }
     }
-    Text("检查更新跳到 GitHub 发布页看最新版；导出日志把安卓层运行记录分享出去，排查后台被杀等问题时用。", color = pal.sub, fontSize = 13.sp)}
+    if (showPolicy) PrivacyPolicyDialog(pal) { showPolicy = false }
+    Text("检查更新跳到 GitHub 发布页看最新版；导出日志把安卓层运行记录分享出去，排查后台被杀等问题时用。", color = pal.sub, fontSize = 13.sp)
+    if (confirmShareLog) {
+        AlertDialog(
+            onDismissRequest = { confirmShareLog = false },
+            title = { Text("导出脱敏日志？") },
+            text = {
+                Text(
+                    "不会分享正在写的日志原文件。会先生成一份脱敏副本（文件名、完整链接、" +
+                        "账号密码、令牌、手机号等隐藏）再分享；副本仍可能含下载域名和错误信息，" +
+                        "发给别人前请自己再看一眼，确认没问题再发。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmShareLog = false
+                    shareLog(context)
+                }) { Text("生成脱敏副本并分享") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmShareLog = false }) { Text("取消") }
+            },
+        )
+    }
+}
 
 
 /**
@@ -1723,9 +2106,11 @@ fun NiceSlider(
     modifier: Modifier = Modifier,
 ) {
     var dragging by remember { mutableStateOf(false) }
+    // 动画档位真生效（批A）：减少动画时拇指缩放直接到位，不跑弹簧
+    val reducedMotion = UiPrefs.motionReduced(LocalContext.current)
     val thumbScale by animateFloatAsState(
-        targetValue = if (dragging) 1.35f else 1f,
-        animationSpec = spring(dampingRatio = 0.45f, stiffness = 420f),
+        targetValue = if (dragging && !reducedMotion) 1.35f else 1f,
+        animationSpec = if (reducedMotion) snap() else spring(dampingRatio = 0.45f, stiffness = 420f),
         label = "thumbScale",
     )
     val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.0001f)

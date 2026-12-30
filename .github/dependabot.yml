@@ -1,0 +1,34 @@
+# 依赖升级以 PR 形式进来：Actions 已固定完整 SHA，靠这里的 PR 提升级（合并前看构建是否绿）。
+# 单人项目防噪音：每周一次、同时最多 3 个 PR、小版本分组、大版本不自动开（手动评估再升）。
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      actions-minor-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    ignore:
+      - dependency-name: "*"
+        update-types: [version-update:semver-major]
+    groups:
+      cargo-minor-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: gradle
+    directory: /android
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    ignore:
+      - dependency-name: "*"
+        update-types: [version-update:semver-major]
+    groups:
+      gradle-minor-patch:
+        update-types: [minor, patch]

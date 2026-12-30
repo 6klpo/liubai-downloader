@@ -1,27 +1,43 @@
 package com.liubai.downloader
 
-import java.net.URLEncoder
 import java.security.MessageDigest
 
 /**
- * 把本地 .torrent 文件转成磁力链接并保留种子自带信息：
- * announce / announce-list 的 tracker、url-list 的 webseed、info.private 私有标记
- * 都解析出来，tracker/webseed 既拼进 magnet 的 tr=/ws=，也由 CoreApi.addTorrent
- * 作为独立字段传给核心，不再转磁力就丢。
+ * 本地 .torrent 入口（批A P0-7）：原始字节整份交给核心（torrent_bytes_b64），
+ * 绝不转磁力——转磁力会把 private 种子塞进公开会话（DHT+全局 tracker 照常
+ * announce，封号风险），且 tr= 里带 passkey 的私有 tracker 会落进任务 url 持久化。
+ * 这里只解析名称/私有标记给确认弹窗看，magnet 只保留裸 btih 供核心路由/去重，
+ * 不带 tr=/ws=/dn=。tracker/webseed/private 全部由核心从原始字节自己解析。
  * 解析带深度与大小上限，畸形/深嵌套 bencode 直接判失败，不爆栈。
  */
 object TorrentMagnet {
 
-    /** .torrent 文件大小上限（种子文件正常几十 KB~几 MB，超了多半不是种子）。 */
-    const val MAX_TORRENT_BYTES = 16 * 1024 * 1024
+    /**
+     * .torrent 文件大小上限。原始字节走 base64 进核心请求体，核心请求体上限
+     * 10MB，base64 膨胀 4/3，故种子上限压到 7MiB（编码后约 9.3MB 留余量）。
+     */
+    const val MAX_TORRENT_BYTES = 7 * 1024 * 1024
 
     data class TorrentInfo(
+        /** 裸磁力（只有 btih）：仅供核心路由/去重，不含 tracker/passkey。 */
         val magnet: String,
         val name: String?,
         val trackers: List<String>,
         val webseeds: List<String>,
         val isPrivate: Boolean,
-    )
+        /** .torrent 原始字节，添加时整份发核心；不落日志、不进备份。 */
+        val rawBytes: ByteArray,
+    ) {
+        // ByteArray 进 data class 默认按引用比，手动按内容比免得状态判断误判
+        override fun equals(other: Any?): Boolean =
+            other is TorrentInfo && magnet == other.magnet && name == other.name &&
+                isPrivate == other.isPrivate && rawBytes.contentEquals(other.rawBytes)
+        override fun hashCode(): Int = magnet.hashCode() * 31 + rawBytes.contentHashCode()
+    }
+
+    /** 原始字节 base64（核心 torrent_bytes_b64 字段）；纯函数可单测。 */
+    fun base64(bytes: ByteArray): String =
+        java.util.Base64.getEncoder().encodeToString(bytes)
 
     /** 解析失败返回 null。 */
     fun parse(bytes: ByteArray): TorrentInfo? {
@@ -36,21 +52,15 @@ object TorrentMagnet {
             val hash = digest.digest().joinToString("") { "%02x".format(it) }
             val trackers = top.trackers.distinct()
             val webseeds = top.webseeds.distinct()
-            val magnet = buildString {
-                append("magnet:?xt=urn:btih:").append(hash)
-                if (!top.name.isNullOrEmpty()) {
-                    append("&dn=").append(URLEncoder.encode(top.name, "UTF-8"))
-                }
-                for (tr in trackers) append("&tr=").append(URLEncoder.encode(tr, "UTF-8"))
-                for (ws in webseeds) append("&ws=").append(URLEncoder.encode(ws, "UTF-8"))
-            }
-            TorrentInfo(magnet, top.name, trackers, webseeds, top.isPrivate)
+            // 裸 btih：tr=/ws= 一律不拼（私有 tracker 的 passkey 不能进任务 url）
+            val magnet = "magnet:?xt=urn:btih:$hash"
+            TorrentInfo(magnet, top.name, trackers, webseeds, top.isPrivate, bytes)
         } catch (e: Exception) {
             null
         }
     }
 
-    /** 兼容旧调用：只要磁力链接（已含 tr=/ws=）。 */
+    /** 兼容旧调用：只要裸磁力（不含 tracker，添加种子请走原始字节）。 */
     fun fromTorrentBytes(bytes: ByteArray): String? = parse(bytes)?.magnet
 
     private class TopInfo(

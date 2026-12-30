@@ -119,7 +119,8 @@ private fun VideoBackground(file: File) {
             setOnPreparedListener { mp ->
                 mp.isLooping = true
                 mp.setVolume(0f, 0f) // 静音
-                start()
+                // 减少动画真生效（批A）：停在首帧不循环播放
+                if (!UiPrefs.motionReduced(context)) start()
             }
             setOnErrorListener { _, _, _ -> true }
         }
@@ -132,7 +133,9 @@ private fun VideoBackground(file: File) {
                 try { videoView.pause() } catch (e: Exception) { }
             }
             override fun onResume(owner: LifecycleOwner) {
-                try { videoView.start() } catch (e: Exception) { }
+                try {
+                    if (!UiPrefs.motionReduced(context)) videoView.start()
+                } catch (e: Exception) { }
             }
         }
         activity?.lifecycle?.addObserver(observer)
@@ -140,6 +143,12 @@ private fun VideoBackground(file: File) {
             activity?.lifecycle?.removeObserver(observer)
             try { videoView.stopPlayback() } catch (e: Exception) { }
         }
+    }
+    // 动画档位切换立刻生效：切减少动画暂停视频，切回完整动画恢复
+    LaunchedEffect(UiPrefs.motionSettingState) {
+        try {
+            if (UiPrefs.motionReduced(context)) videoView.pause() else videoView.start()
+        } catch (e: Exception) { }
     }
     AndroidView(
         factory = { videoView },

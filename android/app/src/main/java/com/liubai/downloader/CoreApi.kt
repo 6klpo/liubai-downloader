@@ -139,6 +139,30 @@ object CoreApi {
         val expectedSha256: String? = null,
         /** 定时开始时间（毫秒），0 = 非定时；以核心为准。 */
         val scheduledAtMillis: Long = 0,
+        /** P0-3 判读字段（核心下发同名字段，旧核心缺省 0/空）：智能模式当前放行连接数。 */
+        val allowed: Int = 0,
+        /** 当前并发上限，0 = 不限。 */
+        val connCap: Int = 0,
+        /** 上限来源（如 403/429/503/host/manual，核心定口径；空 = 未下发/无上限）。 */
+        val capSource: String = "",
+        /** 本任务累计撞 403/429/503 次数（核心计数）。 */
+        val http403: Int = 0,
+        val http429: Int = 0,
+        val http503: Int = 0,
+        /** 实际 SHA-256（核心下发时，批7 P1-31）；旧核心缺省 null。 */
+        val hashSha256: String? = null,
+        val autoRetryCount: Int = 0,
+        val nextRetryAtMillis: Long = 0,
+        /** 添加时间（核心补 created_at 后下发）；0 = 旧任务未知，不编造。 */
+        val createdAtMillis: Long = 0,
+        /** 靠 Cookie/请求头才能下（核心只下发有没有，批2 P0-28）。 */
+        val hasHeaders: Boolean = false,
+        /** 已知私有种子（核心下发，批2 P0-28）。 */
+        val isPrivate: Boolean = false,
+        /** 已降级顺序模式（不支持 Range，批6 P1-48）。 */
+        val sequentialMode: Boolean = false,
+        val note: String = "",
+        val tags: List<String> = emptyList(),
     ) {
         val progress: Float
             get() = if (total > 0) (downloaded.toFloat() / total).coerceIn(0f, 1f) else 0f
@@ -147,6 +171,8 @@ object CoreApi {
         // 核心没下发时归「其他」，不猜。
         val category: String get() = categoryName?.takeIf { it.isNotEmpty() } ?: "其他"
         val active: Boolean get() = state == "downloading" || state == "probing" || state == "queued"
+        val activeDownload: Boolean get() = active
+        val activeSeeding: Boolean get() = seeding
     }
 
     /** 自定义分类：名称 + 匹配扩展名 + 保存目录（相对下载目录的子文件夹名，或绝对路径；留空用分类名）。 */
@@ -195,7 +221,7 @@ object CoreApi {
         val btUploadLimitKbps: Long = 0,
         val btTrackers: String = "",
         // ---- 核心后续新增（容错：缺字段取默认，保存照发）----
-        val retryIntervalSecs: Int = 3,
+        val retryIntervalSecs: Int = 1, // 与核心默认对齐（批2 P0-26）
         val followLastDir: Boolean = false,
         val silentDownload: Boolean = false,
         /** 剪贴板监视的扩展名（逗号分隔）；核心默认预置常用类型。 */
@@ -205,11 +231,11 @@ object CoreApi {
         val hashCheck: Boolean = false,
         val wifiOnly: Boolean = false,
         /** 低电量自动停止阈值（百分比），0 = 关闭；守护按此值真生效。 */
-        val lowBatteryPercent: Int = 0,
+        val lowBatteryPercent: Int = 20, // 核心默认 20，0=显式关闭（批2 P0-26）
         /** 分段模式：smart 智能 / max 极速 / fixed 固定。 */
         val segmentMode: String = "smart",
         /** 固定分段时的段数 1..128。 */
-        val fixedSegments: Int = 8,
+        val fixedSegments: Int = 32, // 与核心默认对齐（批2 P0-26）
         /** 智能选择线程：连接上限自动调整，默认开；关掉用 threads 手动固定。 */
         val threadsAuto: Boolean = true,
         /** 代理密码在保险柜里解不开（换机/密钥失效），界面提示重填，不崩。 */
@@ -218,6 +244,8 @@ object CoreApi {
         val autoOpenOnComplete: Boolean = false,
         /** APK 下完自动拉起系统安装器（默认关，只拉起不静默安装）。 */
         val autoInstallApk: Boolean = false,
+        /** 断网自动重试（核心真生效，批2 P1-15 补界面模型）。 */
+        val networkAutoRetry: Boolean = true,
     )
 
     // categoryOf 只读不改，共用一份默认分类表，别每次调用重建 7 个分类的列表
@@ -305,7 +333,8 @@ object CoreApi {
      * Segment 对象白组装一遍。界面列表/详情要画分段格子，用默认完整版。
      */
     fun fetchTasks(light: Boolean = false): List<Task>? {
-        val text = request("GET", "/api/tasks") ?: return null
+        val text = (if (light) request("GET", "/api/tasks?light=1") else null)
+            ?: request("GET", "/api/tasks") ?: return null
         return try {
             val arr = JSONObject(text).optJSONArray("tasks") ?: return emptyList()
             (0 until arr.length()).map { i ->
@@ -356,6 +385,25 @@ object CoreApi {
                         // 秒级时间戳转毫秒（1e11 以下按秒算）
                         if (v in 1 until 100_000_000_000L) v * 1000 else v
                     },
+                    // P0-3：解析容缺省，旧核心没下发时 0/空，不崩不猜
+                    allowed = o.optInt("allowed", 0),
+                    connCap = o.optInt("conn_cap", 0),
+                    capSource = o.optString("cap_source").takeIf { it != "null" } ?: "",
+                    http403 = o.optInt("http_403", 0),
+                    http429 = o.optInt("http_429", 0),
+                    http503 = o.optInt("http_503", 0),
+                    hashSha256 = o.optNullableString("hash_sha256"),
+                    autoRetryCount = o.optInt("auto_retry_count", 0),
+                    nextRetryAtMillis = o.optLong("next_retry_at_ms", o.optLong("next_retry_at", 0)),
+                    createdAtMillis = o.optLong("created_at_ms", o.optLong("created_at", 0))
+                        .let { if (it in 1 until 100_000_000_000L) it * 1000 else it },
+                    hasHeaders = o.optBoolean("has_headers", false),
+                    isPrivate = o.optBoolean("is_private", o.optBoolean("private", false)),
+                    sequentialMode = o.optBoolean("sequential_mode", false),
+                    note = o.optString("note").takeIf { it != "null" } ?: "",
+                    tags = o.optJSONArray("tags")?.let { arr ->
+                        (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { t -> t.isNotEmpty() } }
+                    } ?: emptyList(),
                 )
             }
         } catch (e: Exception) {
@@ -377,6 +425,16 @@ object CoreApi {
     fun addWithOptions(url: String, dir: String?, filename: String?): String? =
         addInternal(url, dir, filename, 0L, null)
 
+    /** 带期望 SHA-256 添加（批4 P0-10 界面入口）；格式不对当场拦。 */
+    fun addWithHash(url: String, expectedSha256: String?, delayMinutes: Int = 0): String? {
+        val hash = expectedSha256?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (hash != null && !(hash.length == 64 && hash.all { it in '0'..'9' || it in 'a'..'f' })) {
+            return "期望哈希格式不对：要 64 位十六进制 SHA-256，没有创建任务。"
+        }
+        val at = if (delayMinutes > 0) System.currentTimeMillis() + delayMinutes * 60_000L else 0L
+        return addInternal(url, null, null, at, null, expectedSha256 = hash)
+    }
+
     /**
      * 定时下载：scheduled_at 交给核心统一管理（秒 + 毫秒两种字段都带，核心认哪种用哪种），
      * 界面/服务只负责 AlarmManager 到点唤醒进程，不再各记一套。
@@ -384,25 +442,34 @@ object CoreApi {
     fun addScheduled(url: String, atMillis: Long): String? =
         addInternal(url, null, null, atMillis, null)
 
-    /** .torrent 转磁力后添加：tracker/webseed/私有标记一并传核心，不丢信息。 */
+    /**
+     * .torrent 原始字节添加（批A P0-7）：url 只带裸 btih 供核心路由/去重，
+     * 种子本体走 torrent_bytes_b64，核心从字节解析 private/tracker/webseed
+     * 并选私有会话——private 种子不进公开会话、不拼 tr= 泄 passkey。
+     */
     fun addTorrent(info: TorrentMagnet.TorrentInfo): String? =
-        addInternal(info.magnet, null, info.name, 0L, info)
+        addInternal(info.magnet, null, null, 0L, info)
 
     private fun addInternal(
         url: String, dir: String?, filename: String?,
         scheduledAtMillis: Long, torrent: TorrentMagnet.TorrentInfo?,
         allowDuplicate: Boolean = false,
+        expectedSha256: String? = null,
     ): String? {
         if (!isValidLink(url)) return "这不是有效的下载链接（要 http/https 直链或带哈希的磁力链接），没有创建任务。"
-        val body = JSONObject().put("url", url.trim())
+        // 磁力先清洗再交核心：剥 so=（防无上限展开爆内存）、剥坏 btmh、规范 xt 写法
+        val body = JSONObject().put("url", cleanMagnetLink(url) ?: url.trim())
         if (allowDuplicate) body.put("allow_duplicate", true)
+        if (!expectedSha256.isNullOrEmpty()) body.put("expected_sha256", expectedSha256)
         if (scheduledAtMillis > 0) {
             body.put("scheduled_at", scheduledAtMillis / 1000)
             body.put("scheduled_at_ms", scheduledAtMillis)
         }
         if (torrent != null) {
-            if (torrent.trackers.isNotEmpty()) body.put("trackers", JSONArray(torrent.trackers))
-            if (torrent.webseeds.isNotEmpty()) body.put("webseeds", JSONArray(torrent.webseeds))
+            // 只发原始字节：trackers/webseeds 不再单发（核心从字节解析，
+            // 单发会把带 passkey 的私有 tracker 持久化进任务记录）
+            body.put("torrent_bytes_b64", TorrentMagnet.base64(torrent.rawBytes))
+            body.put("torrent_source", "file")
             body.put("private", torrent.isPrivate)
             body.put("torrent_private", torrent.isPrivate)
         }
@@ -438,32 +505,133 @@ object CoreApi {
     fun extractLink(text: String): String? = extractLinks(text).firstOrNull()
 
     // 链接正则只编译一次，剪贴板/分享每次识别不再重编译
-    private val linkRegex = Regex("(magnet:\\?[^\\s\"'<>]+|https?://[^\\s\"'<>]+|www\\.[^\\s\"'<>]+)")
+    private val linkRegex = Regex(
+        "(magnet:\\?[^\\s\"'<>]+|https?://[^\\s\"'<>]+|www\\.[^\\s\"'<>]+)",
+        RegexOption.IGNORE_CASE,
+    )
 
-    /** v0.2.11 多链接批量识别：一段文本里所有链接，去重保序，最多 50 条。 */
-    fun extractLinks(text: String): List<String> {
+    /**
+     * 多链接批量识别（批6 P1-10/P1-19 口径）：去尾标点补全角/反引号/星号、
+     * &amp; 还原、裸汉字粘连截断、大小写不敏感；去重保序，上限明示由调用方报。
+     */
+    fun extractLinks(text: String, limit: Int = 50): List<String> {
+        val cleaned = text.replace("&amp;", "&").replace("&AMP;", "&")
         val out = LinkedHashSet<String>()
-        for (m in linkRegex.findAll(text)) {
-            var link = m.value.trimEnd(')', ']', '}', '>', '。', '，', '；', '、', '」', '』', '】', '.', ',', ';')
-            if (link.startsWith("www.")) link = "https://$link"
-            if (isValidLink(link)) out.add(link)
-            if (out.size >= 50) break
+        for (m in linkRegex.findAll(cleaned)) {
+            var link = m.value.trimEnd(
+                ')', ']', '}', '>', '。', '，', '；', '、', '」', '』', '】', '》',
+                '！', '？', '：', '`', '*', '_', '|', '~', '.', ',', ';', '…',
+            )
+            // 裸汉字粘连（app.apk提取码1234）：在第一个汉字处截断
+            val hanIndex = link.indexOfFirst { it.code in 0x4E00..0x9FFF }
+            if (hanIndex > 0) link = link.substring(0, hanIndex)
+                .trimEnd('.', ',', ';', '。', '，')
+            if (link.startsWith("www.", ignoreCase = true)) link = "https://" + link.substring(4)
+            if (isValidLink(link)) out.add(cleanMagnetLink(link) ?: link)
+            if (out.size >= limit) break
         }
         return out.toList()
     }
 
-    fun isValidLink(raw: String): Boolean {
+    /** 百分号解码（仅 ASCII）：判断编码绕过的参数名/值用，解不了的原样留。 */
+    private fun percentDecodeAscii(text: String): String {
+        if (!text.contains('%')) return text
+        val out = StringBuilder(text.length)
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (c == '%' && i + 2 < text.length) {
+                val v = text.substring(i + 1, i + 3).toIntOrNull(16)
+                if (v != null && v in 0..127) {
+                    out.append(v.toChar())
+                    i += 3
+                    continue
+                }
+            }
+            out.append(c)
+            i++
+        }
+        return out.toString()
+    }
+
+    private fun isExactBtih(hash: String): Boolean =
+        (hash.length == 40 && hash.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) ||
+            (hash.length == 32 && hash.all { it in 'A'..'Z' || it in 'a'..'z' || it in '2'..'7' })
+
+    private fun isExactBtmh(hash: String): Boolean =
+        hash.length == 68 && hash.startsWith("1220") &&
+            hash.substring(4).all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+    /**
+     * 磁力清洗+精确校验（P0-8，与核心同步口径）。返回可安全交核心的规范串，
+     * 不是合格磁力返回 null：
+     * - 剥全部 so= 参数（含 %73o=、so%3D 等编码绕过）：so 让引擎无上限展开
+     *   文件下标会爆内存，且分享链接不该替用户选文件；
+     * - btih 精确 40 位 hex 或 32 位 base32（截断/垃圾 hash 当场拒）；
+     * - btmh 精确 1220+64 位 hex；坏 btmh（截断/56 位 base32 等会让引擎
+     *   panic 的形态）直接剥掉，不拖死带好 btih 的混合链接；
+     * - 纯 v2（只有 btmh、没有 btih）拒：当前引擎只支持 v1/混合；
+     * - 有坏 btih 又有好 btih 时整条拒（多半是两条链接粘连，不猜哪个对）；
+     * - xt 参数名/URN 大小写与百分号编码规范化（base32 hash 转大写，
+     *   引擎只认大写 base32），其余参数（dn/tr 等）原样保留。
+     */
+    fun cleanMagnetLink(raw: String): String? {
         val t = raw.trim()
-        if (t.length < 10 || t.length > 4096 || t.any { it.isWhitespace() } || t.equals("null", true)) return false
-        if (t.startsWith("magnet:?")) {
-            return t.removePrefix("magnet:?").split('&').any {
-                val h = it.removePrefix("xt=urn:btih:")
-                h != it && h.length >= 32 && h.all { c -> c.isLetterOrDigit() }
+        if (!t.startsWith("magnet:?", ignoreCase = true)) return null
+        if (t.any { it.isWhitespace() }) return null
+        val query = t.substring("magnet:?".length)
+        var goodBtih = 0
+        var badBtih = 0
+        val kept = ArrayList<String>()
+        for (param in query.split('&')) {
+            if (param.isEmpty()) continue
+            val decoded = percentDecodeAscii(param)
+            val eq = decoded.indexOf('=')
+            val key = if (eq >= 0) decoded.substring(0, eq) else decoded
+            // so= 一律剥（key 解码后判，编码绕过也算）
+            if (key.equals("so", ignoreCase = true)) continue
+            if (key.equals("xt", ignoreCase = true) && eq >= 0) {
+                val value = decoded.substring(eq + 1)
+                val lowerValue = value.lowercase()
+                when {
+                    lowerValue.startsWith("urn:btih:") -> {
+                        val hash = value.substring("urn:btih:".length)
+                        if (isExactBtih(hash)) {
+                            goodBtih++
+                            // 32 位 base32 引擎只认大写；40 位 hex 原样
+                            val normalized = if (hash.length == 32) hash.uppercase() else hash
+                            kept.add("xt=urn:btih:$normalized")
+                        } else {
+                            badBtih++
+                        }
+                    }
+                    lowerValue.startsWith("urn:btmh:") -> {
+                        val hash = value.substring("urn:btmh:".length)
+                        // 坏 btmh 剥掉（不进 kept），好 btmh 规范化保留
+                        if (isExactBtmh(hash)) kept.add("xt=urn:btmh:$hash")
+                    }
+                    else -> kept.add(param)
+                }
+            } else {
+                kept.add(param)
             }
         }
+        // 纯 v2 / 无好 btih / 好坏 btih 并存：拒
+        if (goodBtih == 0 || badBtih > 0) return null
+        val cleaned = "magnet:?" + kept.joinToString("&")
+        if (cleaned.length < 10 || cleaned.length > 65536) return null // 长磁力放宽 64KB（批3 P1-22）
+        return cleaned
+    }
+
+    fun isValidLink(raw: String): Boolean {
+        val t = raw.trim()
+        if (t.equals("null", true) || t.any { it.isWhitespace() }) return false
+        // 磁力先剥 so= 再判断（长度也按剥完算），与 cleanMagnetLink 同一口径
+        if (t.startsWith("magnet:?", ignoreCase = true)) return cleanMagnetLink(t) != null
+        if (t.length < 10 || t.length > 4096) return false
         val rest = when {
-            t.startsWith("https://") -> t.removePrefix("https://")
-            t.startsWith("http://") -> t.removePrefix("http://")
+            t.startsWith("https://", ignoreCase = true) -> t.substring(8)
+            t.startsWith("http://", ignoreCase = true) -> t.substring(7)
             else -> return false
         }
         val host = rest.substringBefore('/').substringBefore('?').substringBefore('#')
@@ -479,6 +647,28 @@ object CoreApi {
 
     fun taskAction(id: Long, action: String): Boolean =
         request("POST", "/api/task/$id/$action", JSONObject()) != null
+
+    /**
+     * 全部暂停走核心批量端点 POST /api/tasks/pause-all（P0-21）：核心一次
+     * 停掉下载中/探测中/排队/定时/做种，不再逐个 pause（暂停一个拉起排队
+     * 一个、定时漏暂停）。返回核心实际暂停条数（响应 count），失败 -1。
+     */
+    fun pauseAll(): Int = bulkTaskAction("/api/tasks/pause-all")
+
+    /** 全部继续走 POST /api/tasks/resume-all：核心继续已暂停/失败，定时的尊重原定时间。返回实际条数，失败 -1。 */
+    fun resumeAll(): Int = bulkTaskAction("/api/tasks/resume-all")
+
+    private fun bulkTaskAction(path: String): Int {
+        val text = request("POST", path, JSONObject()) ?: return -1
+        return try {
+            val o = JSONObject(text)
+            if (o.has("ok") && !o.optBoolean("ok")) -1
+            else if (o.has("count")) o.optInt("count", -1)
+            else -1 // 没回条数就没法对账，按失败处理让界面退回乐观状态
+        } catch (e: Exception) {
+            -1
+        }
+    }
 
     /** 删除任务；deleteFile=true 连下好的文件一起删（核心 delete 接口支持该参数）。 */
     fun deleteTask(id: Long, deleteFile: Boolean): Boolean =
@@ -504,7 +694,113 @@ object CoreApi {
         return false
     }
 
-    /** 任务重命名（核心接口）；不支持返回 false，界面再走本地改文件名兜底。 */
+    /**
+     * 克隆任务（批4 P1-16）：优先核心克隆端点（设置/分类/哈希/请求头一起克隆）；
+     * 核心没回 ok 时退回同链接重加并明说「按新链接添加，旧设置没带过来」，不假装克隆。
+     */
+    fun cloneTask(task: Task): String? {
+        val r = requestRaw("POST", "/api/task/${task.id}/clone", JSONObject())
+        if (r != null && r.first in 200..299) {
+            val ok = try { JSONObject(r.second).optBoolean("ok", false) } catch (e: Exception) { false }
+            if (ok) return null
+        }
+        val err = addInternal(task.url, null, null, 0L, null, allowDuplicate = true)
+        return err ?: "已按新链接重新添加（核心克隆还没落地，旧任务的限速/备注没带过来）。"
+    }
+
+    /** 批量操作（批8 P2-18）：核心批量端点优先，没回 ok 就逐条做并报成功数。 */
+    fun batchAction(ids: List<Long>, action: String): Int {
+        if (ids.isEmpty()) return 0
+        val body = JSONObject().put("ids", org.json.JSONArray(ids)).put("action", action)
+        val r = requestRaw("POST", "/api/tasks/batch", body)
+        if (r != null && r.first in 200..299) {
+            try {
+                val o = JSONObject(r.second)
+                if (o.optBoolean("ok", false)) return o.optInt("count", ids.size)
+            } catch (e: Exception) { }
+        }
+        var ok = 0
+        for (id in ids) if (taskAction(id, action)) ok++
+        return ok
+    }
+
+    /** 备注/标签（批7 P1-44）：核心存，界面编辑；核心没回 ok 返回 false 不假装存了。 */
+    fun setNoteTags(id: Long, note: String, tags: List<String>): Boolean {
+        val body = JSONObject().put("note", note)
+            .put("tags", org.json.JSONArray(tags))
+        val r = requestRaw("POST", "/api/task/$id/note", body) ?: return false
+        if (r.first !in 200..299) return false
+        return try { JSONObject(r.second).optBoolean("ok", false) } catch (e: Exception) { false }
+    }
+
+    /** 换链接（批4 P1-47）：核心 replace-url 优先，旧链接失效时保进度换新。 */
+    fun replaceUrl(id: Long, newUrl: String): String? {
+        if (!isValidLink(newUrl)) return "新链接格式不对，没有换。"
+        val body = JSONObject().put("url", newUrl).put("new_url", newUrl)
+        val r = requestRaw("POST", "/api/task/$id/replace-url", body)
+        if (r != null && r.first in 200..299) {
+            val o = try { JSONObject(r.second) } catch (e: Exception) { null }
+            if (o?.optBoolean("ok", false) == true) return null
+            val msg = o?.optString("error")?.takeIf { it.isNotEmpty() }
+            if (msg != null) return "换链接被核心拒绝：$msg"
+        }
+        return "核心换链接还没落地，旧任务没动。可以先复制旧链接信息，再用新链接新建任务。"
+    }
+
+    /** 队列重排（批8 P2-19）：核心 reorder 优先；没回 ok 返回 false，界面保留本地顺序。 */
+    fun reorderQueue(ids: List<Long>): Boolean {
+        val body = JSONObject().put("ids", org.json.JSONArray(ids))
+        val r = requestRaw("POST", "/api/tasks/reorder", body) ?: return false
+        if (r.first !in 200..299) return false
+        return try { JSONObject(r.second).optBoolean("ok", false) } catch (e: Exception) { false }
+    }
+
+    /** 测代理（批7 P1-3）：核心真实走代理探目标，界面只报脱敏结果。 */
+    fun testProxy(proxyUrl: String): String {
+        val body = JSONObject().put("proxy_url", proxyUrl)
+        val r = requestRaw("POST", "/api/proxy/test", body)
+            ?: return "下载核心没响应，没法测代理。"
+        if (r.first !in 200..299) {
+            return "核心测代理接口还没落地（HTTP ${r.first}）。先保存代理，再新建一个小文件任务试下。"
+        }
+        return try {
+            val o = JSONObject(r.second)
+            if (o.optBoolean("ok", false)) {
+                val ms = o.optLong("elapsed_ms", -1)
+                "代理通了${if (ms >= 0) "（${ms} 毫秒）" else ""}：${SecretVault.redactProxy(proxyUrl)}"
+            } else {
+                "代理不通：${o.optString("error").ifEmpty { "核心没给出原因" }}"
+            }
+        } catch (e: Exception) {
+            "测代理结果没读懂。"
+        }
+    }
+
+    /** 核心备份预览/导入（批2 P0-30 canonical 通道）；核心未落地返回 null，界面走 legacy 通道。 */
+    fun coreBackupPreview(jsonText: String): String? {
+        val body = JSONObject().put("backup", jsonText)
+        val r = requestRaw("POST", "/api/backup/preview", body) ?: return null
+        if (r.first !in 200..299) return null
+        return try {
+            val o = JSONObject(r.second)
+            if (o.optBoolean("ok", false)) o.optString("summary").takeIf { it.isNotEmpty() } else null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** 核心累计统计（批7 P1-43）；没回 ok 返回 null，界面只标现存记录口径。 */
+    fun coreStats(): JSONObject? {
+        val r = requestRaw("GET", "/api/stats", null) ?: return null
+        if (r.first !in 200..299) return null
+        return try {
+            JSONObject(r.second).takeIf { it.optBoolean("ok", false) }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** 任务重命名（核心接口）；不支持返回 false。界面不再本地改文件名（批7 P1-31）。 */
     fun renameTask(id: Long, newName: String): Boolean {
         val body = JSONObject().put("name", newName).put("new_name", newName).put("filename", newName)
         for (action in listOf("rename", "set-name")) {
@@ -621,20 +917,21 @@ object CoreApi {
                 btSeedTimeMins = o.optLong("bt_seed_time_mins", 0),
                 btUploadLimitKbps = o.optLong("bt_upload_limit_kbps", 0),
                 btTrackers = o.optString("bt_trackers").takeIf { it != "null" } ?: "",
-                retryIntervalSecs = o.optInt("retry_interval_secs", 3),
+                retryIntervalSecs = o.optInt("retry_interval_secs", 1),
                 followLastDir = o.optBoolean("follow_last_dir", false),
                 silentDownload = o.optBoolean("silent_download", false),
                 clipboardExtensions = o.optStringOrArray("clipboard_extensions"),
                 clipboardExtensionsSet = o.optBoolean("clipboard_extensions_set", false),
                 hashCheck = o.optBoolean("hash_check", false),
                 wifiOnly = o.optBoolean("wifi_only", false),
-                lowBatteryPercent = o.optInt("low_battery_percent", 0).coerceIn(0, 100),
+                lowBatteryPercent = o.optInt("low_battery_percent", 20).coerceIn(0, 100),
                 segmentMode = o.optString("segment_mode", "smart")
                     .takeIf { it in listOf("smart", "max", "fixed") } ?: "smart",
-                fixedSegments = o.optInt("fixed_segments", 8).coerceIn(1, 128),
+                fixedSegments = o.optInt("fixed_segments", 32).coerceIn(1, 128),
                 threadsAuto = o.optBoolean("threads_auto", true),
                 autoOpenOnComplete = o.optBoolean("auto_open_on_complete", false),
                 autoInstallApk = o.optBoolean("auto_install_apk", false),
+                networkAutoRetry = o.optBoolean("network_auto_retry", true),
             )
         } catch (e: Exception) {
             null
@@ -722,6 +1019,7 @@ object CoreApi {
             .put("threads_auto", s.threadsAuto)
             .put("auto_open_on_complete", s.autoOpenOnComplete)
             .put("auto_install_apk", s.autoInstallApk)
+            .put("network_auto_retry", s.networkAutoRetry)
         val text = request("POST", "/api/settings", body)
             ?: return "下载核心没响应，设置可能没保存。"
         return try {
@@ -793,7 +1091,8 @@ object CoreApi {
         return try {
             val o = JSONObject(text)
             ClipboardState(
-                pending = o.optNullableString("pending")?.takeIf { isValidLink(it) },
+                pending = o.optNullableString("pending")?.takeIf { isValidLink(it) }
+                    ?.let { cleanMagnetLink(it) ?: it },
                 notice = o.optNullableString("notice"),
             )
         } catch (e: Exception) {

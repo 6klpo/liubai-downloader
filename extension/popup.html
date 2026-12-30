@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<style>body{font-family:sans-serif;width:280px;padding:12px}input{width:100%;box-sizing:border-box;padding:8px;font-size:16px;margin-top:8px}button{width:100%;padding:8px;margin-top:8px}#msg{margin-top:8px;font-size:13px}details{margin-top:10px;font-size:13px;color:#555}</style>
+</head><body>
+<h3>BlankDown 接管</h3>
+<p id="state">检查中…</p>
+<input id="code" inputmode="numeric" maxlength="6" placeholder="桌面端 6 位配对码">
+<button id="pair">配对</button>
+<button id="toggle">开关接管</button>
+<button id="unpair">解除配对</button>
+<details>
+<summary>高级：下载器端口</summary>
+<p>默认 17890。桌面端端口被占换了随机端口时，把实际端口填这里再配对。</p>
+<input id="port" inputmode="numeric" placeholder="17890">
+<button id="savePort">保存端口</button>
+</details>
+<p id="msg"></p>
+<p style="font-size:12px;color:#666">未配对时不会拦截任何下载；无痕窗口的下载不接管（转交桌面端会留痕）。配对码在桌面端 BlankDown 设置里生成，5 分钟内有效。</p>
+<script src="popup.js"></script>
+</body></html>

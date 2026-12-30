@@ -14,6 +14,9 @@ import android.os.Build
  */
 class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
+        // goAsync（批5 P0-25）：后台裸 Thread 在 onReceive 返回后进程可能被杀，
+        // goAsync 把进程保活到 finish()，核心时间对齐才不丢。
+        val pending = goAsync()
         CoreBootstrap.ensureStarted(context)
         DownloadService.ensureRunning(context)
         // 按核心的 scheduled_at 重新对齐下一个闹钟。旧版这里直接
@@ -23,13 +26,17 @@ class AlarmReceiver : BroadcastReceiver() {
         // 现在后台拉一次任务（轻量版）拿到核心时间再设；核心没响应就
         // 5 分钟后重试唤醒，不取消已有安排、也不丢定时任务。
         Thread {
-            val tasks = try { CoreApi.fetchTasks(light = true) } catch (e: Exception) { null }
-            if (tasks != null) {
-                ScheduleAlarm.scheduleNext(
-                    context, tasks.map { it.scheduledAtMillis }.filter { it > 0 },
-                )
-            } else {
-                ScheduleAlarm.scheduleRetry(context)
+            try {
+                val tasks = try { CoreApi.fetchTasks(light = true) } catch (e: Exception) { null }
+                if (tasks != null) {
+                    ScheduleAlarm.scheduleNext(
+                        context, tasks.map { it.scheduledAtMillis }.filter { it > 0 },
+                    )
+                } else {
+                    ScheduleAlarm.scheduleRetry(context)
+                }
+            } finally {
+                try { pending.finish() } catch (e: Exception) { }
             }
         }.apply { isDaemon = true; start() }
     }
@@ -87,10 +94,11 @@ object ScheduleAlarm {
     fun scheduleNext(context: Context, coreTimesMillis: Collection<Long> = emptyList()) {
         try {
             val now = System.currentTimeMillis()
-            val localNext = ScheduledStore.list(context)
-                .map { it.atMillis }.filter { it > now }.minOrNull()
-            val coreNext = coreTimesMillis.filter { it > now }.minOrNull()
-            val next = listOfNotNull(localNext, coreNext).minOrNull()
+            val next = GuardNetworkLogic.nextAlarmAt(
+                coreTimesMillis,
+                ScheduledStore.list(context).map { it.atMillis },
+                now,
+            )
             if (next == null) {
                 if (scheduledAt != 0L) {
                     val am = context.getSystemService(AlarmManager::class.java) ?: return
@@ -124,5 +132,69 @@ object ScheduleAlarm {
         }
         scheduledAt = atMillis
         scheduledExact = canExact
+    }
+}
+
+/** 精确闹钟状态（批5 P0-25）：设置页显示+引导用。 */
+fun exactAlarmGranted(context: Context): Boolean {
+    return try {
+        if (Build.VERSION.SDK_INT < 31) true
+        else context.getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() ?: false
+    } catch (e: Exception) {
+        false
+    }
+}
+
+fun openExactAlarmSettings(context: Context) {
+    try {
+        if (Build.VERSION.SDK_INT >= 31) {
+            context.startActivity(
+                Intent(
+                    android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                    android.net.Uri.parse("package:${context.packageName}"),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }
+    } catch (e: Exception) {
+        try {
+            context.startActivity(
+                Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(android.net.Uri.parse("package:${context.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        } catch (e2: Exception) { }
+    }
+}
+
+/**
+ * 开机/升级后恢复（批5 P1-7 + 批A P0-25 已在 Manifest 注册并加
+ * RECEIVE_BOOT_COMPLETED 权限）：拉起核心+服务、对齐定时闹钟、
+ * 守护名单在服务轮询里恢复。
+ */
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        val action = intent?.action ?: return
+        if (action != Intent.ACTION_BOOT_COMPLETED &&
+            action != Intent.ACTION_MY_PACKAGE_REPLACED &&
+            action != "android.intent.action.QUICKBOOT_POWERON"
+        ) return
+        val pending = goAsync()
+        Thread {
+            try {
+                CoreBootstrap.ensureStarted(context)
+                DownloadService.ensureRunning(context)
+                val tasks = try { CoreApi.fetchTasks(light = true) } catch (e: Exception) { null }
+                if (tasks != null) {
+                    ScheduleAlarm.scheduleNext(
+                        context, tasks.map { it.scheduledAtMillis }.filter { it > 0 },
+                    )
+                } else {
+                    ScheduleAlarm.scheduleRetry(context)
+                }
+                logLine(context, "开机/升级恢复：已拉起下载服务并对齐定时闹钟")
+            } finally {
+                try { pending.finish() } catch (e: Exception) { }
+            }
+        }.apply { isDaemon = true; start() }
     }
 }

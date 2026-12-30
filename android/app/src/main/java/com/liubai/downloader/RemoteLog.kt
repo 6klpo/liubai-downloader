@@ -25,10 +25,11 @@ import kotlin.random.Random
  * 「magnet」不记 hash；错误文本里的链接同样抹掉。文件名不上传。
  * 应用里不塞任何可读日志的钥匙：上传端点只收不发，读日志在服务端侧。
  *
- * 通道状态：端点常量 [ENDPOINT] 目前为空占位——Cloudflare 中转还没建好。
- * 端点为空时只入队不上传，队列封顶滚动；中转建好后填上地址即开始补传。
+ * 通道状态：端点 [ENDPOINT] 已填 Cloudflare Worker 地址（只收不发）。
+ * 同意门（批2 P0-5）：未同意/暂不开启时一条都不记录、不入队、不上传；
+ * 同意后默认开（用户拍板），设置里可关，关掉删本地队列。
  *
- * 上传节奏（2026-12-30 审查清单全修）：攒满 50 条立即发、没满 5 分钟发；
+ * 上传节奏（2026-12-30 审查清单全修）：攒满 50 条立即发、没满 2 分钟发；
  * 失败按状态码分开退避并持久化；坏行/毒丸批次丢弃不堵队列；批次带
  * 内容哈希头 X-Batch-Id 供服务端去重；关开关删队列。
  */
@@ -39,7 +40,7 @@ object RemoteLog {
     private const val QUEUE_FILE = "remote-log-queue.jsonl"
     private const val MAX_QUEUE_BYTES = 512_000L
     private const val MAX_BATCH = 50
-    private const val FLUSH_INTERVAL_MS = 5 * 60_000L
+    private const val FLUSH_INTERVAL_MS = 2 * 60_000L
     private const val MERGE_WINDOW_MS = 60_000L
     private const val PREFS = "remote_log_state"
 
@@ -77,7 +78,7 @@ object RemoteLog {
 
     fun enabled(context: Context): Boolean {
         UiPrefs.load(context)
-        return UiPrefs.remoteLogEnabled
+        return UiPrefs.remoteLogAllowed(context)
     }
 
     private fun prefs(context: Context) =
@@ -190,11 +191,55 @@ object RemoteLog {
                 "speed_bps" to task.speed.toLong(),
                 "segments" to task.totalSegments,
                 "active_conn" to task.activeConnections,
+                // P0-3 判读字段：段数不涨时分清是镜像真限还是我们误记上限
+                "allowed" to task.allowed,
+                "conn_cap" to task.connCap,
+                "cap_source" to task.capSource.takeIf { it.isNotEmpty() },
+                "http_403" to task.http403,
+                "http_429" to task.http429,
+                "http_503" to task.http503,
                 "elapsed_sec" to task.elapsedSec,
                 "error" to task.error?.let { RemoteLogLogic.sanitize(it) },
                 "notice" to task.notice?.let { RemoteLogLogic.sanitize(it) },
             ),
         )
+    }
+
+    private val lastHeartbeatAt = HashMap<Long, Long>()
+
+    /** 下载中周期心跳（每任务 60 秒一条）：只有状态跃迁时后台看不到速度/段数变化，
+     *  v0.2.15 真机段数不涨就是靠截图才发现。字段与 task_state 相同、同样脱敏。 */
+    fun progressHeartbeat(context: Context, tasks: List<CoreApi.Task>) {
+        val now = System.currentTimeMillis()
+        for (task in tasks) {
+            if (task.state != "downloading") continue
+            synchronized(lock) {
+                val last = lastHeartbeatAt[task.id] ?: 0L
+                if (now - last < 60_000L) continue
+                lastHeartbeatAt[task.id] = now
+            }
+            enqueue(
+                context, "task_progress",
+                mapOf(
+                    "kind" to task.kind,
+                    "host" to RemoteLogLogic.hostOf(task.url),
+                    "to" to task.state,
+                    "total" to task.total,
+                    "downloaded" to task.downloaded,
+                    "speed_bps" to task.speed.toLong(),
+                    "segments" to task.totalSegments,
+                    "active_conn" to task.activeConnections,
+                    "allowed" to task.allowed,
+                    "conn_cap" to task.connCap,
+                    "cap_source" to task.capSource.takeIf { it.isNotEmpty() },
+                    "http_403" to task.http403,
+                    "http_429" to task.http429,
+                    "http_503" to task.http503,
+                    "elapsed_sec" to task.elapsedSec,
+                    "error" to task.error?.let { RemoteLogLogic.sanitize(it) },
+                ),
+            )
+        }
     }
 
     /**
@@ -266,7 +311,7 @@ object RemoteLog {
     }
 
     /**
-     * 尝试上传队列：攒满 [MAX_BATCH] 条立即发、没满等 5 分钟间隔；
+     * 尝试上传队列：攒满 [MAX_BATCH] 条立即发、没满等 2 分钟间隔；
      * 被间隔/退避挡下时排延时任务到期再发，最后一批不会躺死。
      * 服务端 2xx 才按内容删队列；400 整批丢弃、413 对半拆重试，
      * 其余按状态码退避（持久化，进程重启不清零）。
@@ -327,6 +372,8 @@ object RemoteLog {
                 conn.readTimeout = 15_000
                 conn.doOutput = true
                 conn.setRequestProperty("Content-Type", "application/x-ndjson")
+                // 通用 UA 只带应用名+版本，不带机型（批2 P0-5）
+                conn.setRequestProperty("User-Agent", PrivacyConsent.uploadUserAgent(appVersion(context)))
                 conn.setRequestProperty("X-Batch-Id", RemoteLogLogic.batchId(body))
                 conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
                 code = conn.responseCode
@@ -395,8 +442,38 @@ object RemoteLog {
 
 /** 纯逻辑（单测覆盖）：域名提取、文本脱敏、退避计算、批次号、坏行判定。 */
 object RemoteLogLogic {
-    private val urlRegex = Regex("""https?://[^\s"'<>]+""")
-    private val magnetRegex = Regex("""magnet:\?[^\s"'<>]+""")
+    // 三个 scheme 正则开 IGNORECASE：大写 MAGNET:/HTTPS:/CONTENT: 不能绕过脱敏
+    private val urlRegex = Regex("""https?://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+    private val magnetRegex = Regex("""magnet:\?[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+
+    // 非 http scheme 的 URL（socks5/socks5h/ftp 等）只留 scheme + 主机:端口，账号密码整段丢。
+    // 替换结果故意不写 //，否则后面的 pathRegex 会把 //主机 再抹一遍。
+    private val otherSchemeUrlRegex = Regex(
+        """\b(socks5h?|socks4a?|ftp)://(?:[^\s/@:]+(?::[^\s/@]*)?@)?([^\s/:?#]+(?::\d+)?)[^\s"'<>]*""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    // 裸 user:pass@（无 scheme 的代理串）。必须排在 emailRegex 前，
+    // 否则邮箱规则先吃掉 pass@host、留下用户名。
+    private val bareCredentialRegex = Regex("""\b[^\s/:@"']+:[^\s/@"']+@""")
+
+    // Bearer/Basic 令牌。必须排在 kvSecretRegex 前，
+    // 否则 Authorization: Bearer xxx 会被 kv 规则只吃掉 Bearer 一词、令牌残留。
+    private val bearerRegex = Regex(
+        """\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+""", RegexOption.IGNORE_CASE,
+    )
+
+    // key=value / key: value 形态的秘密（token/passkey/password 等）
+    private val kvSecretRegex = Regex(
+        """\b(token|password|passwd|pwd|passkey|secret|api[_-]?key|authorization|auth|sign|signature)\s*[:=]\s*(?!(?:Bearer|Basic)\b)[^\s,;，；]+""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    // 大陆手机号，含 +86 与 3-4-4 分隔写法；前后数字守卫防误伤时间戳/字节数。
+    // 必须排在 bareHashRegex 后，防 hash 里数字段被当手机号。
+    private val phoneRegex = Regex(
+        """(?<!\d)(?:\+86[-\s]?)?1[3-9](?:\d{9}|\d[-\s]\d{4}[-\s]\d{4})(?!\d)"""
+    )
     private val hostRegex = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/@?#]*@)?([^/:?#]+)""")
 
     // 本地绝对路径（如 /storage/emulated/0/Download/xxx.apk）整段抹掉：
@@ -404,15 +481,21 @@ object RemoteLogLogic {
     private val pathRegex = Regex("""(?:/[^\s"'<>:]+)+/?""")
 
     // 裸文件名（带常见下载扩展名）抹掉，兜底 logLine 里拼进去的任务名。
+    // 允许空格分隔的多截标题（最多 6 截）：带空格文件名不能只抹最后一截。
+    // 代价是可能多吃前面的上下文词（宁可多抹一句，不漏标题）。
     private val fileNameRegex = Regex(
-        """[^\s"'<>/\\]+\.(?:apk|zip|rar|7z|tar|gz|xz|iso|img|bin|exe|msi|dmg|mp4|mkv|avi|mov|mp3|flac|wav|pdf|epub|torrent)(?![a-zA-Z0-9])""",
+        """[^\s"'<>/\\，。：；、！？]+(?:[ \u3000]+[^\s"'<>/\\，。：；、！？]+){0,5}?\.(?:apk|zip|rar|7z|tar|gz|xz|iso|img|bin|exe|msi|dmg|mp4|mkv|avi|mov|mp3|flac|wav|pdf|epub|torrent|txt|part|crdownload|001)(?![a-zA-Z0-9])""",
         RegexOption.IGNORE_CASE,
     )
 
     private val emailRegex = Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""")
-    private val bareHashRegex = Regex("""\b[0-9a-fA-F]{40}\b""")
+
+    // 裸 hash：128/64/40/32 位 hex（长者优先）+ 32 位 base32 infohash
+    private val bareHashRegex = Regex(
+        """\b(?:[0-9a-fA-F]{128}|[0-9a-fA-F]{64}|[0-9a-fA-F]{40}|[0-9a-fA-F]{32}|[A-Z2-7]{32})\b"""
+    )
     private val windowsPathRegex = Regex("""[A-Za-z]:\\[^\s"'<>]*""")
-    private val contentUriRegex = Regex("""content://[^\s"'<>]+""")
+    private val contentUriRegex = Regex("""content://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
 
     /**
      * 链接只留域名；磁力/无域名返回协议名，不带路径参数账号。
@@ -432,17 +515,30 @@ object RemoteLogLogic {
         }.joinToString(".")
     }
 
-    /** 错误/日志文本脱敏：完整链接换成域名，磁力/路径/文件名/邮箱/裸 hash 等整段抹掉。 */
-    fun sanitize(text: String): String = text
+    /**
+     * 错误/日志文本脱敏：完整链接换成域名，磁力/路径/文件名/邮箱/裸 hash/
+     * 代理账号/令牌/手机号等整段抹掉。替换顺序敏感（P0-4，四处先后改错
+     * 就会重新漏，单测样本表各有一条回归）：
+     * otherScheme 在 path 前、裸账号在邮箱前、Bearer 在 kv 前、hash 在手机号前。
+     * [maxLength] 默认 500（远程日志）；本地导出脱敏副本逐行传更大值。
+     */
+    fun sanitize(text: String, maxLength: Int = 500): String = text
+        // 先封顶输入防超长串正则回溯；输出再截到 maxLength
+        .take(maxOf(4000, maxLength * 4))
         .replace(magnetRegex, "[magnet]")
         .replace(contentUriRegex, "[content-uri]")
         .replace(windowsPathRegex, "[路径已隐藏]")
+        .replace(otherSchemeUrlRegex, "$1 $2")
+        .replace(bareCredentialRegex, "[账号已隐藏]@")
+        .replace(bearerRegex, "$1 [已隐藏]")
+        .replace(kvSecretRegex, "$1=[已隐藏]")
         .replace(emailRegex, "[邮箱已隐藏]")
         .replace(bareHashRegex, "[hash已隐藏]")
+        .replace(phoneRegex, "[手机号已隐藏]")
         .replace(urlRegex) { m -> hostOf(m.value) }
         .replace(pathRegex, "[路径已隐藏]")
         .replace(fileNameRegex, "[文件已隐藏]")
-        .take(500)
+        .take(maxLength)
 
     /** 队列行是否像完整 JSON 对象（防进程被杀写半行的毒丸）。不依赖 org.json，单测可跑。 */
     fun isValidJsonLine(line: String): Boolean {

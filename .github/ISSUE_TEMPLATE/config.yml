@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞（私密报告）
+    url: https://github.com/6klpo/liubai-downloader/security/policy
+    about: 安全问题不要开公开 Issue，走私密通道，见 SECURITY.md
+  - name: 隐私政策
+    url: https://github.com/6klpo/liubai-downloader/blob/main/PRIVACY.md
+    about: 远程日志收什么、怎么关，先看这里

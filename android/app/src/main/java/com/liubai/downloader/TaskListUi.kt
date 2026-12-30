@@ -71,11 +71,19 @@ import kotlin.math.max
 
 // ---------- 新建下载（含定时）----------
 @Composable
-fun AddDialog(pal: Pal, onDismiss: () -> Unit, onAdd: (String, Int) -> Unit) {
+fun AddDialog(
+    pal: Pal,
+    onDismiss: () -> Unit,
+    onAdd: (String, Int) -> Unit,
+    onAddWithHash: (String, String) -> Unit = { link, _ -> onAdd(link, 0) },
+    existingUrls: Map<String, String> = emptyMap(),
+) {
     val context = LocalContext.current
     var text by remember { mutableStateOf("") }
     var delayMinutes by remember { mutableStateOf(0) }
     var customDelay by remember { mutableStateOf("") }
+    var expectedHash by remember { mutableStateOf("") }
+    var importPreview by remember { mutableStateOf<ImportPreviewLogic.Preview?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = pal.card,
@@ -125,8 +133,28 @@ fun AddDialog(pal: Pal, onDismiss: () -> Unit, onAdd: (String, Int) -> Unit) {
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                OutlinedTextField(
+                    value = expectedHash,
+                    onValueChange = { expectedHash = it.trim() },
+                    placeholder = { Text("期望 SHA-256（可选，64 位；下完自动校验，不一致不交付）", color = pal.sub, fontSize = 13.sp) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                val linkKind = CoreApi.extractLink(text)?.let { ToolsLogic.linkKind(it) }
+                val kindNotice = linkKind?.let { ToolsLogic.hlsNotice(it) }
+                    ?: CoreApi.extractLink(text)?.let { ToolsLogic.netdiskName(it) }
+                        ?.let { name ->
+                            val code = ToolsLogic.extractShareCode(text)
+                            "这是${name}分享链接，不是文件直链，当前版本还不能解析网盘。" +
+                                (if (code != null) "已识别提取码 $code，先存好。" else "") +
+                                "去网盘应用里下，或拿到直链再粘这里。"
+                        }
+                if (kindNotice != null) {
+                    Text(kindNotice, color = Color(0xFFEF4444), fontSize = 13.sp)
+                }
                 Text(
-                    if (delayMinutes == 0 && customDelay.isEmpty()) "点开始立刻下，文件信息边下边补全。"
+                    if (delayMinutes == 0 && customDelay.isEmpty()) "点开始立刻下，文件信息边下边补全。多条链接会先出预览勾选。"
                     else "到点自动开始；期间别把应用从最近任务划掉，常驻通知在就没事。",
                     color = pal.sub, fontSize = 12.sp,
                 )
@@ -135,11 +163,30 @@ fun AddDialog(pal: Pal, onDismiss: () -> Unit, onAdd: (String, Int) -> Unit) {
         confirmButton = {
             Button(
                 onClick = {
-                    val link = CoreApi.extractLink(text) ?: text.trim() // 带标题粘贴也能提取
-                    if (CoreApi.isValidLink(link)) {
-                        onAdd(link, customDelay.toIntOrNull() ?: delayMinutes)
-                    } else {
-                        Toast.makeText(context, "这不是有效的下载链接，没有创建任务。", Toast.LENGTH_LONG).show()
+                    val links = CoreApi.extractLinks(text, ImportPreviewLogic.MAX_IMPORT_LINKS)
+                    val kind = links.firstOrNull()?.let { ToolsLogic.linkKind(it) }
+                    when {
+                        kind != null && ToolsLogic.hlsNotice(kind) != null ->
+                            Toast.makeText(context, ToolsLogic.hlsNotice(kind), Toast.LENGTH_LONG).show()
+                        links.size > 1 -> {
+                            importPreview = ImportPreviewLogic.preview(
+                                text, existingUrls,
+                                extract = { CoreApi.extractLinks(it, ImportPreviewLogic.MAX_IMPORT_LINKS) },
+                                isValid = { CoreApi.isValidLink(it) },
+                            )
+                        }
+                        links.size == 1 && expectedHash.isNotEmpty() -> {
+                            val hash = expectedHash.lowercase()
+                            if (hash.length == 64 && hash.all { it in '0'..'9' || it in 'a'..'f' }) {
+                                onAddWithHash(links.first(), hash)
+                            } else {
+                                Toast.makeText(context, "期望哈希格式不对：要 64 位十六进制 SHA-256，没有创建任务。", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                        links.size == 1 ->
+                            onAdd(links.first(), customDelay.toIntOrNull() ?: delayMinutes)
+                        else ->
+                            Toast.makeText(context, "这不是有效的下载链接，没有创建任务。", Toast.LENGTH_LONG).show()
                     }
                 },
                 shape = RoundedCornerShape(14.dp),
@@ -149,6 +196,17 @@ fun AddDialog(pal: Pal, onDismiss: () -> Unit, onAdd: (String, Int) -> Unit) {
             TextButton(onClick = onDismiss) { Text("取消") }
         },
     )
+    importPreview?.let { preview ->
+        ImportPreviewDialog(
+            pal = pal,
+            preview = preview,
+            onDismiss = { importPreview = null },
+            onConfirm = { urls ->
+                importPreview = null
+                urls.forEach { onAdd(it, customDelay.toIntOrNull() ?: delayMinutes) }
+            },
+        )
+    }
 }
 
 // ---------- 下载页 ----------
@@ -184,9 +242,15 @@ fun DownloadScreen(
     val totalSpeed = tasks.sumOf { it.speed }
     val totalUp = tasks.sumOf { it.upSpeed }
     val active = tasks.count { it.state == "downloading" || it.state == "probing" }
-    val eta = tasks.filter { it.eta > 0 }.minOfOrNull { it.eta } ?: 0
+    val eta = GuardNetworkLogic.topEtaSec(tasks.map { it.state to it.eta }) // 顶部剩余取最大值，排队不计
 
     var showImportPaste by remember { mutableStateOf(false) }
+    var importPreview by remember { mutableStateOf<ImportPreviewLogic.Preview?>(null) }
+    var shareTask by remember { mutableStateOf<CoreApi.Task?>(null) }
+    var noteTask by remember { mutableStateOf<CoreApi.Task?>(null) }
+    var replaceTask by remember { mutableStateOf<CoreApi.Task?>(null) }
+    var multiSelect by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var menuTask by remember { mutableStateOf<CoreApi.Task?>(null) }
     var renameTask by remember { mutableStateOf<CoreApi.Task?>(null) }
     var limitTask by remember { mutableStateOf<CoreApi.Task?>(null) }
@@ -194,21 +258,47 @@ fun DownloadScreen(
     var throughputExpanded by remember { mutableStateOf(false) }
 
     fun importLinks(raw: String, source: String) {
-        // 每行提取链接：带标题/说明的行也能导入，纯链接照常
-        val links = raw.lines().mapNotNull { line ->
-            val t = line.trim()
-            if (t.isEmpty()) null else CoreApi.extractLink(t) ?: t
+        // 浏览器下载记录 JSON/CSV（批8 P2-33）：先解析成链接再走同一预览
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+            val records = ToolsLogic.parseBrowserRecords(raw) {
+                CoreApi.extractLinks(it, ImportPreviewLogic.MAX_IMPORT_LINKS)
+            }
+            if (records.urls.isNotEmpty()) {
+                Toast.makeText(
+                    context,
+                    "浏览器记录解析出 ${records.urls.size} 条" +
+                        if (records.badRows > 0) "，${records.badRows} 行没认出来" else "",
+                    Toast.LENGTH_LONG,
+                ).show()
+                importLinks(records.urls.joinToString("\n"), source)
+                return
+            }
         }
-        if (links.isEmpty()) {
-            Toast.makeText(context, "没有读到链接", Toast.LENGTH_SHORT).show()
+        // 先预览后导入（批6 P1-19）：分类计数、重复默认不勾、超限截断明示
+        val existing = tasks.associate {
+            ImportPreviewLogic.dedupeKey(it.url) to it.state
+        }
+        val preview = ImportPreviewLogic.preview(
+            raw, existing,
+            extract = { CoreApi.extractLinks(it, ImportPreviewLogic.MAX_IMPORT_LINKS) },
+            isValid = { CoreApi.isValidLink(it) },
+        )
+        if (preview.rows.none { it.url != null }) {
+            Toast.makeText(context, "没有读到有效链接（${preview.summary()}）", Toast.LENGTH_LONG).show()
             return
         }
+        importPreview = preview
+        logLine(context, "导入预览($source) ${preview.summary()}")
+    }
+
+    fun addImported(urls: List<String>) {
         scope.launch {
             var ok = 0
             var bad = 0
             var firstErr: String? = null
             withContext(Dispatchers.IO) {
-                for (link in links) {
+                for (link in urls) {
                     val err = CoreApi.add(link)
                     if (err == null) ok++ else {
                         bad++
@@ -216,12 +306,13 @@ fun DownloadScreen(
                     }
                 }
             }
+            if (ok > 0) DownloadService.ensureRunning(context)
             Toast.makeText(
                 context,
                 "导入完成：成功 $ok 条" + if (bad > 0) "，失败 $bad 条（${firstErr ?: ""}）" else "",
                 Toast.LENGTH_LONG,
             ).show()
-            logLine(context, "导入链接($source) 成功 $ok 失败 $bad")
+            logLine(context, "导入链接 成功 $ok 失败 $bad")
             onRefresh()
         }
     }
@@ -233,13 +324,30 @@ fun DownloadScreen(
             scope.launch {
                 val text = withContext(Dispatchers.IO) {
                     try {
-                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText()
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            val out = java.io.ByteArrayOutputStream()
+                            val chunk = ByteArray(64 * 1024)
+                            var total = 0
+                            while (true) {
+                                val n = input.read(chunk)
+                                if (n < 0) break
+                                total += n
+                                if (total > ImportPreviewLogic.MAX_IMPORT_FILE_BYTES) {
+                                    return@use null // 超 2MB 不整份读入
+                                }
+                                out.write(chunk, 0, n)
+                            }
+                            out.toString(Charsets.UTF_8.name())
+                        }
                     } catch (e: Exception) {
                         null
                     }
                 }
                 if (text.isNullOrEmpty()) {
-                    Toast.makeText(context, "这个文件读不出文本", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        context, "这个文件读不出文本，或超过 2MB 上限",
+                        Toast.LENGTH_LONG,
+                    ).show()
                 } else {
                     importLinks(text, "文本文件")
                 }
@@ -294,40 +402,29 @@ fun DownloadScreen(
         }
     }
 
-    val stateTabs = listOf("全部", "下载中", "已完成", "做种中", "失败", "已暂停")
-    fun countFor(tab: String): Int = when (tab) {
-        "全部" -> tasks.size
-        "下载中" -> tasks.count { it.active }
-        "已完成" -> tasks.count { it.state == "done" && !it.seeding }
-        "做种中" -> tasks.count { it.seeding }
-        "失败" -> tasks.count { it.state == "error" }
-        "已暂停" -> tasks.count { it.state == "paused" }
-        else -> 0
-    }
+    // 页签计数守恒（批7 P1-30）：每个任务恰好落进一个非「全部」页签，含「定时」
+    val stateTabs = TaskUiLogic.STATE_TABS
+    val nowForTabs = System.currentTimeMillis()
+    fun tabOfTask(t: CoreApi.Task): String =
+        TaskUiLogic.tabOf(t.state, t.seeding, t.scheduledAtMillis, nowForTabs)
+    fun countFor(tab: String): Int =
+        if (tab == "全部") tasks.size else tasks.count { tabOfTask(it) == tab }
     // v0.2.11 分类动态：只显示列表实际存在的类型；只有一类时只显该类（不摆「全部」），
     // 多类才加「全部」。选中类消失（任务删光）时回落全部，不卡空列表。
     val actualCategories = tasks.map { it.category }.distinct()
     val categories = if (actualCategories.size > 1) listOf("全部") + actualCategories else actualCategories
     val effectiveCategory = if (categoryFilter in categories) categoryFilter else "全部"
     val shown = tasks.filter { t ->
-        val stateOk = when (stateFilter) {
-            "全部" -> true
-            "下载中" -> t.active
-            "已完成" -> t.state == "done" && !t.seeding
-            "做种中" -> t.seeding
-            "失败" -> t.state == "error"
-            "已暂停" -> t.state == "paused"
-            else -> true
-        }
+        val stateOk = stateFilter == "全部" || tabOfTask(t) == stateFilter
         val catOk = effectiveCategory == "全部" || t.category == effectiveCategory
         stateOk && catOk
     }.let { list ->
-        val sorted = when (UiPrefs.sortMode) {
-            "size" -> list.sortedBy { max(it.total, it.downloaded) }
-            "name" -> list.sortedBy { it.name.lowercase() }
-            else -> list.sortedBy { it.id } // id 递增即创建时间
-        }
-        if (UiPrefs.sortDesc) sorted.reversed() else sorted
+        // 稳定排序（批7 P1-30）：大小只按 total、自然名序、id 二级键不翻转
+        TaskUiLogic.sortedTasks(
+            list, UiPrefs.sortMode, UiPrefs.sortDesc,
+            id = { it.id }, total = { it.total }, name = { it.name },
+            queueOrder = UiPrefs.queueOrder(context),
+        )
     }
 
     LazyColumn(
@@ -506,6 +603,77 @@ fun DownloadScreen(
                 }
             }
         }
+        if (multiSelect) {
+            item {
+                val selectedTasks = tasks.filter { it.id in selectedIds }
+                val states = selectedTasks.map { it.state to it.seeding }
+                Surface(shape = RoundedCornerShape(24.dp), color = pal.card, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "已选 ${selectedIds.size} 个（点任务勾选/取消）",
+                            color = pal.text, fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val pauseN = ToolsLogic.batchApplicable("pause", states)
+                            val resumeN = ToolsLogic.batchApplicable("resume", states)
+                            Button(
+                                onClick = {
+                                    val ids = selectedTasks.filter {
+                                        it.active || it.seeding
+                                    }.map { it.id }
+                                    scope.launch {
+                                        val n = withContext(Dispatchers.IO) {
+                                            CoreApi.batchAction(ids, "pause")
+                                        }
+                                        Toast.makeText(context, "已暂停 $n 个", Toast.LENGTH_SHORT).show()
+                                        multiSelect = false; selectedIds = emptySet(); onRefresh()
+                                    }
+                                },
+                                enabled = pauseN > 0,
+                                shape = RoundedCornerShape(14.dp),
+                            ) { Text("暂停 $pauseN") }
+                            Button(
+                                onClick = {
+                                    val ids = selectedTasks.filter {
+                                        it.state == "paused" || it.state == "error"
+                                    }.map { it.id }
+                                    scope.launch {
+                                        val n = withContext(Dispatchers.IO) {
+                                            CoreApi.batchAction(ids, "resume")
+                                        }
+                                        Toast.makeText(context, "已继续 $n 个", Toast.LENGTH_SHORT).show()
+                                        if (n > 0) DownloadService.ensureRunning(context)
+                                        multiSelect = false; selectedIds = emptySet(); onRefresh()
+                                    }
+                                },
+                                enabled = resumeN > 0,
+                                shape = RoundedCornerShape(14.dp),
+                            ) { Text("继续 $resumeN") }
+                            Button(
+                                onClick = {
+                                    val ids = selectedIds.toList()
+                                    scope.launch {
+                                        val n = withContext(Dispatchers.IO) {
+                                            ids.count { CoreApi.deleteTask(it, false) }
+                                        }
+                                        Toast.makeText(
+                                            context, "已删 $n 条记录（文件保留）",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                        multiSelect = false; selectedIds = emptySet(); onRefresh()
+                                    }
+                                },
+                                enabled = selectedIds.isNotEmpty(),
+                                shape = RoundedCornerShape(14.dp),
+                            ) { Text("删记录 ${selectedIds.size}") }
+                            TextButton(onClick = {
+                                multiSelect = false; selectedIds = emptySet()
+                            }) { Text("退出多选") }
+                        }
+                    }
+                }
+            }
+        }
         item {
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -535,7 +703,7 @@ fun DownloadScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                listOf("time" to "时间", "size" to "大小", "name" to "名称").forEach { (mode, label) ->
+                listOf("time" to "时间", "size" to "大小", "name" to "名称", "queue" to "队列").forEach { (mode, label) ->
                     val selected = UiPrefs.sortMode == mode
                     Surface(
                         shape = RoundedCornerShape(16.dp),
@@ -582,20 +750,33 @@ fun DownloadScreen(
         }
         if (shown.isEmpty()) {
             item {
+                val kind = TaskUiLogic.emptyKind(
+                    coreReady = coreReady,
+                    coreFailed = CoreBootstrap.startError != null,
+                    totalTasks = tasks.size,
+                    shownTasks = 0,
+                    query = "",
+                    filterActive = stateFilter != "全部" || effectiveCategory != "全部",
+                ) ?: TaskUiLogic.EmptyKind.TAB_EMPTY
+                val (title, body) = TaskUiLogic.emptyText(kind)
                 Surface(shape = RoundedCornerShape(28.dp), color = pal.card, modifier = Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier.padding(vertical = 44.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
+                        Text(title, color = pal.sub, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                         Text(
-                            if (!coreReady) "正在启动下载核心…" else "这里还没有任务",
-                            color = pal.sub, fontSize = 15.sp,
-                        )
-                        Text(
-                            "点右下角 + 新建下载，或复制一个下载链接试试",
+                            body,
                             color = pal.sub, fontSize = 13.sp,
                             modifier = Modifier.padding(top = 6.dp),
                         )
+                        if (kind == TaskUiLogic.EmptyKind.FILTER_EMPTY ||
+                            kind == TaskUiLogic.EmptyKind.TAB_EMPTY
+                        ) {
+                            TextButton(onClick = {
+                                onStateFilter("全部"); onCategoryFilter("全部")
+                            }) { Text("看全部任务") }
+                        }
                     }
                 }
             }
@@ -603,9 +784,16 @@ fun DownloadScreen(
         items(shown, key = { it.id }) { task ->
             TaskRow(
                 pal, task,
-                onClick = { onOpenTask(task.id) },
+                onClick = {
+                    if (multiSelect) {
+                        selectedIds = if (task.id in selectedIds) {
+                            selectedIds - task.id
+                        } else selectedIds + task.id
+                    } else onOpenTask(task.id)
+                },
                 onAction = { a -> onTaskAction(task.id, a) },
                 onLongClick = { menuTask = task },
+                selected = multiSelect && task.id in selectedIds,
             )
         }
     }
@@ -621,16 +809,109 @@ fun DownloadScreen(
             },
             text = {
                 Column {
+                    // 顺序：分享链接、复制链接、分享文件（批2 P0-28）
+                    MenuLine(pal, "分享链接") { menuTask = null; shareTask = mt }
                     MenuLine(pal, "复制链接") {
                         menuTask = null
-                        // 自己复制的链接剪贴板识别不反弹
-                        ClipboardGuard.markSelfCopied(context, mt.url)
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("download link", mt.url))
-                        Toast.makeText(context, "链接已复制", Toast.LENGTH_SHORT).show()
+                        if (!copyLinkSmart(context, mt)) shareTask = mt
                     }
                     MenuLine(pal, "分享文件") { menuTask = null; shareTaskFile(context, mt) }
                     MenuLine(pal, "打开文件") { menuTask = null; openTaskFile(context, mt) }
+                    MenuLine(pal, "用其他应用打开") {
+                        menuTask = null; openTaskFileChooser(context, mt)
+                    }
+                    MenuLine(pal, "打开文件夹") { menuTask = null; openTaskFolder(context, mt) }
+                    MenuLine(pal, "克隆任务") {
+                        menuTask = null
+                        scope.launch {
+                            val msg = withContext(Dispatchers.IO) { CoreApi.cloneTask(mt) }
+                            Toast.makeText(
+                                context, msg ?: "已克隆任务",
+                                if (msg == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
+                            ).show()
+                            DownloadService.ensureRunning(context)
+                            onRefresh()
+                        }
+                    }
+                    MenuLine(pal, "备注/标签") { menuTask = null; noteTask = mt }
+                    if (mt.state == "error" || mt.state == "paused") {
+                        MenuLine(pal, "换链接继续") { menuTask = null; replaceTask = mt }
+                    }
+                    if (mt.active) {
+                        MenuLine(pal, "优先下载（Boost）") {
+                            menuTask = null
+                            val plan = ToolsLogic.boostPlan(
+                                mt.id,
+                                tasks.map {
+                                    Triple(
+                                        it.id, it.state,
+                                        if (it.total > 0) it.total - it.downloaded else Long.MAX_VALUE,
+                                    )
+                                },
+                                tasks.filter { it.seeding }.map { it.id }.toSet(),
+                            )
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    plan.yieldIds.forEach { CoreApi.taskAction(it, "pause") }
+                                }
+                                UiPrefs.saveBoostYieldIds(context, plan.yieldIds)
+                                Toast.makeText(
+                                    context,
+                                    "已让 ${plan.yieldIds.size} 个任务让路" +
+                                        if (plan.exemptIds.isNotEmpty()) {
+                                            "，${plan.exemptIds.size} 个快下完不打断"
+                                        } else "",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                                onRefresh()
+                            }
+                        }
+                    }
+                    if (UiPrefs.boostYieldIds(context).isNotEmpty()) {
+                        MenuLine(pal, "恢复 Boost 让路的任务") {
+                            menuTask = null
+                            val ids = UiPrefs.boostYieldIds(context)
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    ids.forEach { CoreApi.taskAction(it, "resume") }
+                                }
+                                UiPrefs.saveBoostYieldIds(context, emptyList())
+                                Toast.makeText(context, "已恢复 ${ids.size} 个任务", Toast.LENGTH_SHORT).show()
+                                DownloadService.ensureRunning(context)
+                                onRefresh()
+                            }
+                        }
+                    }
+                    MenuLine(pal, "队列上移") {
+                        menuTask = null
+                        moveInQueue(context, tasks, mt.id, -1)
+                        onRefresh()
+                    }
+                    MenuLine(pal, "队列下移") {
+                        menuTask = null
+                        moveInQueue(context, tasks, mt.id, 1)
+                        onRefresh()
+                    }
+                    MenuLine(pal, "多选") {
+                        menuTask = null
+                        multiSelect = true
+                        selectedIds = setOf(mt.id)
+                    }
+                    val ext = mt.name.substringAfterLast('.', "").lowercase()
+                    if (ToolsLogic.previewKind(ext) != ToolsLogic.PreviewKind.NONE &&
+                        mt.state == "done"
+                    ) {
+                        MenuLine(pal, "预览") { menuTask = null; previewTaskFile(context, mt) }
+                    }
+                    if (ToolsLogic.isArchive(ext) && mt.state == "done") {
+                        MenuLine(pal, "解压到同目录") {
+                            menuTask = null
+                            scope.launch {
+                                val msg = withContext(Dispatchers.IO) { unzipTaskFile(mt) }
+                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
                     MenuLine(pal, "重命名") { menuTask = null; renameTask = mt }
                     MenuLine(
                         pal,
@@ -659,7 +940,7 @@ fun DownloadScreen(
                     if (mt.state == "paused" || mt.state == "error") {
                         MenuLine(pal, "继续") { menuTask = null; onTaskAction(mt.id, "resume") }
                     }
-                    MenuLine(pal, "删除任务（保留文件）") {
+                    MenuLine(pal, ToolsLogic.deleteRecordLabel(mt.state)) {
                         menuTask = null
                         onDeleteTask(mt.id, false)
                     }
@@ -823,6 +1104,110 @@ fun DownloadScreen(
             dismissButton = { TextButton(onClick = { showImportPaste = false }) { Text("取消") } },
         )
     }
+    shareTask?.let { st ->
+        ShareLinkDialog(pal, st) { shareTask = null }
+    }
+    importPreview?.let { preview ->
+        ImportPreviewDialog(
+            pal = pal,
+            preview = preview,
+            onDismiss = { importPreview = null },
+            onConfirm = { urls ->
+                importPreview = null
+                addImported(urls)
+            },
+        )
+    }
+    noteTask?.let { nt ->
+        var note by remember(nt.id) { mutableStateOf(nt.note) }
+        var tagsText by remember(nt.id) { mutableStateOf(nt.tags.joinToString("、")) }
+        AlertDialog(
+            onDismissRequest = { noteTask = null },
+            containerColor = pal.card,
+            title = { Text("备注/标签", color = pal.text, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = note, onValueChange = { note = it },
+                        placeholder = { Text("备注（最多 500 字）", color = pal.sub, fontSize = 13.sp) },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth(), minLines = 2,
+                    )
+                    OutlinedTextField(
+                        value = tagsText, onValueChange = { tagsText = it },
+                        placeholder = { Text("标签，顿号或空格分隔（最多 10 个）", color = pal.sub, fontSize = 13.sp) },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth(), singleLine = true,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val tags = tagsText.split('、', ' ', ',')
+                        .map { it.trim() }.filter { it.isNotEmpty() }
+                    val err = TaskUiLogic.noteTagsError(note, tags)
+                    if (err != null) {
+                        Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                        return@Button
+                    }
+                    val clean = TaskUiLogic.normalizeNoteTags(note, tags)
+                    noteTask = null
+                    scope.launch {
+                        val ok = withContext(Dispatchers.IO) {
+                            CoreApi.setNoteTags(nt.id, clean.note, clean.tags)
+                        }
+                        Toast.makeText(
+                            context,
+                            if (ok) "备注/标签已保存" else "核心还没支持备注/标签，没存上",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        onRefresh()
+                    }
+                }, shape = RoundedCornerShape(14.dp)) { Text("保存") }
+            },
+            dismissButton = { TextButton(onClick = { noteTask = null }) { Text("取消") } },
+        )
+    }
+    replaceTask?.let { rt2 ->
+        var newUrl by remember(rt2.id) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { replaceTask = null },
+            containerColor = pal.card,
+            title = { Text("换链接继续", color = pal.text, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "旧链接失效时粘新链接，核心会校验是同一个文件才保进度换。旧链接：" +
+                            ShareLinkLogic.maskSensitive(rt2.url),
+                        color = pal.sub, fontSize = 12.sp, maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    OutlinedTextField(
+                        value = newUrl, onValueChange = { newUrl = it },
+                        placeholder = { Text("粘贴新链接", color = pal.sub, fontSize = 13.sp) },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth(), minLines = 2,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val link = CoreApi.extractLink(newUrl) ?: newUrl.trim()
+                    replaceTask = null
+                    scope.launch {
+                        val err = withContext(Dispatchers.IO) { CoreApi.replaceUrl(rt2.id, link) }
+                        Toast.makeText(
+                            context, err ?: "已换链接，继续下载",
+                            if (err == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
+                        ).show()
+                        if (err == null) DownloadService.ensureRunning(context)
+                        onRefresh()
+                    }
+                }, shape = RoundedCornerShape(14.dp)) { Text("换链接") }
+            },
+            dismissButton = { TextButton(onClick = { replaceTask = null }) { Text("取消") } },
+        )
+    }
 }
 
 @Composable
@@ -835,50 +1220,215 @@ private fun MenuLine(pal: Pal, label: String, danger: Boolean = false, onClick: 
     )
 }
 
-/** 重命名：先试核心接口；核心不支持时，已下完的文件直接改磁盘文件名。返回给用户看的说明。 */
+/**
+ * 重命名只走核心（批7 P1-31）：旧版核心失败后直接改磁盘文件名，
+ * 核心记录还是旧名，打开/做种/完整性全对不上。核心没回 ok 就明说没改。
+ */
 fun renameTaskFile(task: CoreApi.Task, newName: String): String {
-    if (CoreApi.renameTask(task.id, newName)) return "已重命名为「$newName」"
+    if (newName.contains('/') || newName.contains('\\')) return "名字里不能带斜杠，没改。"
+    return if (CoreApi.renameTask(task.id, newName)) {
+        "已重命名为「$newName」"
+    } else {
+        "核心重命名没生效，文件名和记录都没动（不单独改磁盘文件，免得记录对不上）。"
+    }
+}
+
+/** 队列顺序本地保存 + 上报核心重排（批8 P2-19）；核心没回 ok 保留本地顺序。 */
+fun moveInQueue(context: Context, tasks: List<CoreApi.Task>, id: Long, delta: Int) {
+    val current = UiPrefs.queueOrder(context).ifEmpty { tasks.map { it.id } }
+        .filter { tid -> tasks.any { it.id == tid } }
+        .toMutableList()
+    tasks.forEach { if (it.id !in current) current += it.id }
+    val index = current.indexOf(id)
+    val target = index + delta
+    if (index < 0 || target !in current.indices) return
+    val tmp = current[index]
+    current[index] = current[target]
+    current[target] = tmp
+    UiPrefs.saveQueueOrder(context, current)
+    Thread { CoreApi.reorderQueue(current) }.apply { isDaemon = true; start() }
+    Toast.makeText(context, "队列顺序已调整（排序选「队列」查看）", Toast.LENGTH_SHORT).show()
+}
+
+/** 预览（批8 P2-26）：图片/文本/视频/PDF 交系统查看器，应用内不自绘大图。 */
+fun previewTaskFile(context: Context, task: CoreApi.Task) {
     val path = task.path
-    if (task.state == "done" && !path.isNullOrEmpty()) {
-        val file = File(path)
-        if (file.exists()) {
-            val target = File(file.parentFile, newName)
-            if (target.exists()) return "同目录已有叫「$newName」的文件，没改。"
-            return if (file.renameTo(target)) {
-                "文件已改名为「$newName」（任务记录里的名字下次打开可能还是旧的）"
-            } else {
-                "改名失败，文件可能被占用。"
+    if (path.isNullOrEmpty() || !File(path).exists()) {
+        Toast.makeText(context, "文件还没下好或不在了", Toast.LENGTH_SHORT).show()
+        return
+    }
+    openFileByPath(context, path, direct = true)
+}
+
+/**
+ * 手动解压 zip/tar/gz（批8 P2-17）：路径穿越/符号链接/压缩炸弹三重拦，
+ * 解到同目录新文件夹，不覆盖已有文件。
+ */
+fun unzipTaskFile(task: CoreApi.Task): String {
+    val path = task.path ?: return "文件路径还没拿到，没解压。"
+    val archive = File(path)
+    if (!archive.isFile) return "文件不在了，没解压。"
+    val ext = archive.extension.lowercase()
+    val baseName = archive.name.removeSuffix(".$ext").removeSuffix(".tar")
+    val destDir = File(archive.parentFile, "$baseName-解压")
+    if (destDir.exists()) return "「${destDir.name}」已存在，没覆盖。先改名或删掉再解压。"
+    destDir.mkdirs()
+    var count = 0
+    var totalBytes = 0L
+    try {
+        val input: java.io.InputStream = if (ext == "gz" || ext == "tgz") {
+            java.util.zip.GZIPInputStream(archive.inputStream())
+        } else archive.inputStream()
+        if (ext == "zip") {
+            java.util.zip.ZipInputStream(input).use { zip ->
+                var entry = zip.nextEntry
+                while (entry != null) {
+                    if (!ToolsLogic.zipEntrySafe(entry.name)) {
+                        destDir.deleteRecursively()
+                        return "压缩包里有危险路径（${entry.name}），已停下并删掉解压目录。"
+                    }
+                    val outFile = File(destDir, entry.name)
+                    if (entry.isDirectory) {
+                        outFile.mkdirs()
+                    } else {
+                        outFile.parentFile?.mkdirs()
+                        outFile.outputStream().use { out ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = zip.read(buf)
+                                if (n < 0) break
+                                totalBytes += n
+                                val bomb = ToolsLogic.unzipBombCheck(
+                                    totalBytes, count + 1, archive.length(),
+                                )
+                                if (bomb != null) {
+                                    destDir.deleteRecursively()
+                                    return bomb
+                                }
+                                out.write(buf, 0, n)
+                            }
+                        }
+                        count++
+                    }
+                    entry = zip.nextEntry
+                }
+            }
+        } else {
+            // tar（含 tar.gz）：512 字节块头解析，只处理普通文件/目录
+            input.use { stream ->
+                val header = ByteArray(512)
+                while (true) {
+                    var read = 0
+                    while (read < 512) {
+                        val n = stream.read(header, read, 512 - read)
+                        if (n < 0) break
+                        read += n
+                    }
+                    if (read < 512) break
+                    val name = String(header, 0, 100, Charsets.UTF_8)
+                        .trim('\u0000', ' ')
+                    if (name.isEmpty()) break
+                    val sizeText = String(header, 124, 12, Charsets.US_ASCII)
+                        .trim('\u0000', ' ')
+                    val size = sizeText.toLongOrNull(8) ?: 0L
+                    val type = header[156].toInt().toChar()
+                    if (!ToolsLogic.zipEntrySafe(name)) {
+                        destDir.deleteRecursively()
+                        return "压缩包里有危险路径（$name），已停下并删掉解压目录。"
+                    }
+                    val outFile = File(destDir, name)
+                    if (type == '5') {
+                        outFile.mkdirs()
+                    } else if (type == '0' || type == '\u0000') {
+                        outFile.parentFile?.mkdirs()
+                        outFile.outputStream().use { out ->
+                            var remaining = size
+                            val buf = ByteArray(64 * 1024)
+                            while (remaining > 0) {
+                                val n = stream.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                                if (n < 0) break
+                                totalBytes += n
+                                val bomb = ToolsLogic.unzipBombCheck(
+                                    totalBytes, count + 1, archive.length(),
+                                )
+                                if (bomb != null) {
+                                    destDir.deleteRecursively()
+                                    return bomb
+                                }
+                                out.write(buf, 0, n)
+                                remaining -= n
+                            }
+                        }
+                        count++
+                    } else {
+                        // 符号链接等特殊条目跳过并计数说明（不跟随，防穿越）
+                        var remaining = size
+                        val buf = ByteArray(64 * 1024)
+                        while (remaining > 0) {
+                            val n = stream.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                            if (n < 0) break
+                            remaining -= n
+                        }
+                    }
+                    val padding = (512 - (size % 512)) % 512
+                    var skipped = 0L
+                    while (skipped < padding) {
+                        val n = stream.skip(padding - skipped)
+                        if (n <= 0) break
+                        skipped += n
+                    }
+                }
             }
         }
+    } catch (e: Exception) {
+        destDir.deleteRecursively()
+        return "解压失败：${e.javaClass.simpleName} ${e.message ?: ""}，半成品已删。"
     }
-    return "当前核心不支持任务重命名，没下完的任务先不能改名。"
+    return "已解压 $count 个文件到「${destDir.name}」"
 }
 
 // ---------- 备份 JSON ----------
 /** 备份里的一条任务：链接 + 导出时状态 + 已下完任务的文件路径（恢复时判断要不要重下）。 */
-data class BackupTask(val url: String, val state: String, val path: String?)
+data class BackupTask(
+    val url: String,
+    val state: String,
+    val path: String?,
+    val name: String = "",
+    val stripped: Boolean = false,
+)
 
 /** 解析好的备份：任务列表 + 恢复的设置（旧备份没设置段时为 null）。 */
-data class BackupData(val tasks: List<BackupTask>, val settings: CoreApi.Settings?)
+data class BackupData(
+    val tasks: List<BackupTask>,
+    val settings: CoreApi.Settings?,
+    val version: Int = 1,
+    val exportedAtMillis: Long = 0,
+    val unknownFieldCount: Int = 0,
+    val strippedCount: Int = 0,
+)
 
 fun buildBackupJson(tasks: List<CoreApi.Task>, settings: CoreApi.Settings): String {
     val root = JSONObject()
     root.put("app", "BlankDown")
-    root.put("backup_version", 1)
+    root.put("backup_version", BackupLogic.KNOWN_BACKUP_VERSION)
     root.put("exported_at", System.currentTimeMillis())
     val arr = JSONArray()
+    var strippedCount = 0
     for (t in tasks) {
+        // 导出剥签名/passkey（批2 P0-26）：剥过的打标记，导入预览明说可能下不了
+        val (strippedUrl, stripped) = ShareLinkLogic.stripSensitive(t.url)
+        if (stripped) strippedCount++
         arr.put(
             JSONObject()
-                .put("url", t.url)
+                .put("url", strippedUrl)
                 .put("name", t.name)
                 .put("kind", t.kind)
                 .put("state", t.state)
-                // 只给已下完的记路径：恢复时文件还在就不重复下（见
-                // shouldRestoreBackupTask）；没下完的不记，少暴露一点路径信息
+                .put("stripped", stripped)
                 .put("path", if (t.state == "done") (t.path ?: "") else ""),
         )
     }
+    root.put("stripped_count", strippedCount)
     root.put("tasks", arr)
     val cats = JSONArray()
     for (c in settings.categories) {
@@ -922,7 +1472,7 @@ fun buildBackupJson(tasks: List<CoreApi.Task>, settings: CoreApi.Settings): Stri
             .put("bt_seed_ratio_x100", settings.btSeedRatioX100)
             .put("bt_seed_time_mins", settings.btSeedTimeMins)
             .put("bt_upload_limit_kbps", settings.btUploadLimitKbps)
-            .put("bt_trackers", settings.btTrackers)
+            .put("bt_trackers", settings.btTrackers.lines().joinToString("\n") { ShareLinkLogic.stripSensitive(it.trim()).first })
             .put("segment_mode", settings.segmentMode)
             .put("fixed_segments", settings.fixedSegments)
             // 三个开关旧版备份漏了，恢复后被重置（智能线程/自动打开/APK 自动安装）
@@ -930,6 +1480,7 @@ fun buildBackupJson(tasks: List<CoreApi.Task>, settings: CoreApi.Settings): Stri
             .put("auto_open_on_complete", settings.autoOpenOnComplete)
             .put("auto_install_apk", settings.autoInstallApk)
             .put("clipboard_extensions_set", settings.clipboardExtensionsSet)
+            .put("network_auto_retry", settings.networkAutoRetry)
             .put("categories", cats),
     )
     return root.toString(2)
@@ -943,7 +1494,14 @@ fun buildBackupJson(tasks: List<CoreApi.Task>, settings: CoreApi.Settings): Stri
 fun parseBackupJson(text: String, current: CoreApi.Settings? = null): BackupData? {
     return try {
         val root = JSONObject(text)
-        if (root.optString("app") != "BlankDown" && !root.has("tasks")) return null
+        // app 字段不对直接拒（批2 P0-30），不再「有 tasks 就放行」
+        if (root.optString("app") != "BlankDown") return null
+        val version = root.optInt("backup_version", 1)
+        val exportedAt = root.optLong("exported_at", 0)
+        val knownKeys = setOf(
+            "app", "backup_version", "exported_at", "tasks", "settings", "stripped_count",
+        )
+        val unknownFieldCount = root.keys().asSequence().count { it !in knownKeys }
         val arr = root.optJSONArray("tasks") ?: JSONArray()
         val backupTasks = (0 until arr.length()).mapNotNull { i ->
             val item = arr.opt(i)
@@ -959,8 +1517,14 @@ fun parseBackupJson(text: String, current: CoreApi.Settings? = null): BackupData
             } else {
                 null
             }
-            BackupTask(url, state, path)
-        }.distinctBy { it.url }
+            BackupTask(
+                url,
+                BackupLogic.normalizeState(state),
+                path,
+                name = if (item is JSONObject) item.optString("name") else "",
+                stripped = item is JSONObject && item.optBoolean("stripped", false),
+            )
+        } // 同链接多任务保留，不再 distinctBy 吃掉（批2 P0-30）
         val s = root.optJSONObject("settings")
         val restored = if (s == null) null else {
             val catsArr = s.optJSONArray("categories")
@@ -974,42 +1538,46 @@ fun parseBackupJson(text: String, current: CoreApi.Settings? = null): BackupData
                 else (0 until extArr.length()).map { extArr.optString(it) }.filter { it.isNotEmpty() }
                 CoreApi.Category(name, exts, c.optString("dir"))
             }.ifEmpty { CoreApi.defaultCategories() }
+            // 缺字段保留本机现值（批2 P0-30），不拿硬编码默认冲掉用户设置
+            val cur = current ?: CoreApi.Settings()
             CoreApi.Settings(
-                threads = s.optInt("threads", 8),
-                classify = s.optBoolean("classify", true),
-                clipboardWatch = s.optBoolean("clipboard_watch", true),
-                downloadDir = s.optString("download_dir"),
-                maxConcurrent = s.optInt("max_concurrent", 3),
-                speedLimitKbps = s.optLong("speed_limit_kbps", 0),
-                proxyUrl = s.optString("proxy_url").takeUnless { it.contains("***") } ?: "", // 脱敏备份不带密码，恢复后需重填
-                connectTimeoutSecs = s.optInt("connect_timeout_secs", 15),
-                retryCount = s.optInt("retry_count", 5),
-                retryIntervalSecs = s.optInt("retry_interval_secs", 3),
-                notifyOnComplete = s.optBoolean("notify_on_complete", true),
-                notifyProgress = s.optBoolean("notify_progress", true),
-                notifyOnError = s.optBoolean("notify_on_error", true),
-                keepAwake = s.optBoolean("keep_awake", false),
-                resumeOnStart = s.optBoolean("resume_on_start", false),
-                autoCleanDoneDays = s.optLong("auto_clean_done_days", 0),
-                fileExists = s.optString("file_exists", "rename"),
-                userAgent = s.optString("user_agent", "smart"),
-                userAgentCustom = s.optString("user_agent_custom"),
-                followLastDir = s.optBoolean("follow_last_dir", false),
-                silentDownload = s.optBoolean("silent_download", false),
-                clipboardExtensions = s.optString("clipboard_extensions"),
-                hashCheck = s.optBoolean("hash_check", false),
-                wifiOnly = s.optBoolean("wifi_only", false),
-                lowBatteryPercent = s.optInt("low_battery_percent", 0),
-                btEnabled = s.optBoolean("bt_enabled", true),
-                btDht = s.optBoolean("bt_dht", true),
-                btSeedEnabled = s.optBoolean("bt_seed_enabled", true),
-                btSeedRatioX100 = s.optLong("bt_seed_ratio_x100", 0),
-                btSeedTimeMins = s.optLong("bt_seed_time_mins", 0),
-                btUploadLimitKbps = s.optLong("bt_upload_limit_kbps", 0),
-                btTrackers = s.optString("bt_trackers"),
-                segmentMode = s.optString("segment_mode", "smart")
-                    .takeIf { it in listOf("smart", "max", "fixed") } ?: "smart",
-                fixedSegments = s.optInt("fixed_segments", 8).coerceIn(1, 128),
+                threads = s.optInt("threads", cur.threads),
+                classify = s.optBoolean("classify", cur.classify),
+                clipboardWatch = s.optBoolean("clipboard_watch", cur.clipboardWatch),
+                downloadDir = if (s.has("download_dir")) s.optString("download_dir") else cur.downloadDir,
+                maxConcurrent = s.optInt("max_concurrent", cur.maxConcurrent),
+                speedLimitKbps = s.optLong("speed_limit_kbps", cur.speedLimitKbps),
+                proxyUrl = if (!s.has("proxy_url")) cur.proxyUrl
+                    else s.optString("proxy_url").takeUnless { it.contains("***") }
+                        ?.let { if (it.isEmpty()) cur.proxyUrl else it } ?: cur.proxyUrl,
+                connectTimeoutSecs = s.optInt("connect_timeout_secs", cur.connectTimeoutSecs),
+                retryCount = s.optInt("retry_count", cur.retryCount),
+                retryIntervalSecs = s.optInt("retry_interval_secs", cur.retryIntervalSecs),
+                notifyOnComplete = s.optBoolean("notify_on_complete", cur.notifyOnComplete),
+                notifyProgress = s.optBoolean("notify_progress", cur.notifyProgress),
+                notifyOnError = s.optBoolean("notify_on_error", cur.notifyOnError),
+                keepAwake = s.optBoolean("keep_awake", cur.keepAwake),
+                resumeOnStart = s.optBoolean("resume_on_start", cur.resumeOnStart),
+                autoCleanDoneDays = s.optLong("auto_clean_done_days", cur.autoCleanDoneDays),
+                fileExists = s.optString("file_exists", cur.fileExists),
+                userAgent = s.optString("user_agent", cur.userAgent),
+                userAgentCustom = if (s.has("user_agent_custom")) s.optString("user_agent_custom") else cur.userAgentCustom,
+                followLastDir = s.optBoolean("follow_last_dir", cur.followLastDir),
+                silentDownload = s.optBoolean("silent_download", cur.silentDownload),
+                clipboardExtensions = if (s.has("clipboard_extensions")) s.optString("clipboard_extensions") else cur.clipboardExtensions,
+                hashCheck = s.optBoolean("hash_check", cur.hashCheck),
+                wifiOnly = s.optBoolean("wifi_only", cur.wifiOnly),
+                lowBatteryPercent = s.optInt("low_battery_percent", cur.lowBatteryPercent),
+                btEnabled = s.optBoolean("bt_enabled", cur.btEnabled),
+                btDht = s.optBoolean("bt_dht", cur.btDht),
+                btSeedEnabled = s.optBoolean("bt_seed_enabled", cur.btSeedEnabled),
+                btSeedRatioX100 = s.optLong("bt_seed_ratio_x100", cur.btSeedRatioX100),
+                btSeedTimeMins = s.optLong("bt_seed_time_mins", cur.btSeedTimeMins),
+                btUploadLimitKbps = s.optLong("bt_upload_limit_kbps", cur.btUploadLimitKbps),
+                btTrackers = if (s.has("bt_trackers")) s.optString("bt_trackers") else cur.btTrackers,
+                segmentMode = s.optString("segment_mode", cur.segmentMode)
+                    .takeIf { it in listOf("smart", "max", "fixed") } ?: cur.segmentMode,
+                fixedSegments = s.optInt("fixed_segments", cur.fixedSegments).coerceIn(1, 128),
                 threadsAuto = s.optBoolean("threads_auto", current?.threadsAuto ?: true),
                 autoOpenOnComplete = s.optBoolean(
                     "auto_open_on_complete", current?.autoOpenOnComplete ?: false,
@@ -1017,11 +1585,22 @@ fun parseBackupJson(text: String, current: CoreApi.Settings? = null): BackupData
                 autoInstallApk = s.optBoolean(
                     "auto_install_apk", current?.autoInstallApk ?: false,
                 ),
-                clipboardExtensionsSet = s.optBoolean("clipboard_extensions_set", false),
-                categories = cats,
+                clipboardExtensionsSet = s.optBoolean(
+                    "clipboard_extensions_set", cur.clipboardExtensionsSet,
+                ),
+                categories = if (catsArr == null) cur.categories else cats,
+                networkAutoRetry = s.optBoolean("network_auto_retry", cur.networkAutoRetry),
             )
         }
-        BackupData(backupTasks, restored)
+        BackupData(
+            backupTasks, restored,
+            version = version,
+            exportedAtMillis = exportedAt,
+            unknownFieldCount = unknownFieldCount,
+            strippedCount = root.optInt(
+                "stripped_count", backupTasks.count { it.stripped },
+            ),
+        )
     } catch (e: Exception) {
         null
     }
@@ -1036,11 +1615,13 @@ fun TaskRow(
     onClick: () -> Unit,
     onAction: (String) -> Unit,
     onLongClick: () -> Unit = {},
+    selected: Boolean = false,
 ) {
     val context = LocalContext.current
     val compact = UiPrefs.compactList
     Surface(
-        shape = RoundedCornerShape(if (compact) 18.dp else 24.dp), color = pal.card,
+        shape = RoundedCornerShape(if (compact) 18.dp else 24.dp),
+        color = if (selected) pal.primary.copy(alpha = 0.14f) else pal.card,
         modifier = Modifier.fillMaxWidth().combinedClickable(
             onClick = onClick,
             onLongClick = onLongClick,
@@ -1083,6 +1664,11 @@ fun TaskRow(
                         append(" · ")
                         append(task.category)
                         if (task.speedLimitKbps > 0) append(" · 限速 ${task.speedLimitKbps} KB/s")
+                        if (task.seeding) {
+                            val ratio = TaskUiLogic.shareRatio(task.uploaded, task.total)
+                            if (ratio != null) append(" · 分享率 ${"%.2f".format(ratio)}")
+                        }
+                        if (task.tags.isNotEmpty()) append(" · " + task.tags.joinToString(" #", "#"))
                     }
                     Text(meta, color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
                 }
@@ -1151,12 +1737,30 @@ fun TaskRow(
                     }
                 }
             }
+            if (task.note.isNotEmpty()) {
+                Text(
+                    task.note, color = pal.sub, fontSize = 12.sp,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
             val shownError = task.error?.takeUnless {
                 task.state == "done" ||
                     (task.state == "downloading" && task.speed > 0 && it.contains("正在自动重试"))
             }
             if (!shownError.isNullOrEmpty()) {
                 Text(shownError, color = Color(0xFFEF4444), fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+                val httpCode = Regex("\\b(4\\d\\d|5\\d\\d)\\b").find(shownError)
+                    ?.groupValues?.get(1)?.toIntOrNull()
+                val hint = httpCode?.let { TaskUiLogic.httpStatusText(it) }
+                    ?: TaskUiLogic.certErrorText(shownError)
+                    ?: GuardNetworkLogic.magicHint(
+                        shownError,
+                        DownloadService.isVpnActive(context) == true,
+                    )
+                if (hint != null && !shownError.contains(hint.take(12))) {
+                    Text(hint, color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+                }
             } else if (!task.notice.isNullOrEmpty() && task.state != "done") {
                 Text(task.notice, color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
             }
@@ -1164,13 +1768,23 @@ fun TaskRow(
     }
 }
 
-fun openTaskFile(context: Context, task: CoreApi.Task, direct: Boolean = false) {
+fun openTaskFile(context: Context, task: CoreApi.Task, direct: Boolean = true) {
     val path = task.path
     if (path.isNullOrEmpty() || path == "null") {
         Toast.makeText(context, "还没拿到文件路径，文件在 Download/LiubaiDownloads 里找。", Toast.LENGTH_LONG).show()
         return
     }
     openFileByPath(context, path, direct)
+}
+
+/** 用其他应用打开：强制选择器（批7 P1-41）。 */
+fun openTaskFileChooser(context: Context, task: CoreApi.Task) {
+    val path = task.path
+    if (path.isNullOrEmpty() || path == "null") {
+        Toast.makeText(context, "还没拿到文件路径", Toast.LENGTH_SHORT).show()
+        return
+    }
+    openFileByPath(context, path, direct = false)
 }
 
 /** 按路径打开完成文件（待自动打开补跳只有路径没有任务对象，共用同一套打开/安装逻辑）。 */
@@ -1210,32 +1824,58 @@ fun openFileByPath(context: Context, path: String, direct: Boolean = false) {
         }
         return
     }
+    // MIME 补充表 + 特殊说明（批7 P1-41）：xapk/exe 直接说清，不甩选择器
+    val ext = file.extension.lowercase()
+    val systemMime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+    when (val plan = TaskUiLogic.openPlan(ext, systemMime)) {
+        is TaskUiLogic.OpenPlan.Explain -> {
+            Toast.makeText(context, plan.message + " 文件在：$path", Toast.LENGTH_LONG).show()
+            return
+        }
+        else -> Unit
+    }
+    val mime = (TaskUiLogic.openPlan(ext, systemMime) as? TaskUiLogic.OpenPlan.View)?.mime ?: "*/*"
     try {
         val uri = FileProvider.getUriForFile(context, "com.liubai.downloader.fileprovider", file)
-        val ext = file.extension.lowercase()
-        val mime = when (ext) {
-            "apk" -> "application/vnd.android.package-archive"
-            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
-        }
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mime)
-            // ClipData 带 URI，授权能跟到最终打开的应用（选择器场景更稳）
             clipData = android.content.ClipData.newUri(context.contentResolver, file.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         if (direct) {
             try {
-                context.startActivity(intent) // 先直达默认应用，少打断
-            } catch (e: Exception) {
-                context.startActivity(Intent.createChooser(intent, "打开文件").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                context.startActivity(intent) // 直达默认应用，少打断
+            } catch (e: android.content.ActivityNotFoundException) {
+                try {
+                    context.startActivity(Intent.createChooser(intent, "打开文件").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (e2: Exception) {
+                    Toast.makeText(
+                        context,
+                        TaskUiLogic.openErrorText(TaskUiLogic.OpenError.NO_APP, path),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
             }
         } else {
             context.startActivity(Intent.createChooser(intent, "打开文件").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
+    } catch (e: IllegalArgumentException) {
+        // FileProvider 范围外（自定义目录）：不是没应用，是路径不让共享
+        Toast.makeText(
+            context,
+            TaskUiLogic.openErrorText(TaskUiLogic.OpenError.OUT_OF_SCOPE, path),
+            Toast.LENGTH_LONG,
+        ).show()
+    } catch (e: SecurityException) {
+        Toast.makeText(
+            context,
+            TaskUiLogic.openErrorText(TaskUiLogic.OpenError.PERMISSION, path),
+            Toast.LENGTH_LONG,
+        ).show()
     } catch (e: Exception) {
         Toast.makeText(
             context,
-            "打不开：没有能打开 .${file.extension} 的应用。文件在：$path",
+            TaskUiLogic.openErrorText(TaskUiLogic.OpenError.OTHER, path),
             Toast.LENGTH_LONG,
         ).show()
     }
@@ -1287,10 +1927,14 @@ fun shareTaskFile(context: Context, task: CoreApi.Task) {
         return
     }
     try {
-        val uri = FileProvider.getUriForFile(context, "com.liubai.downloader.fileprovider", File(path))
+        val file = File(path)
+        val uri = FileProvider.getUriForFile(context, "com.liubai.downloader.fileprovider", file)
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "*/*"
+            type = TaskUiLogic.MIME_OVERRIDES[file.extension.lowercase()]
+                ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase())
+                ?: "*/*"
             putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = android.content.ClipData.newUri(context.contentResolver, file.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(intent, "分享文件"))
@@ -1309,15 +1953,23 @@ fun SearchScreen(
     onOpenTask: (Long) -> Unit,
     onTaskAction: (Long, String) -> Unit,
 ) {
-    var query by remember { mutableStateOf("") }
+    val context = LocalContext.current
+    var query by remember { mutableStateOf(UiPrefs.searchQuery(context)) }
     var selectedCategory by remember { mutableStateOf("全部") }
     val categories = listOf("全部") + categoryNames.distinct()
     val results = tasks.filter { t ->
         (selectedCategory == "全部" || t.category == selectedCategory) &&
-            (query.isBlank() ||
-                t.name.contains(query.trim(), ignoreCase = true) ||
-                t.url.contains(query.trim(), ignoreCase = true))
-    }.sortedByDescending { it.id }
+            TaskUiLogic.matchesQuery(
+                query,
+                listOf(t.name, t.url, t.note, t.category) + t.tags,
+            )
+    }.let { list ->
+        TaskUiLogic.sortedTasks(
+            list, UiPrefs.sortMode, UiPrefs.sortDesc,
+            id = { it.id }, total = { it.total }, name = { it.name },
+            queueOrder = UiPrefs.queueOrder(context),
+        )
+    }
 
     androidx.activity.compose.BackHandler { onBack() }
     LazyColumn(
@@ -1339,12 +1991,18 @@ fun SearchScreen(
         item {
             OutlinedTextField(
                 value = query,
-                onValueChange = { query = it },
-                placeholder = { Text("搜文件名或链接，如 mp4、域名", color = pal.sub) },
+                onValueChange = {
+                    query = it
+                    UiPrefs.saveSearchQuery(context, it)
+                },
+                placeholder = { Text("多词空格分隔：文件名/链接/备注/标签/分类", color = pal.sub) },
                 leadingIcon = { Icon(BdIcons.Search, contentDescription = null, tint = pal.sub) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
-                        TextButton(onClick = { query = "" }) { Text("清空") }
+                        TextButton(onClick = {
+                            query = ""
+                            UiPrefs.saveSearchQuery(context, "")
+                        }) { Text("清空") }
                     }
                 },
                 singleLine = true,
