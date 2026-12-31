@@ -132,6 +132,15 @@ object ShareLinkLogic {
         }
         val isMagnet = url.startsWith("magnet:?", ignoreCase = true)
         if (isPrivate) raise(Risk.SECRET, "这是私有种子，链接带你的通行证，谁拿到谁能用你的身份下载")
+        // D5 链接私网判定补全：分享出去的局域网/本机地址对方下不了，
+        // 还暴露内网结构；磁力看 tr=/ws= 里的 tracker 地址。
+        when (ImportPreviewLogic.hostClass(url)) {
+            ImportPreviewLogic.HostClass.LOOPBACK ->
+                raise(Risk.SIGNED, "这是本机地址（回环），分享出去对方下不了")
+            ImportPreviewLogic.HostClass.PRIVATE ->
+                raise(Risk.SIGNED, "这是局域网/私网地址，对方不在你家网络里多半下不了，还会暴露内网地址")
+            ImportPreviewLogic.HostClass.PUBLIC -> Unit
+        }
         if (hasHeaders) raise(Risk.SIGNED, "这个任务靠登录状态（Cookie）才能下，分享出去对方可能下不了")
         if (isMagnet) {
             val query = url.substringAfter('?', "")

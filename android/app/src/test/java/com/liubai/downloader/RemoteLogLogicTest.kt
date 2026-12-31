@@ -236,4 +236,157 @@ class RemoteLogLogicTest {
         val longOut = RemoteLogLogic.sanitize("无扩展名长文本".repeat(1000))
         assertTrue(longOut.length <= 500)
     }
+
+    /**
+     * A9 关停判定：flushLoop 每批发送前/响应后复查。
+     * 代次变了（clearQueue 已清）只停发不碰文件；没变但已关停当场清队列；
+     * 已发出的批次不追回由调用方保证（响应后只停剩余批次）。
+     */
+    @Test
+    fun flushDecisionStopsAfterDisableOrRevoke() {
+        // 正常：同代次 + 开关/同意开着 → 发
+        assertEquals(
+            RemoteLogLogic.FlushDecision.SEND,
+            RemoteLogLogic.flushDecision(3L, 3L, enabled = true),
+        )
+        // 关开关/撤同意走了 clearQueue（代次递增）→ 停发剩余批次
+        assertEquals(
+            RemoteLogLogic.FlushDecision.STOP_STALE_GENERATION,
+            RemoteLogLogic.flushDecision(3L, 4L, enabled = false),
+        )
+        // 关停后又重新开启（代次变了、开关开着）：旧 flushLoop 仍停，
+        // 不许碰新代次队列、更不许把旧批次续发
+        assertEquals(
+            RemoteLogLogic.FlushDecision.STOP_STALE_GENERATION,
+            RemoteLogLogic.flushDecision(3L, 4L, enabled = true),
+        )
+        // 没走 clearQueue 入口就失效（如政策版本升级旧同意过期）→ 清队列再停
+        assertEquals(
+            RemoteLogLogic.FlushDecision.STOP_DISABLED_CLEAR_QUEUE,
+            RemoteLogLogic.flushDecision(3L, 3L, enabled = false),
+        )
+    }
+
+    /** 字段白名单：未知键整键丢，host 只留域名，文本强制脱敏，数值键不收字符串。 */
+    @Test
+    fun sanitizeFieldsWhitelist() {
+        val out = RemoteLogLogic.sanitizeFields(
+            mapOf(
+                "kind" to "http",
+                "host" to "https://user:pass@cdn.example.com:8080/path/secret.apk?token=abc123",
+                "total" to 1024L,
+                "speed_bps" to "token=abc123", // 数值键塞字符串 → 丢
+                "error" to "下载 我的电影.mkv 失败 passkey=deadbeefcafe https://x.example.com/a.zip?sign=zz",
+                "notice" to "联系 user@example.com",
+                "msg" to "Cookie: session=abc123secret; theme=dark",
+                // 未知键：整键丢弃，一个都不许出去
+                "url" to "https://cdn.example.com/secret.apk?token=abc123",
+                "filename" to "secret.apk",
+                "name" to "我的电影",
+                "token" to "abc123",
+                "passkey" to "deadbeefcafe",
+                "cookie" to "session=abc123secret",
+                "path" to "/storage/emulated/0/Download/secret.apk",
+                "headers" to "Authorization: Bearer abc123",
+            ),
+        )
+        assertEquals(
+            setOf("kind", "host", "total", "error", "notice", "msg"),
+            out.keys,
+        )
+        assertEquals("cdn.example.com", out["host"])
+        assertEquals(1024L, out["total"])
+        val joined = out.values.joinToString(" ")
+        assertFalse(joined.contains("secret.apk"))
+        assertFalse(joined.contains("我的电影"))
+        assertFalse(joined.contains("abc123"))
+        assertFalse(joined.contains("deadbeefcafe"))
+        assertFalse(joined.contains("user@example.com"))
+        assertFalse(joined.contains("/storage"))
+        // 裸域名带路径/参数/账号同样只留域名
+        assertEquals(
+            "tracker.example.com",
+            RemoteLogLogic.sanitizeFields(
+                mapOf("host" to "tracker.example.com/announce?passkey=deadbeefcafe"),
+            )["host"],
+        )
+        assertEquals(
+            "magnet",
+            RemoteLogLogic.sanitizeFields(mapOf("host" to "magnet:?xt=urn:btih:abcdef"))["host"],
+        )
+        // 事件名只放行蛇形标识
+        assertEquals("task_state", RemoteLogLogic.safeEvent("task_state"))
+        assertEquals("app_log", RemoteLogLogic.safeEvent("https://cdn.example.com/secret.apk"))
+        assertEquals("app_log", RemoteLogLogic.safeEvent("我的电影.mkv"))
+    }
+
+    /** 脱敏补漏（A9 复查）：Cookie/session/access_token/JSON 键/JWT/UUID/file/UNC/新扩展名。 */
+    @Test
+    fun sanitizeNewLeakCases() {
+        // Cookie 头整段值不出去
+        val cookie = RemoteLogLogic.sanitize("请求头 Cookie: session=abc123secret; uid=42 403")
+        assertFalse(cookie.contains("abc123secret"))
+        assertFalse(cookie.contains("uid=42"))
+        // access_token 复合键（token 前是下划线，旧正则够不着）
+        assertFalse(
+            RemoteLogLogic.sanitize("access_token=abc123secret 过期").contains("abc123secret"),
+        )
+        assertFalse(
+            RemoteLogLogic.sanitize("session_id: abc123secret 失效").contains("abc123secret"),
+        )
+        // JSON 形态引号键值
+        val json = RemoteLogLogic.sanitize("""{"token":"abc123secret","passkey":"deadbeefcafe"}""")
+        assertFalse(json.contains("abc123secret"))
+        assertFalse(json.contains("deadbeefcafe"))
+        // 裸 JWT / UUID
+        assertFalse(
+            RemoteLogLogic.sanitize("令牌 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart 失效")
+                .contains("eyJhbGciOiJIUzI1NiJ9"),
+        )
+        assertFalse(
+            RemoteLogLogic.sanitize("设备 550e8400-e29b-41d4-a716-446655440000 报错")
+                .contains("550e8400"),
+        )
+        // file:// 与 UNC 路径整段抹，服务器名/文件名都不留
+        val file = RemoteLogLogic.sanitize("打开 file:///storage/emulated/0/Download/secret.apk 失败")
+        assertFalse(file.contains("secret.apk"))
+        assertFalse(file.contains("/storage"))
+        val unc = RemoteLogLogic.sanitize("共享 \\\\nas-server\\share\\secret.mkv 不可达")
+        assertFalse(unc.contains("nas-server"))
+        assertFalse(unc.contains("secret.mkv"))
+        // magnet 无 ? 写法
+        assertEquals(
+            "[magnet]",
+            RemoteLogLogic.sanitize("magnet:xt=urn:btih:${"A".repeat(40)}&dn=MyMovie"),
+        )
+        // 新扩展名文件名
+        assertFalse(RemoteLogLogic.sanitize("安装 我的应用.xapk 失败").contains("我的应用"))
+        assertFalse(RemoteLogLogic.sanitize("播放 某视频.webm 卡住").contains("某视频"))
+        assertFalse(RemoteLogLogic.sanitize("截图 隐私照片.jpg 已保存").contains("隐私照片"))
+        // 不误伤：author= 不是 auth 秘密，正常词保留
+        assertEquals(
+            "author=张三 提交",
+            RemoteLogLogic.sanitize("author=张三 提交"),
+        )
+        // hostOf 非法主机不原样出去
+        assertEquals("unknown", RemoteLogLogic.hostOf("https://[::1]/f.zip"))
+        assertEquals("example.com", RemoteLogLogic.hostOf("https://example.com./f.zip"))
+    }
+
+    /** 同意门：同意后默认开（用户拍板不改），关开关/撤同意/旧政策版本一律不许传。 */
+    @Test
+    fun consentGateDefaultOnAfterGrant() {
+        val v = PrivacyConsent.POLICY_VERSION
+        assertTrue(PrivacyConsent.remoteLogAllowed(true, PrivacyConsent.State.GRANTED, v))
+        assertFalse(PrivacyConsent.remoteLogAllowed(false, PrivacyConsent.State.GRANTED, v))
+        assertFalse(PrivacyConsent.remoteLogAllowed(true, PrivacyConsent.State.DECLINED, v))
+        assertFalse(PrivacyConsent.remoteLogAllowed(true, PrivacyConsent.State.UNASKED, v))
+        assertFalse(PrivacyConsent.remoteLogAllowed(true, PrivacyConsent.State.GRANTED, v - 1))
+        // 政策文案与关停实现对齐：撤回同意停发清队列、已发出不追回、首次明示保留
+        val policy = PrivacyConsent.policyText()
+        assertTrue(policy.contains("撤回同意"))
+        assertTrue(policy.contains("已经发出的那一批无法追回"))
+        assertTrue(policy.contains("首次启动会先问你"))
+        assertTrue(policy.contains("默认开"))
+    }
 }

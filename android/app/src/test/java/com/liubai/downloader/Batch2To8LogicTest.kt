@@ -368,4 +368,162 @@ class Batch2To8LogicTest {
         assertTrue(ToolsLogic.feedbackUrl("版本：x").contains("environment="))
         assertFalse(ToolsLogic.feedbackCopyText("env", "问题").contains("token"))
     }
+
+    // ---- B8 dedupeKey 对齐核心 ----
+    @Test fun dedupeKeyAlignsCore() {
+        val hex = "0123456789abcdef0123456789abcdef01234567"
+        val b32 = "AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH"
+        // base32 磁力转 hex，与 hex 写法同键（核心同例）
+        assertEquals(
+            ImportPreviewLogic.dedupeKey("magnet:?xt=urn:btih:$hex"),
+            ImportPreviewLogic.dedupeKey("magnet:?xt=urn:btih:$b32&dn=x"),
+        )
+        assertEquals(
+            ImportPreviewLogic.dedupeKey("magnet:?xt=urn:btih:$hex"),
+            ImportPreviewLogic.dedupeKey("MAGNET:?XT=URN%3ABTIH%3A${b32.lowercase()}"),
+        )
+        // 坏 hash 不冒充有效键
+        assertTrue(
+            ImportPreviewLogic.dedupeKey("magnet:?xt=urn:btih:abc") != "magnet:abc")
+        // host 尾点/大小写、默认端口按 scheme
+        assertEquals(
+            ImportPreviewLogic.dedupeKey("https://Example.COM./a.zip"),
+            ImportPreviewLogic.dedupeKey("https://example.com:443/a.zip"),
+        )
+        assertEquals(
+            ImportPreviewLogic.dedupeKey("http://example.com/a.zip"),
+            ImportPreviewLogic.dedupeKey("http://example.com:80/a.zip"),
+        )
+        // http:443 / https:80 是真端口，不许剥
+        assertTrue(
+            ImportPreviewLogic.dedupeKey("http://example.com:443/a.zip") !=
+                ImportPreviewLogic.dedupeKey("https://example.com/a.zip"))
+        assertTrue(
+            ImportPreviewLogic.dedupeKey("https://example.com:80/a.zip") !=
+                ImportPreviewLogic.dedupeKey("http://example.com/a.zip"))
+        // IPv6 host：压缩/前导零/内嵌 IPv4 同键，端口不被冒号骗
+        assertEquals(
+            ImportPreviewLogic.dedupeKey("http://[0:0:0:0:0:0:0:1]:8080/a.zip"),
+            ImportPreviewLogic.dedupeKey("http://[::1]:8080/a.zip"),
+        )
+        assertEquals(
+            ImportPreviewLogic.dedupeKey("http://[::ffff:127.0.0.1]/a.zip"),
+            ImportPreviewLogic.dedupeKey("http://[::ffff:7f00:1]/a.zip"),
+        )
+        assertTrue(
+            ImportPreviewLogic.dedupeKey("http://[::1]:8080/a.zip") !=
+                ImportPreviewLogic.dedupeKey("http://[::1]:9090/a.zip"))
+        // userinfo 区分账号，密码不进键明文
+        val withPass = ImportPreviewLogic.dedupeKey("https://user:s3cret@e.com/a.zip")
+        assertFalse(withPass.contains("s3cret"))
+        assertTrue(withPass != ImportPreviewLogic.dedupeKey("https://user:other@e.com/a.zip"))
+        assertTrue(withPass != ImportPreviewLogic.dedupeKey("https://e.com/a.zip"))
+        assertEquals(
+            withPass,
+            ImportPreviewLogic.dedupeKey("https://user:s3cret@E.com:443/a.zip#frag"),
+        )
+        // 怪形 IPv4 规范化；路径大小写不折叠
+        assertEquals(
+            ImportPreviewLogic.dedupeKey("http://0x7f000001/a.zip"),
+            ImportPreviewLogic.dedupeKey("http://127.0.0.1/a.zip"),
+        )
+        assertTrue(
+            ImportPreviewLogic.dedupeKey("https://e.com/A.zip") !=
+                ImportPreviewLogic.dedupeKey("https://e.com/a.zip"))
+        // 百分号：未保留字符解回、保留字符不解
+        assertEquals(
+            ImportPreviewLogic.dedupeKey("https://e.com/%7Euser/a.zip"),
+            ImportPreviewLogic.dedupeKey("https://e.com/~user/a.zip"),
+        )
+        assertTrue(
+            ImportPreviewLogic.dedupeKey("https://e.com/a%2Fb.zip") !=
+                ImportPreviewLogic.dedupeKey("https://e.com/a/b.zip"))
+    }
+
+    // ---- C7/D5 SSRF 分级 ----
+    @Test fun ssrfGrading() {
+        fun dec(url: String, src: ImportPreviewLogic.LinkSource) =
+            ImportPreviewLogic.ssrfDecision(url, src)
+        val manual = ImportPreviewLogic.LinkSource.MANUAL
+        val auto = ImportPreviewLogic.LinkSource.AUTOMATIC
+        // 手动私网放行（NAS），自动来源需确认
+        assertEquals(ImportPreviewLogic.SsrfDecision.ALLOW,
+            dec("http://192.168.1.5/f.zip", manual))
+        assertEquals(ImportPreviewLogic.SsrfDecision.NEEDS_CONFIRM,
+            dec("http://192.168.1.5/f.zip", auto))
+        // userinfo 不许骗过判定（旧版漏判）
+        assertEquals(ImportPreviewLogic.SsrfDecision.NEEDS_CONFIRM,
+            dec("http://user:pass@10.0.0.8/f.zip", auto))
+        // 回环任何来源拒绝，含怪形/IPv6/localhost 尾点
+        for (u in listOf(
+            "http://127.0.0.1:17890/api/tasks", "http://127.5.6.7/f",
+            "http://0x7f000001/f", "http://2130706433/f", "http://0177.0.0.1/f",
+            "http://[::1]/f", "http://[::ffff:127.0.0.1]/f",
+            "http://localhost./f", "http://foo.localhost/f", "http://0.0.0.0/f",
+        )) {
+            assertEquals(u, ImportPreviewLogic.SsrfDecision.REJECT_LOOPBACK, dec(u, manual))
+            assertEquals(u, ImportPreviewLogic.SsrfDecision.REJECT_LOOPBACK, dec(u, auto))
+        }
+        // 私网全谱：CGNAT/链路本地/ULA/.local/单标签
+        for (u in listOf(
+            "http://100.64.1.1/f", "http://169.254.1.1/f", "http://[fd00::1]/f",
+            "http://[fe80::1]/f", "http://nas.local/f", "http://nas/f",
+            "http://172.31.0.1/f",
+        )) {
+            assertEquals(u, ImportPreviewLogic.SsrfDecision.NEEDS_CONFIRM, dec(u, auto))
+            assertTrue(u, ImportPreviewLogic.isPrivateHost(u))
+        }
+        // 公网放行；172.32 不是私网
+        assertEquals(ImportPreviewLogic.SsrfDecision.ALLOW,
+            dec("https://example.com/f.zip", auto))
+        assertEquals(ImportPreviewLogic.SsrfDecision.ALLOW,
+            dec("http://172.32.0.1/f", auto))
+        // 磁力 tracker 指向私网/回环同样分级
+        val hex = "0123456789abcdef0123456789abcdef01234567"
+        assertEquals(ImportPreviewLogic.SsrfDecision.NEEDS_CONFIRM,
+            dec("magnet:?xt=urn:btih:$hex&tr=http%3A%2F%2F192.168.1.5%2Fannounce", auto))
+        assertEquals(ImportPreviewLogic.SsrfDecision.REJECT_LOOPBACK,
+            dec("magnet:?xt=urn:btih:$hex&tr=udp%3A%2F%2F127.0.0.1%3A6969%2Fannounce", manual))
+        assertEquals(ImportPreviewLogic.SsrfDecision.ALLOW,
+            dec("magnet:?xt=urn:btih:$hex", auto))
+    }
+
+    // ---- C4 批量导入预览分拣补漏 ----
+    @Test fun importPreviewPrivateAndActive() {
+        val existing = mapOf(
+            ImportPreviewLogic.dedupeKey("https://e.com/doing.zip") to "downloading",
+        )
+        val text = """
+            https://e.com/doing.zip
+            http://192.168.1.5/nas.zip
+            http://127.0.0.1:17890/api/tasks
+            https://e.com/new.zip
+        """.trimIndent()
+        val preview = ImportPreviewLogic.preview(
+            text, existing,
+            extract = { CoreApi.extractLinks(it) },
+            isValid = { CoreApi.isValidLink(it) },
+        )
+        val byName = preview.rows.associateBy { it.nameGuess }
+        // 进行中算未下完，不误报已下过
+        assertEquals(ImportPreviewLogic.RowStatus.DUP_UNFINISHED,
+            byName["doing.zip"]?.status)
+        // 私网行可勾但不是 NEW（界面默认只勾 NEW）
+        assertEquals(ImportPreviewLogic.RowStatus.PRIVATE_CONFIRM,
+            byName["nas.zip"]?.status)
+        assertEquals(1, preview.privateCount)
+        // 回环行拒绝且不可勾选（url 为 null）
+        val loop = preview.rows.first { it.reason.contains("回环") }
+        assertEquals(ImportPreviewLogic.RowStatus.INVALID, loop.status)
+        assertNull(loop.url)
+        assertEquals(1, preview.newCount)
+    }
+
+    @Test fun shareCheckWarnsPrivateHost() {
+        val r = ShareLinkLogic.check("http://192.168.1.5/f.zip")
+        assertEquals(ShareLinkLogic.Risk.SIGNED, r.risk)
+        assertTrue(r.reasons.any { it.contains("局域网") })
+        assertEquals(ShareLinkLogic.Risk.NORMAL,
+            ShareLinkLogic.check("https://example.com/f.zip").risk)
+    }
 }

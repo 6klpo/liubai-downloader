@@ -376,6 +376,158 @@ object ToolsLogic {
         return lastCheckAtMillis <= 0 || nowMillis - lastCheckAtMillis >= cooldown
     }
 
+    // ---- 批A A7：版本比较（含 beta 序号）+ digest 真比对 + 验签真调用 ----
+    /**
+     * 解析版本号：返回 (数字段, 预发布标签, 预发布序号)。
+     * 认 v0.2.18-beta.12 / 0.2.18-beta12 / 0.2.18-beta / 0.2.17 正式版；
+     * 无预发布后缀 = 正式版。解析不出数字段返回 null。
+     */
+    fun parseVersion(raw: String): Triple<List<Int>, String, Int>? {
+        val t = raw.trim().removePrefix("v").removePrefix("V")
+        if (t.isEmpty()) return null
+        val base = t.substringBefore('-').substringBefore('+')
+        val parts = base.split('.').map { seg ->
+            seg.filter { it.isDigit() }.takeIf { it.isNotEmpty() }?.toIntOrNull() ?: return null
+        }
+        if (parts.isEmpty()) return null
+        val pre = t.substringAfter('-', "").substringBefore('+').lowercase()
+        if (pre.isEmpty()) return Triple(parts, "", 0)
+        val label = pre.takeWhile { it.isLetter() }
+        val num = pre.dropWhile { it.isLetter() }.trimStart('.', '-')
+            .takeWhile { it.isDigit() }.toIntOrNull() ?: 0
+        return Triple(parts, label.ifEmpty { pre }, num)
+    }
+
+    private fun preReleaseRank(label: String): Int = when (label) {
+        "" -> 100 // 正式版最高：同基正式版 > beta，stable 不被推同基 beta
+        "alpha" -> 10
+        "beta" -> 20
+        "rc" -> 30
+        else -> 15
+    }
+
+    /**
+     * 版本比较：>0 candidate 更新，<0 更旧，0 同版。
+     * 同基 beta 比序号（beta.11 < beta.12，旧 isNewer 永远查不到）；
+     * 同基正式版 > beta。任一解析不了返回 0（不瞎推更新）。
+     */
+    fun compareVersions(candidate: String, current: String): Int {
+        val a = parseVersion(candidate) ?: return 0
+        val b = parseVersion(current) ?: return 0
+        for (i in 0 until maxOf(a.first.size, b.first.size)) {
+            val x = a.first.getOrElse(i) { 0 }
+            val y = b.first.getOrElse(i) { 0 }
+            if (x != y) return x.compareTo(y)
+        }
+        val rankDiff = preReleaseRank(a.second).compareTo(preReleaseRank(b.second))
+        if (rankDiff != 0) return rankDiff
+        if (a.second != b.second) return a.second.compareTo(b.second)
+        return a.third.compareTo(b.third)
+    }
+
+    /** candidate 是否比 current 新（ToolsUi 应改调本函数，删本地 versionParts/isNewer）。 */
+    fun isNewerVersion(candidate: String, current: String): Boolean =
+        compareVersions(candidate, current) > 0
+
+    /**
+     * 按版本名+渠道判有没有更新：stable 渠道只认正式版，beta 渠道认
+     * beta 与正式版；版本必须真更新（同基 beta 序号/正式版序见 compareVersions）。
+     */
+    fun updateAvailableByName(
+        currentVersionName: String,
+        candidateTag: String,
+        candidateIsPrerelease: Boolean,
+        wantChannel: String,
+    ): Boolean {
+        if (wantChannel == "stable" && candidateIsPrerelease) return false
+        return isNewerVersion(candidateTag, currentVersionName)
+    }
+
+    /**
+     * 解析 GitHub asset digest（"sha256:<64hex>"）或裸 64 位 hex；
+     * 其它算法/格式不对/为空返回 null（= 没法验，不当通过）。
+     */
+    fun parseDigest(raw: String?): String? {
+        val t = raw?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        val hex = when {
+            t.startsWith("sha256:") -> t.removePrefix("sha256:")
+            ':' in t -> return null
+            else -> t
+        }
+        return hex.takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+    }
+
+    /** digest 真比对：期望解析不了返回 null（没法验），能比对返回是否一致。 */
+    fun digestMatches(expectedDigest: String?, actualSha256: String?): Boolean? {
+        val expected = parseDigest(expectedDigest) ?: return null
+        val actual = actualSha256?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
+        return expected == actual
+    }
+
+    fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+
+    /** 流式算文件 SHA-256（更新包几 MB，不整包读内存）；读不了返回 null。 */
+    fun sha256Hex(file: java.io.File): String? = try {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        digest.digest().joinToString("") { "%02x".format(it) }
+    } catch (e: Exception) {
+        null
+    }
+
+    /**
+     * 从 release assets 里挑 APK：优先 universal/无 ABI 后缀，其次与本机
+     * ABI 匹配的；都匹配不上返回 null（界面明说去发布页手动选，不下错包）。
+     */
+    fun selectUpdateApkAsset(assetNames: List<String>, supportedAbis: List<String>): String? {
+        val apks = assetNames.filter { it.endsWith(".apk", ignoreCase = true) }
+        if (apks.isEmpty()) return null
+        if (apks.size == 1) return apks[0]
+        val abiTokens = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+        apks.firstOrNull { name ->
+            val lower = name.lowercase()
+            "universal" in lower || abiTokens.none { it in lower }
+        }?.let { return it }
+        for (abi in supportedAbis) {
+            apks.firstOrNull { abi.lowercase() in it.lowercase() }?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * 下载完的更新包安装前真验（批A A7 接线点）：算文件 SHA-256 与发布页
+     * digest 真比对，再走 verifyUpdatePackage 三验。返回 null 才可安装；
+     * digest 缺失/格式不对 = 没法验，按不安装处理并明说，不假装验过。
+     * 界面在点安装前必须调本函数（ToolsUi/任务安装入口），不能只展示 digest。
+     */
+    fun verifyDownloadedUpdate(
+        apkFile: java.io.File,
+        expectedDigest: String?,
+        packageMatches: Boolean,
+        versionHigher: Boolean,
+        signatureMatches: Boolean,
+    ): String? {
+        if (!apkFile.isFile) return "更新包文件不在了，不安装"
+        val expected = parseDigest(expectedDigest)
+            ?: return "发布页没给可比对的校验和（digest），没法验包，不安装。去发布页核对后再手动安装。"
+        val actual = sha256Hex(apkFile) ?: return "更新包读不出来算校验和，不安装"
+        return verifyUpdatePackage(
+            shaMatches = expected == actual,
+            packageMatches = packageMatches,
+            versionHigher = versionHigher,
+            signatureMatches = signatureMatches,
+        )
+    }
+
     /** 安装前三验：sha256 一致、包名一致且 versionCode 更高、签名摘要一致。 */
     fun verifyUpdatePackage(
         shaMatches: Boolean,

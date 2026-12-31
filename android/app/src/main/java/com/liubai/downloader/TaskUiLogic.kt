@@ -147,6 +147,150 @@ object TaskUiLogic {
         return 10 * scale
     }
 
+    // ---- C2 ETA 平滑：EWMA + 不往回跳（v0.2.19 功课）----
+    /** 速度 EWMA：首个样本直接用，之后按 alpha 混入，单点尖峰拉不动显示值。 */
+    fun ewmaSpeed(prevBps: Double, sampleBps: Double, alpha: Double = 0.3): Double {
+        val sample = sampleBps.coerceAtLeast(0.0)
+        if (prevBps <= 0) return sample
+        val a = alpha.coerceIn(0.0, 1.0)
+        return (1 - a) * prevBps + a * sample
+    }
+
+    /** 由平滑速度算剩余秒；剩余为 0 给 0，速度未知给 0（界面显示 —）。 */
+    fun etaFromRemaining(remainingBytes: Long, smoothedBps: Double): Long = when {
+        remainingBytes <= 0 -> 0
+        smoothedBps <= 0 -> 0
+        else -> kotlin.math.ceil(remainingBytes / smoothedBps).toLong().coerceAtLeast(1)
+    }
+
+    /**
+     * ETA 显示平滑器（一个任务/顶部汇总各一个实例）。
+     * 规则：先按流逝时间自然倒数，再与原始 ETA 做 EWMA 混合；
+     * 原始值单点尖峰（速度瞬时掉坑）不许把显示值往回顶——先连续
+     * [riseConfirmSamples] 个样本都确认真的变慢，才允许回升，且每步
+     * 最多回升 max(2 秒, 当前值 10%)，慢慢爬回去不跳变。
+     * 速度变快时 EWMA 让显示值渐降，不一秒从 100 跳到 10。
+     */
+    class EtaSmoother(
+        private val alpha: Double = 0.3,
+        private val riseConfirmSamples: Int = 3,
+    ) {
+        private var shownSec: Double? = null
+        private var lastAtMillis = -1L
+        private var lastRawSec = -1L
+        private var riseStreak = 0
+
+        fun reset() {
+            shownSec = null
+            lastAtMillis = -1L
+            lastRawSec = -1L
+            riseStreak = 0
+        }
+
+        /** 返回应显示的剩余秒；非活跃或原始 ETA 未知返回 0 并重置。 */
+        fun update(rawEtaSec: Long, nowMillis: Long, active: Boolean = true): Long {
+            if (!active || rawEtaSec <= 0) {
+                reset()
+                return 0
+            }
+            val prev = shownSec
+            if (prev == null) {
+                shownSec = rawEtaSec.toDouble()
+                lastAtMillis = nowMillis
+                lastRawSec = rawEtaSec
+                return rawEtaSec
+            }
+            // 同一采样重复调用（重组）不重复混合，避免越抹越偏
+            if (nowMillis == lastAtMillis && rawEtaSec == lastRawSec) {
+                return kotlin.math.ceil(prev).toLong().coerceAtLeast(1)
+            }
+            val dtSec = if (lastAtMillis >= 0) {
+                ((nowMillis - lastAtMillis) / 1000.0).coerceIn(0.0, 30.0)
+            } else {
+                0.0
+            }
+            lastAtMillis = nowMillis
+            lastRawSec = rawEtaSec
+            val expected = (prev - dtSec).coerceAtLeast(0.0)
+            val a = alpha.coerceIn(0.0, 1.0)
+            val blended = (1 - a) * expected + a * rawEtaSec
+            val next = if (blended <= prev) {
+                riseStreak = 0
+                blended
+            } else {
+                if (rawEtaSec > prev) riseStreak++ else riseStreak = 0
+                if (riseStreak >= riseConfirmSamples) {
+                    // 确认真变慢：允许回升但限步长，不一步跳回去
+                    minOf(blended, prev + maxOf(2.0, prev * 0.10))
+                } else {
+                    expected // 尖峰先按自然倒数走，不往回跳
+                }
+            }
+            shownSec = next
+            return kotlin.math.ceil(next).toLong().coerceAtLeast(1)
+        }
+    }
+
+    // ---- C3 多选：全选只选当前可见（筛选/页签外的不带进来）----
+    /** 全选 = 恰好当前可见集合，之前在别的页签选的隐藏项不混进来。 */
+    fun selectVisibleOnly(visibleIds: Collection<Long>): Set<Long> = visibleIds.toSet()
+
+    fun allVisibleSelected(selected: Set<Long>, visibleIds: Collection<Long>): Boolean =
+        visibleIds.isNotEmpty() && selected.containsAll(visibleIds)
+
+    /**
+     * 全选按钮开关：可见已全选时只取消可见项（隐藏项的既有选择保留）；
+     * 否则选中集合恰好等于可见集合。
+     */
+    fun toggleSelectVisible(selected: Set<Long>, visibleIds: Collection<Long>): Set<Long> =
+        if (allVisibleSelected(selected, visibleIds)) {
+            selected - visibleIds.toSet()
+        } else {
+            selectVisibleOnly(visibleIds)
+        }
+
+    // ---- C6 状态双编码：颜色之外必须有文字标签（+ 形状区分）----
+    enum class StatusKind {
+        DOWNLOADING, PROBING, QUEUED, PAUSED, DONE, ERROR, SEEDING, SCHEDULED, UNKNOWN
+    }
+
+    fun statusKind(state: String, seeding: Boolean): StatusKind = when {
+        seeding -> StatusKind.SEEDING
+        state == "downloading" -> StatusKind.DOWNLOADING
+        state == "probing" -> StatusKind.PROBING
+        state == "queued" -> StatusKind.QUEUED
+        state == "paused" -> StatusKind.PAUSED
+        state == "done" -> StatusKind.DONE
+        state == "error" -> StatusKind.ERROR
+        state == "scheduled" -> StatusKind.SCHEDULED
+        else -> StatusKind.UNKNOWN
+    }
+
+    fun statusLabel(kind: StatusKind): String = when (kind) {
+        StatusKind.DOWNLOADING -> "下载中"
+        StatusKind.PROBING -> "准备中"
+        StatusKind.QUEUED -> "等待中"
+        StatusKind.PAUSED -> "已暂停"
+        StatusKind.DONE -> "已完成"
+        StatusKind.ERROR -> "失败"
+        StatusKind.SEEDING -> "做种中"
+        StatusKind.SCHEDULED -> "定时等待"
+        StatusKind.UNKNOWN -> "未知状态"
+    }
+
+    fun statusLabel(state: String, seeding: Boolean): String =
+        statusLabel(statusKind(state, seeding))
+
+    /**
+     * 状态点形状（颜色+文字之外的第三重区分，色盲/灰度下也能分）：
+     * 进行中=圆、等待类=菱形、暂停/完成=方、失败=菱形描边由界面配色区分。
+     */
+    fun statusShape(kind: StatusKind): String = when (kind) {
+        StatusKind.DOWNLOADING, StatusKind.PROBING, StatusKind.SEEDING -> "circle"
+        StatusKind.QUEUED, StatusKind.SCHEDULED, StatusKind.ERROR -> "diamond"
+        StatusKind.PAUSED, StatusKind.DONE, StatusKind.UNKNOWN -> "square"
+    }
+
     // ---- P1-41 MIME 补充表（优先于 MimeTypeMap，通知侧共用）----
     val MIME_OVERRIDES = mapOf(
         "mkv" to "video/x-matroska", "rmvb" to "video/*", "flv" to "video/*",

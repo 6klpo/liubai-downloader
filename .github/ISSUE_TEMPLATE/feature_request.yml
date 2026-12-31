@@ -24,6 +24,6 @@ body:
     id: version-device
     attributes:
       label: 应用版本与手机系统（提问时必填）
-      placeholder: v0.2.16-beta / 鸿蒙 7.0
+      placeholder: v0.2.19-beta / 鸿蒙 7.0
     validations:
       required: false

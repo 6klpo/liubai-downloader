@@ -1,0 +1,3 @@
+BlankDown combines multi-thread segmented HTTP downloads with torrent/magnet support. Rust core, native Android UI.
+
+Beta software, not yet fully verified on real devices. Android 8.0 (API 26)+, arm64 only. No accounts, no ads, no third-party analytics/ad SDKs. Remote logging is on by default (disclosed on first launch, domain-only after redaction, can be turned off); see PRIVACY.md in the repository. Licensed under AGPL-3.0-only.

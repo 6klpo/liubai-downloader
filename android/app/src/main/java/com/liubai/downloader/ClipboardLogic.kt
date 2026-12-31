@@ -47,6 +47,9 @@ object ClipboardLogic {
     /**
      * 多链接批量过滤（v0.2.12 修审查问题）：与单链接同口径——
      * 自己复制/忽略过/扩展名不在监视范围/已经下过的都剔掉，去重保序。
+     * 去重与「已经下过」都按 ImportPreviewLogic.dedupeKey 判（B8 对齐核心）：
+     * 同一磁力的 base32/hex 两种写法、host 大小写/尾点/默认端口差异
+     * 不许当成两条新链接重复弹。
      */
     fun filterBatch(
         links: List<String>,
@@ -57,8 +60,10 @@ object ClipboardLogic {
         isIgnored: (String) -> Boolean,
     ): List<String> {
         val clean = cleanExts(exts)
-        return links.distinct().filter {
-            !isSelfCopied(it) && !isIgnored(it) && it !in knownTaskUrls &&
+        val knownKeys = knownTaskUrls.map { ImportPreviewLogic.dedupeKey(it) }.toSet()
+        return links.distinctBy { ImportPreviewLogic.dedupeKey(it) }.filter {
+            !isSelfCopied(it) && !isIgnored(it) &&
+                ImportPreviewLogic.dedupeKey(it) !in knownKeys &&
                 extAllowedClean(it, clean, extsSet)
         }
     }
@@ -85,7 +90,12 @@ object ClipboardLogic {
         // 且忽略判断排在「已经下过了」前面——旧顺序导致点完「知道了」
         // 下次读到同一链接还反复弹「已经下过了」（真机反馈）。
         if (ignored) return Decision.DUPLICATE
-        if (link in knownTaskUrls) return Decision.ALREADY_USED
+        // 「已经下过」按去重键判：任务里存的是 hex 磁力、剪贴板复制的是
+        // base32 写法（或 host 大小写/默认端口不同）也算同一条，不重复弹。
+        if (link in knownTaskUrls ||
+            ImportPreviewLogic.dedupeKey(link) in
+            knownTaskUrls.map { ImportPreviewLogic.dedupeKey(it) }.toSet()
+        ) return Decision.ALREADY_USED
         if (!extAllowed) return Decision.EXT_BLOCKED
         return Decision.REPORT
     }

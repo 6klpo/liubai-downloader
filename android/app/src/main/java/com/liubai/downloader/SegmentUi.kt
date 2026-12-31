@@ -16,6 +16,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -99,8 +101,15 @@ fun SegmentCells(
     val activeColor = Color(0xFF38BDF8) // 浅蓝：下载中
     val pendingColor = Color(0xFF9CA3AF).copy(alpha = 0.55f) // 灰：未下载
     val dividerColor = pal.text.copy(alpha = 0.35f)
+    // C6 双编码：三色之外给读屏一句计数文字，颜色不是唯一信息通道（三色本身不改）
+    val summary = SegmentCellsLogic.summarize(sorted)
     Canvas(
         modifier = modifier
+            .semantics {
+                contentDescription =
+                    "分段进度：共 ${summary.total} 段，完成 ${summary.done} 段，" +
+                        "下载中 ${summary.active} 段，未下载 ${summary.pending} 段"
+            }
             .fillMaxWidth()
             .height(height)
             .clip(RoundedCornerShape(8.dp))

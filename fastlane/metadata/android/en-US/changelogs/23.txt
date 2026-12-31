@@ -1,0 +1,1 @@
+v0.2.19-beta (beta): reliability fixes, engine/torrent improvements, platform UX, release engineering and ecosystem features. See CHANGELOG.md in the repository. Not yet fully verified on real devices.

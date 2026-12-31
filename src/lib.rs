@@ -18,7 +18,7 @@ const UA_BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 const UA_ALT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0";
 
 /// 全程只要未压缩字节：分段偏移与落盘文件一一对应。服务器无视时靠
-/// Content-Encoding 识别兜底（gzip/deflate 单连接解压，br/zstd 明确报错），
+/// Content-Encoding 识别兜底（gzip/deflate/br 单连接解压，zstd 明确报错），
 /// 绝不把压缩流当文件写盘。
 const ACCEPT_ENCODING_IDENTITY: &str = "identity, *;q=0";
 /// 外部传入头里不许注入的保留头（大小写不敏感）：注入 Accept-Encoding
@@ -33,6 +33,71 @@ fn sanitize_external_headers(headers: &[(String, String)]) -> Vec<(String, Strin
         .filter(|(k, v)| !is_reserved_header(k) && !k.trim().is_empty()
             && !v.contains(['\r', '\n']) && !k.contains(['\r', '\n', ':']))
         .cloned().collect()
+}
+/// 凭据类自定义头：跨 host 重定向时必须剥掉，防 Cookie/Authorization
+/// 泄给第三方 CDN/跳转站（A4）。Referer 不剥（防盗链常靠它，且浏览器
+/// 跨站跳转也带 origin 级 Referer）；只剥真凭据。
+fn is_sensitive_header(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    matches!(n.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "cookie2"
+        | "x-api-key" | "api-key" | "apikey" | "x-auth-token" | "auth-token"
+        | "x-access-token" | "access-token" | "x-session-id" | "x-csrf-token"
+        | "x-xsrf-token")
+        || n.contains("password") || n.contains("secret") || n.contains("credential")
+}
+/// 这一跳是否还能带凭据头：同 host 且不是 https→http 降级才行。
+/// host 比对走 host_of（小写、去尾点）；解析不出 host 按跨域处理（剥）。
+fn headers_may_carry_credentials(from_url: &str, to_url: &str) -> bool {
+    let downgrade = from_url.to_ascii_lowercase().starts_with("https://")
+        && to_url.to_ascii_lowercase().starts_with("http://");
+    if downgrade {
+        return false;
+    }
+    match (host_of(from_url), host_of(to_url)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+/// 重定向一跳后的自定义头集合：跨 host/降级剥敏感头；剥掉的不恢复
+/// （调用方把返回值作为下一跳的输入，跳回原 host 也不带回凭据）。
+fn filter_headers_for_hop(headers: &[(String, String)], from_url: &str, to_url: &str)
+    -> Vec<(String, String)> {
+    if headers_may_carry_credentials(from_url, to_url) {
+        headers.to_vec()
+    } else {
+        headers.iter().filter(|(k, _)| !is_sensitive_header(k)).cloned().collect()
+    }
+}
+/// 手动跟重定向（探测/下载段/UA 测速共用，A4）：ureq 自动跟跳只按
+/// SameHost 剥 Authorization，Cookie 与敏感自定义头会原样带到第三方；
+/// 手动跟跳才能跨 host 全剥。make_req 负责按当前 URL+当前头集合发一跳
+/// （Agent 必须 max_redirects(0)）；返回最终响应与最终 URL。
+fn get_follow_redirects<F>(url: &str, extra: &[(String, String)], max_hops: usize, mut make_req: F)
+    -> Result<(ureq::http::Response<ureq::Body>, String), String>
+where F: FnMut(&str, &[(String, String)]) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    let mut current = url.to_string();
+    let mut active: Vec<(String, String)> = extra.to_vec();
+    let mut visited = std::collections::HashSet::new();
+    for _ in 0..=max_hops {
+        if !visited.insert(current.clone()) {
+            return Err("链接重定向成环了，下不了。复制链接到浏览器确认。".into());
+        }
+        let resp = make_req(&current, &active).map_err(|e| friendly_http_error(&e))?;
+        let status = resp.status().as_u16();
+        if [301, 302, 303, 307, 308].contains(&status) {
+            if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
+                let next = url::Url::parse(&current)
+                    .and_then(|base| base.join(loc))
+                    .map(|u| u.to_string()).unwrap_or_else(|_| loc.to_string());
+                active = filter_headers_for_hop(&active, &current, &next);
+                current = next;
+                continue;
+            }
+        }
+        return Ok((resp, current));
+    }
+    Err(format!("链接重定向太多次（超过 {max_hops} 跳），下不了。"))
 }
 /// 解析 Content-Encoding：返回非 identity 的编码链（小写、去参数）。
 /// 无头/只有 identity 返回空 Vec。多个同名头与逗号列表都认。
@@ -50,14 +115,54 @@ fn content_encodings(headers: &ureq::http::HeaderMap) -> Vec<String> {
     }
     out
 }
-/// 单一可解压编码（gzip/deflate 走 flate2 单连接流式解压）；br/zstd/多层
-/// 编码返回 None，调用方明确报错，绝不写坏文件。
+/// 单一可解压编码（gzip/deflate 走 flate2、br 走纯 Rust brotli，均为单连接
+/// 流式解压）；zstd（C 绑定交叉编译/体积风险，未引入）与多层编码返回 None，
+/// 调用方明确报错，绝不写坏文件。不广告 br：Accept-Encoding 仍只要 identity，
+/// 只兜服务器无视硬回，免得更多服务器回压缩流废掉 Range 分段。
 fn decodable_encoding(encodings: &[String]) -> Option<&'static str> {
     match encodings {
         [e] if e == "gzip" || e == "x-gzip" => Some("gzip"),
         [e] if e == "deflate" => Some("deflate"),
+        [e] if e == "br" => Some("br"),
         _ => None,
     }
+}
+/// 按已判定的单一编码套流式解压 reader（下载段/种子拉取/tracker relay/scrape 共用）。
+/// enc=None 原样透传；截断/坏流以读错误暴露，不会干净收尾误判完成。
+fn decode_reader<R: Read + Send + 'static>(enc: Option<&str>, raw: R) -> Box<dyn Read + Send> {
+    match enc {
+        Some("gzip") => Box::new(flate2::read::GzDecoder::new(raw)),
+        Some("br") => Box::new(brotli::Decompressor::new(raw, 4096)),
+        Some(_) => Box::new(flate2::read::ZlibDecoder::new(raw)),
+        None => Box::new(raw),
+    }
+}
+/// Content-Length 严格解析（B2 三方对账的声明侧）：多个同名头/逗号列表
+/// 全部值必须相同且为纯数字，否则报文定界无效返回 Err（RFC 9112 §6.3），
+/// 调用方拒绝写盘重试，绝不只取第一个蒙混。与 Transfer-Encoding 并存时
+/// TE 优先、CL 忽略（返回 None 按 chunked/区间长收），防走私式错位。
+fn content_length_header(headers: &ureq::http::HeaderMap) -> Result<Option<u64>, String> {
+    if headers.contains_key("transfer-encoding") {
+        return Ok(None);
+    }
+    let mut found: Option<u64> = None;
+    for v in headers.get_all("content-length") {
+        let v = v.to_str().map_err(|_| "Content-Length 不是合法文本".to_string())?;
+        for part in v.split(',') {
+            let part = part.trim();
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("Content-Length 值不合法（{part}）"));
+            }
+            let n: u64 = part.parse().map_err(|_| "Content-Length 超出范围".to_string())?;
+            match found {
+                None => found = Some(n),
+                Some(prev) if prev == n => {}
+                Some(prev) => return Err(format!(
+                    "Content-Length 重复且不一致（{prev} 与 {n}），响应定界不可信")),
+            }
+        }
+    }
+    Ok(found)
 }
 fn is_multipart_byteranges(content_type: Option<&str>) -> bool {
     content_type.map(|ct| ct.trim().to_ascii_lowercase()
@@ -258,8 +363,9 @@ pub struct Settings {
     #[serde(default)]
     pub ua_host_memory: std::collections::HashMap<String, String>, // 智能 UA：host -> 上次成功的浏览器标识 key
     // ---- v0.2.7 新增 ----
-    #[serde(default)]
-    pub ua_speed_test: bool, // 测速选最快：智能 UA 时并行测 5 个标识选最快（默认关）
+    // ua_speed_test 假开关已删（A13）：智能 UA 自带测速选最快（见
+    // ua_speed_test_needed），开关字段只存不读。旧设置文件里的残留值
+    // 进 extra 后由 normalize 清掉，serde 默认兼容旧文件。
     #[serde(default)]
     pub ua_host_memory_at: std::collections::HashMap<String, u64>, // host -> 测速选定时刻 unix 秒，7 天过期重测
     #[serde(default)]
@@ -287,7 +393,8 @@ pub struct Settings {
     #[serde(default)] pub tz_offset_mins: i64, // 本地时区偏移（安卓层写入）
     #[serde(default = "d_true")] pub adaptive_shadow: bool, // 自适应调度影子模式：只算不执行
     #[serde(default = "d_true")] pub domain_stats_enabled: bool, // 域名账本（可关可清，不进备份/日志）
-    #[serde(default)] pub integrity_patrol_mode: u64, // 0关 1充电+空闲 2手动
+    // integrity_patrol_mode 假开关已删（A13）：巡检只有手动端点
+    // /api/integrity/patrol，无定时调度消费该字段；残留值 normalize 清。
     #[serde(default)] pub auto_unzip_default: bool,
     #[serde(default)] pub guard_metered_pause: bool, // 计费网络守护（核心判定，安卓执行）
     #[serde(default)] pub guard_seed_on_metered: bool, // 计费网络是否允许做种（默认不允许）
@@ -343,7 +450,6 @@ impl Default for Settings {
             fixed_segments: d_fixed_segments(),
             low_battery_percent: d_low_battery(),
             ua_host_memory: std::collections::HashMap::new(),
-            ua_speed_test: false,
             ua_host_memory_at: std::collections::HashMap::new(),
             host_conn_caps: std::collections::HashMap::new(),
             threads_auto: true,
@@ -363,7 +469,6 @@ impl Default for Settings {
             tz_offset_mins: 480,
             adaptive_shadow: true,
             domain_stats_enabled: true,
-            integrity_patrol_mode: 0,
             auto_unzip_default: false,
             guard_metered_pause: false,
             guard_seed_on_metered: false,
@@ -373,6 +478,10 @@ impl Default for Settings {
 }
 impl Settings {
     fn normalize(&mut self) {
+        // 已删假开关的残留值（旧设置文件/旧界面回写进 extra）清掉，
+        // 不让它们在设置文件里无限续命（A13）
+        self.extra.remove("ua_speed_test");
+        self.extra.remove("integrity_patrol_mode");
         self.threads = self.threads.clamp(1, 128);
         // 限速下限 16KiB/s（非零时）：再小 librqbit 令牌桶会拒单块请求、连接直接结束
         self.speed_limit_kbps = clamp_speed_limit_kbps(self.speed_limit_kbps);
@@ -903,11 +1012,23 @@ fn resolve_target(dir: &Path, filename: &str, url: &str, total: Option<u64>, fil
     let filename = &truncate_filename_bytes(filename, CANDIDATE_BUDGET);
     let p = dir.join(filename);
     match file_exists {
-        // 同名跳过要看大小：总大小已知且与已有文件不一致的是另一个文件，改名下，不误跳
-        "skip" if p.exists() && total.map(|t| t == 0 || std::fs::metadata(&p).map(|m| m.len() == t).unwrap_or(false)).unwrap_or(true) => Target::Skip(p),
+        // 同名跳过必须有确切大小证据：总大小未知（None/0）时绝不 skip——
+        // 旧版无条件跳过会把 chunked 未知总长的新下载当旧文件丢掉（A1）。
+        // 完成流程传的是 part 实际长度（见 skip_compare_total），这里只认
+        // 已有文件长度与确切总长相等；有预期哈希时调用方再验哈希。
+        "skip" if total.map(|t| t > 0 && std::fs::metadata(&p).map(|m| m.is_file() && m.len() == t).unwrap_or(false)).unwrap_or(false) => Target::Skip(p),
         "overwrite" => Target::Path(p),
         _ => Target::Path(unique_path_for(dir, filename, url, total)),
     }
+}
+/// 完成时同名 skip 的比对总长：已知总长用总长；未知（chunked 无
+/// Content-Length）用刚下完的 part 实际长度与已有文件比，part 读不到
+/// 或为 0 就没有证据，返回 None 不许 skip（A1）。
+fn skip_compare_total(total: u64, part: &Path) -> Option<u64> {
+    if total > 0 {
+        return Some(total);
+    }
+    std::fs::metadata(part).ok().map(|m| m.len()).filter(|&n| n > 0)
 }
 
 /// 记住最近一次实际落盘目录（follow_last_dir 的依据），变了才写盘。
@@ -1082,8 +1203,18 @@ fn actual_disk_bytes(path: &Path) -> u64 {
     }
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
+/// 跨卷交付临时名：pid+任务 id+纳秒+进程内计数，两个任务同秒交付
+/// 也不会共用同一临时文件互相截断（A2；旧版只有 pid+秒级时间戳）。
+fn deliver_tmp_name(task_id: u64) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos()).unwrap_or(0);
+    format!(".liubai-deliver-{}-{task_id}-{nanos}-{n}", std::process::id())
+}
 /// 跨卷交付拷贝：拷到目标目录临时名→fsync→rename 就位，最后才删源（P0-23）。
-fn copy_deliver(part: &Path, candidate: &Path, overwrite: bool) -> Result<PathBuf, String> {
+fn copy_deliver(task_id: u64, part: &Path, candidate: &Path, overwrite: bool) -> Result<PathBuf, String> {
     let dir = candidate.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     std::fs::create_dir_all(&dir).map_err(|e| errno_message(&e))?;
     // 事前空间查：目标卷可用 < 文件大小直接报，不拷一半才失败
@@ -1093,25 +1224,61 @@ fn copy_deliver(part: &Path, candidate: &Path, overwrite: bool) -> Result<PathBu
             return Err(format!("目标磁盘空间不够：还差 {} 字节，清出空间后点继续。", size - free));
         }
     }
-    let tmp = dir.join(format!(".liubai-deliver-{}-{}", std::process::id(), now_unix()));
+    // create_new 独占建临时文件：撞名换一个名字重试，绝不截断别人的
+    let (tmp, mut dst) = {
+        let mut found = None;
+        for _ in 0..100 {
+            let t = dir.join(deliver_tmp_name(task_id));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&t) {
+                Ok(f) => { found = Some((t, f)); break; }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(errno_message(&e)),
+            }
+        }
+        found.ok_or_else(|| "交付临时文件建不出来（同名太多），稍后点继续重试。".to_string())?
+    };
     {
-        let mut src = std::fs::File::open(part).map_err(|e| errno_message(&e))?;
-        let mut dst = std::fs::File::create(&tmp).map_err(|e| errno_message(&e))?;
-        std::io::copy(&mut src, &mut dst).map_err(|e| { let _ = std::fs::remove_file(&tmp); errno_message(&e) })?;
-        dst.sync_all().map_err(|e| errno_message(&e))?;
+        let mut src = std::fs::File::open(part)
+            .map_err(|e| { let _ = std::fs::remove_file(&tmp); errno_message(&e) })?;
+        std::io::copy(&mut src, &mut dst)
+            .map_err(|e| { let _ = std::fs::remove_file(&tmp); errno_message(&e) })?;
+        dst.sync_all()
+            .map_err(|e| { let _ = std::fs::remove_file(&tmp); errno_message(&e) })?;
     }
+    drop(dst);
     if candidate.exists() && !overwrite {
         let _ = std::fs::remove_file(&tmp);
         return Err("目标已存在".into());
     }
-    // overwrite：新文件已在临时名就位，最后一步才替换旧文件，失败旧文件还在
-    match std::fs::rename(&tmp, candidate) {
-        Ok(()) => {}
-        Err(_) if overwrite && candidate.exists() => {
-            std::fs::remove_file(candidate).map_err(|e| errno_message(&e))?;
-            std::fs::rename(&tmp, candidate).map_err(|e| errno_message(&e))?;
+    if !overwrite {
+        // hard_link 原子占位：校验与就位之间别人建了同名文件也不会被覆盖
+        match std::fs::hard_link(&tmp, candidate) {
+            Ok(()) => { let _ = std::fs::remove_file(&tmp); }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err("目标已存在".into());
+            }
+            Err(_) => {
+                // hard_link 不可用（部分外置存储）：rename 前再校验一次
+                if candidate.exists() {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err("目标已存在".into());
+                }
+                std::fs::rename(&tmp, candidate)
+                    .map_err(|e| { let _ = std::fs::remove_file(&tmp); errno_message(&e) })?;
+            }
         }
-        Err(e) => { let _ = std::fs::remove_file(&tmp); return Err(errno_message(&e)); }
+    } else {
+        // overwrite：新文件已在临时名就位，最后一步才替换旧文件，失败旧文件还在
+        match std::fs::rename(&tmp, candidate) {
+            Ok(()) => {}
+            Err(_) if candidate.exists() => {
+                std::fs::remove_file(candidate)
+                    .map_err(|e| { let _ = std::fs::remove_file(&tmp); errno_message(&e) })?;
+                std::fs::rename(&tmp, candidate).map_err(|e| errno_message(&e))?;
+            }
+            Err(e) => { let _ = std::fs::remove_file(&tmp); return Err(errno_message(&e)); }
+        }
     }
     if let Ok(d) = std::fs::File::open(&dir) { let _ = d.sync_all(); }
     let _ = std::fs::remove_file(part);
@@ -1119,15 +1286,15 @@ fn copy_deliver(part: &Path, candidate: &Path, overwrite: bool) -> Result<PathBu
 }
 /// 完成改名：rename 策略绝不覆盖已有文件（hard_link 原子占位，撞名自动换唯一名）；
 /// overwrite 才先删后改。返回最终落盘路径。
-fn finalize_part(part: &Path, desired: &Path, url: &str, total: Option<u64>, file_exists: &str) -> Result<PathBuf, String> {
+fn finalize_part(task_id: u64, part: &Path, desired: &Path, url: &str, total: Option<u64>, file_exists: &str) -> Result<PathBuf, String> {
     if file_exists == "overwrite" {
         // 新文件先就位再替换：同卷 rename 原子替换；跨卷走 copy_deliver
         match std::fs::rename(part, desired) {
             Ok(()) => return Ok(desired.to_path_buf()),
-            Err(e) if e.raw_os_error() == Some(18) => return copy_deliver(part, desired, true),
+            Err(e) if e.raw_os_error() == Some(18) => return copy_deliver(task_id, part, desired, true),
             Err(_) if desired.exists() => {
                 // Windows 等 rename 不覆盖：先把新文件挪到临时名就位，再换
-                return copy_deliver(part, desired, true);
+                return copy_deliver(task_id, part, desired, true);
             }
             Err(e) => return Err(errno_message(&e)),
         }
@@ -1152,7 +1319,7 @@ fn finalize_part(part: &Path, desired: &Path, url: &str, total: Option<u64>, fil
                 match std::fs::rename(part, &candidate) {
                     Ok(()) => return Ok(candidate),
                     Err(e) if e.raw_os_error() == Some(18) => {
-                        return copy_deliver(part, &candidate, false);
+                        return copy_deliver(task_id, part, &candidate, false);
                     }
                     Err(e) => return Err(errno_message(&e)),
                 }
@@ -1198,6 +1365,7 @@ pub struct Segment {
     done: AtomicU64,  // 本段已下字节
     active: AtomicBool,
     rate_bps: AtomicU64, // 本段近 10 秒窗口均速（字节/秒），慢连接剔除/救援判断用
+    ewma_bps: AtomicU64, // 窗口均速的指数加权（α=0.3）：慢滴相对判定/拆段比例用，抗抖动
     rate_sample: Mutex<(Instant, u64)>,
     last_rescue: Mutex<Option<Instant>>, // 上次被救援拆分时刻，同段 10 秒内不重复拆
     // v0.2.10 慢连接剔除 + 尾部抢占
@@ -1217,6 +1385,7 @@ impl Segment {
         Segment {
             start, end: AtomicU64::new(end), done: AtomicU64::new(done),
             active: AtomicBool::new(false), rate_bps: AtomicU64::new(0),
+            ewma_bps: AtomicU64::new(0),
             rate_sample: Mutex::new((Instant::now(), done)),
             last_rescue: Mutex::new(None),
             rate_history: Mutex::new(std::collections::VecDeque::from([(Instant::now(), done)])),
@@ -1253,6 +1422,8 @@ impl Segment {
         let (rate, _span) = self.window_rate();
         if rate > 0 {
             self.rate_bps.store(rate, Ordering::SeqCst);
+            let old = self.ewma_bps.load(Ordering::SeqCst);
+            self.ewma_bps.store(ewma_update(old, rate), Ordering::SeqCst);
         }
         let mut sample = self.rate_sample.lock().unwrap_or_else(|e| e.into_inner());
         *sample = (now, done);
@@ -1263,6 +1434,7 @@ impl Segment {
         *self.rate_history.lock().unwrap_or_else(|e| e.into_inner()) =
             std::collections::VecDeque::from([(Instant::now(), done)]);
         self.rate_bps.store(0, Ordering::SeqCst);
+        self.ewma_bps.store(0, Ordering::SeqCst);
         *self.rate_sample.lock().unwrap_or_else(|e| e.into_inner()) = (Instant::now(), done);
         // 还没真收到数据前不算「在收数据」，403 限连接判据才不会误判
         *self.last_bytes_at.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1309,6 +1481,40 @@ fn should_evict(rate: u64, median: u64, remaining: u64, observed_secs: f64, evic
         && remaining as f64 / rate as f64 > 10.0
         && observed_secs >= 4.0
         && evict_count < 2
+}
+/// EWMA 更新（α=0.3）：首个样本直接采用，之后平滑；样本 0 不拉低
+/// （停滞由空闲超时管，EWMA 只表征「在收数据时的速度」）。
+fn ewma_update(old: u64, sample: u64) -> u64 {
+    if sample == 0 { return old; }
+    if old == 0 { return sample; }
+    ((old as f64 * 0.7) + (sample as f64 * 0.3)) as u64
+}
+/// 慢滴相对判定（B3）：EWMA 持续低于同任务活跃段 EWMA 中位数的 1/5、
+/// 观察满 8 秒（过慢启动）、剩余还够拖 10 秒以上 = 被单连接限速。
+/// 只做相对判定不设绝对阈值：弱网/用户限速下全员都慢时中位数同样低，
+/// 不会把所有连接一起砍掉。处置与慢连接剔除相同（还段换连接，已下不丢）。
+fn should_slow_drip(ewma: u64, median_ewma: u64, remaining: u64,
+                    observed_secs: f64, evict_count: usize) -> bool {
+    ewma > 0 && median_ewma > 0
+        && (ewma as f64) < median_ewma as f64 * 0.2
+        && observed_secs >= 8.0
+        && remaining >= 512 * 1024
+        && remaining as f64 / ewma as f64 > 10.0
+        && evict_count < 2
+}
+/// EWMA 比例拆段点（B3）：慢段救援/偷段时不一律对半——原段保留与其
+/// 速度成比例的一份、新段拿走与中位速度成比例的一份，两边预计同时
+/// 下完，治对半拆完慢段仍拖尾。比例钳在 25%–75% 防切出碎段；
+/// 无速度数据（任一为 0）回退对半。
+fn ewma_split_point(pos: u64, cur_end: u64, own_rate: u64, peer_rate: u64) -> u64 {
+    if cur_end <= pos { return pos; }
+    let remaining = cur_end - pos;
+    if own_rate == 0 || peer_rate == 0 {
+        return pos + remaining / 2;
+    }
+    let own_share = own_rate as f64 / (own_rate as f64 + peer_rate as f64);
+    let share = own_share.clamp(0.25, 0.75);
+    pos + ((remaining as f64 * share) as u64).clamp(1, remaining.saturating_sub(1).max(1))
 }
 /// 尾部抢占判据：进度进入最后 2%、剩余分段数不超过空闲连接数、
 /// 最慢段剩余至少 128KiB（太小抢了也省不下时间）、同段最多抢 2 次且当前无重复段在抢。
@@ -1395,15 +1601,55 @@ pub struct Validator {
     pub value: String, // If-Range 原文（强 ETag 含引号 / HTTP 日期原文）
     pub is_etag: bool,
 }
+/// 强 ETag 形态校验：单个带引号的不透明串（RFC 9110 entity-tag）。
+/// 弱标签 W/、多标签列表、*、无引号裸串都不许进 If-Range——发错形态
+/// 服务器要么忽略要么误判，拼出坏文件还不自知。不剥 W/ 伪造强标签。
+fn is_strong_etag(v: &str) -> bool {
+    let v = v.trim();
+    v.len() >= 2 && v.starts_with('"') && v.ends_with('"')
+        && !v[1..v.len() - 1].contains('"')
+        && !v.chars().any(|c| c.is_control())
+}
 fn validator_from_headers(etag: Option<&str>, last_modified: Option<&str>) -> Option<Validator> {
     if let Some(e) = etag.map(|v| v.trim()).filter(|v| !v.is_empty()) {
-        if !e.starts_with("W/") {
+        if is_strong_etag(e) {
             return Some(Validator { value: e.to_string(), is_etag: true });
         }
-        // 弱 ETag 不用，落到日期退路
+        // 弱/畸形 ETag 不用 If-Range，落到日期退路
     }
-    last_modified.map(|v| v.trim()).filter(|v| !v.is_empty())
+    // 日期退路只认能解析的 HTTP-date 原文（If-Range 日期形须与
+    // Last-Modified 精确相等比较，垃圾串发过去只会误判换版整份重下）
+    last_modified.map(|v| v.trim()).filter(|v| !v.is_empty() && parse_http_date(v).is_some())
         .map(|v| Validator { value: v.to_string(), is_etag: false })
+}
+/// Content-Length 三方对账（B2）：探测总长 / 本次响应总长 / 已下字节。
+/// 已有字节时总长变了 = 换版（绝不拼）；还没字节时以本次 GET 响应为准
+/// 更新总长（HEAD 探测撒谎不该打死任务）；响应没给总长维持已知。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum LengthReconcile { Keep, UpdateTotal(u64), FileChanged(u64) }
+fn reconcile_total(known_total: u64, response_total: Option<u64>,
+                   downloaded: u64) -> LengthReconcile {
+    match response_total {
+        None => LengthReconcile::Keep,
+        Some(n) if known_total == 0 => {
+            if n > 0 { LengthReconcile::UpdateTotal(n) } else { LengthReconcile::Keep }
+        }
+        Some(n) if n == known_total => LengthReconcile::Keep,
+        Some(n) if downloaded == 0 => LengthReconcile::UpdateTotal(n),
+        Some(n) => LengthReconcile::FileChanged(n),
+    }
+}
+/// 实际收到 vs 声明长度对账：少了 = 提前 EOF 可续传重试；多了只取声明内
+/// （调用方按 expected_len 截断写盘并断开，不把多余字节当文件内容）。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ActualLength { Exact, Short, Over, Unknown }
+fn reconcile_actual(declared: Option<u64>, actual: u64) -> ActualLength {
+    match declared {
+        None => ActualLength::Unknown,
+        Some(d) if actual < d => ActualLength::Short,
+        Some(d) if actual > d => ActualLength::Over,
+        Some(_) => ActualLength::Exact,
+    }
 }
 fn validator_from_response(headers: &ureq::http::HeaderMap) -> Option<Validator> {
     validator_from_headers(
@@ -1835,15 +2081,63 @@ fn retry_after_tier(secs: u64) -> RetryTier {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum HttpErrClass { Permanent, Transient, RateLimited, Auth }
 fn classify_http_status(status: u16) -> HttpErrClass {
-    match status {
-        401 | 403 => HttpErrClass::Auth,
-        408 | 425 | 429 | 500 | 502 | 503 | 504 => HttpErrClass::RateLimited,
-        400 | 404 | 405 | 406 | 410 | 411 | 414 | 416 | 451 => HttpErrClass::Permanent,
-        409 | 412 | 413 | 415 | 422 => HttpErrClass::Permanent,
-        _ if status >= 500 => HttpErrClass::Transient,
-        _ if status >= 400 => HttpErrClass::Permanent,
-        _ => HttpErrClass::Transient,
+    match status_disposition(status) {
+        StatusDisposition::RateLimited => HttpErrClass::RateLimited,
+        StatusDisposition::Auth => HttpErrClass::Auth,
+        StatusDisposition::Permanent | StatusDisposition::LegalBlocked
+            | StatusDisposition::ProxyAuth => HttpErrClass::Permanent,
+        StatusDisposition::RetryNewConnection | StatusDisposition::Transient =>
+            HttpErrClass::Transient,
     }
+}
+/// 状态码处置表（B1，RFC 9110/8470/7725）：时机问题与法律阻断分开，
+/// 不一律 4xx 失败、也不一律重试。
+/// - 408 服务器等请求超时 / 425 Too Early / 421 连接串话：换新连接重试，
+///   不降并发、不记域名上限（不是限流）；
+/// - 429/503 限流过载：读 Retry-After 退避 + 并发减半记上限；
+/// - 451 法律阻断：不重试、不自动换代理绕，保留已下分片报错换源；
+/// - 407 是代理要登录（不是目标站拒绝）：不重试，提示查代理账号；
+/// - 未知 4xx 按 400 终止、未知 5xx 按 500 有限重试，防新码死循环。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum StatusDisposition {
+    RetryNewConnection, // 408/425/421
+    RateLimited,        // 429/503
+    Transient,          // 500/502/504/未知 5xx
+    Auth,               // 401/403（403 另有专路判限连接）
+    ProxyAuth,          // 407
+    LegalBlocked,       // 451
+    Permanent,          // 其余 4xx
+}
+fn status_disposition(status: u16) -> StatusDisposition {
+    match status {
+        408 | 421 | 425 => StatusDisposition::RetryNewConnection,
+        429 | 503 => StatusDisposition::RateLimited,
+        401 | 403 => StatusDisposition::Auth,
+        407 => StatusDisposition::ProxyAuth,
+        451 => StatusDisposition::LegalBlocked,
+        500 | 502 | 504 => StatusDisposition::Transient,
+        _ if status >= 500 => StatusDisposition::Transient,
+        _ if status >= 400 => StatusDisposition::Permanent,
+        _ => StatusDisposition::Transient,
+    }
+}
+/// Proxy-Authenticate 挑战方案（407 时判能不能自动应答）：只认 Basic，
+/// NTLM/Negotiate/Digest 明确报不支持，不假装重试刷认证。
+fn proxy_auth_schemes(headers: &ureq::http::HeaderMap) -> Vec<String> {
+    let mut out = Vec::new();
+    for v in headers.get_all("proxy-authenticate") {
+        if let Ok(v) = v.to_str() {
+            for part in v.split(',') {
+                if let Some(scheme) = part.trim().split_whitespace().next() {
+                    let scheme = scheme.to_ascii_lowercase();
+                    if !scheme.is_empty() && !out.contains(&scheme) {
+                        out.push(scheme);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 fn http_status_message(status: u16) -> String {
     match status {
@@ -1853,16 +2147,21 @@ fn http_status_message(status: u16) -> String {
         404 => "文件不存在（404），链接可能已失效。".into(),
         405 => "服务器不允许这种下载方式（405）。".into(),
         410 => "文件已被删除（410），链接失效。".into(),
+        407 => "代理要求认证（407），这是代理在要登录、不是目标站拒绝。检查设置里的代理用户名密码。".into(),
+        408 => "服务器等请求超时（408），已换新连接自动重试。".into(),
         416 => "续传位置对不上（416），文件可能已换版。".into(),
+        421 => "连接被服务器指错了方向（421），已换新连接自动重试。".into(),
+        425 => "服务器说请求太早（425），已稍等自动重试。".into(),
         429 => "请求太频繁被限流（429），已自动放慢稍后继续。".into(),
-        451 => "因法律原因不可用（451）。".into(),
+        451 => "因法律原因不可用（451），已停止且不会自动重试。已下载的部分保留着，换个链接或来源再试。".into(),
         500..=599 => format!("服务器出错（{status}），稍后自动重试。"),
         _ => format!("服务器返回 {status}，链接可能已失效或需要登录。"),
     }
 }
 fn error_code_for_status(status: u16) -> &'static str {
-    match status { 401 => "http_401", 403 => "http_403", 404 => "http_404", 410 => "http_410",
-        416 => "http_416", 429 => "http_429", 503 => "http_503", _ => "http_other" }
+    match status { 401 => "http_401", 403 => "http_403", 404 => "http_404", 407 => "http_407",
+        408 => "http_408", 410 => "http_410", 416 => "http_416", 425 => "http_425",
+        429 => "http_429", 451 => "http_451", 503 => "http_503", _ => "http_other" }
 }
 fn install_panic_hook() {
     static ONCE: OnceLock<()> = OnceLock::new();
@@ -1953,6 +2252,53 @@ fn parse_with_bak<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     bak_os.push(".bak");
     std::fs::read_to_string(PathBuf::from(bak_os)).ok()
         .and_then(|t| serde_json::from_str(&t).ok())
+}
+/// 主 JSON 加载结果（A3）：任务/设置主文件损坏时先试 .bak 恢复，
+/// .bak 也坏才隔离+空表。旧版只读主文件，解析失败直接隔离返回
+/// 空/默认，原子写留的 .bak 在最需要时用不上，任务表整表消失。
+enum JsonLoad {
+    Main(serde_json::Value),
+    /// 主文件缺失/为空/损坏，已从 .bak 恢复（调用方隔离坏主文件+提示）
+    Bak(serde_json::Value),
+    /// 主文件与 .bak 都解析不了（调用方隔离后用空/默认）
+    Corrupt,
+    /// 主文件与 .bak 都不存在（新装）
+    Missing,
+}
+fn load_json_with_bak(path: &Path) -> JsonLoad {
+    let mut bak_os = path.as_os_str().to_owned();
+    bak_os.push(".bak");
+    let bak = PathBuf::from(bak_os);
+    let main_text = std::fs::read_to_string(path).ok().filter(|t| !t.trim().is_empty());
+    if let Some(t) = &main_text {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+            return JsonLoad::Main(v);
+        }
+    }
+    let bak_text = std::fs::read_to_string(&bak).ok().filter(|t| !t.trim().is_empty());
+    if let Some(t) = &bak_text {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+            return JsonLoad::Bak(v);
+        }
+    }
+    if main_text.is_some() || bak_text.is_some() || path.exists() || bak.exists() {
+        JsonLoad::Corrupt
+    } else {
+        JsonLoad::Missing
+    }
+}
+/// .bak 恢复/双坏隔离的统一收尾：坏主文件隔离留证（不删），记 journal。
+fn note_json_recovery(path: &Path, what: &str, from_bak: bool) {
+    if path.exists() {
+        quarantine_file(path);
+    }
+    if from_bak {
+        eprintln!("[BlankDown] {what}主文件损坏，已从备份恢复。");
+        journal_append("bak_recovered", 0, what);
+    } else {
+        eprintln!("[BlankDown] {what}主文件与备份都损坏，已隔离，用空/默认启动。");
+        journal_append("json_corrupt", 0, what);
+    }
 }
 /// 分配新任务 ID 并立刻持久化计数，ID 永不复用。
 fn alloc_task_id() -> u64 {
@@ -2061,17 +2407,24 @@ fn load_settings() -> Settings {
     let path = settings_path();
     let mut bak_os = path.as_os_str().to_owned(); bak_os.push(".bak");
     let is_new_install = !path.exists() && !PathBuf::from(bak_os).exists();
-    let text = read_with_bak(&path);
-    let mut s = match text.as_deref().map(serde_json::from_str::<serde_json::Value>) {
-        Some(Ok(v)) => {
+    // 主文件损坏先试 .bak 恢复，.bak 也坏才隔离+默认（A3）
+    let mut s = match load_json_with_bak(&path) {
+        JsonLoad::Main(v) => {
             if v.get("schema_version").and_then(|x| x.as_u64()).map(|n| n > SETTINGS_SCHEMA_VERSION).unwrap_or(false) {
                 SETTINGS_FUTURE_VERSION.store(true, Ordering::SeqCst);
                 quarantine_file(&path);
             }
             settings_from_value(&v)
         }
-        Some(Err(_)) => { quarantine_file(&path); Settings::default() }
-        None => Settings::default(),
+        JsonLoad::Bak(v) => {
+            note_json_recovery(&path, "设置", true);
+            if v.get("schema_version").and_then(|x| x.as_u64()).map(|n| n > SETTINGS_SCHEMA_VERSION).unwrap_or(false) {
+                SETTINGS_FUTURE_VERSION.store(true, Ordering::SeqCst);
+            }
+            settings_from_value(&v)
+        }
+        JsonLoad::Corrupt => { note_json_recovery(&path, "设置", false); Settings::default() }
+        JsonLoad::Missing => Settings::default(),
     };
     if is_new_install {
         // 新装做种有界默认（P1-25 推荐）：分享率1.0/活跃24h/无活跃60分；存量不静默改
@@ -2427,16 +2780,24 @@ fn tasks_from_value(v: &serde_json::Value) -> Vec<SavedTask> {
 }
 fn load_tasks() -> (Vec<Arc<TaskEntry>>, u64) {
     let path = tasks_path();
-    let list: Vec<SavedTask> = match read_with_bak(&path).as_deref().map(serde_json::from_str::<serde_json::Value>) {
-        Some(Ok(v)) => {
+    // 主文件损坏先试 .bak 恢复，.bak 也坏才隔离+空表（A3）
+    let list: Vec<SavedTask> = match load_json_with_bak(&path) {
+        JsonLoad::Main(v) => {
             if v.get("schema_version").and_then(|x| x.as_u64()).map(|n| n > TASKS_SCHEMA_VERSION).unwrap_or(false) {
                 TASKS_FUTURE_VERSION.store(true, Ordering::SeqCst);
                 quarantine_file(&path);
             }
             tasks_from_value(&v)
         }
-        Some(Err(_)) => { quarantine_file(&path); Vec::new() }
-        None => Vec::new(),
+        JsonLoad::Bak(v) => {
+            note_json_recovery(&path, "任务表", true);
+            if v.get("schema_version").and_then(|x| x.as_u64()).map(|n| n > TASKS_SCHEMA_VERSION).unwrap_or(false) {
+                TASKS_FUTURE_VERSION.store(true, Ordering::SeqCst);
+            }
+            tasks_from_value(&v)
+        }
+        JsonLoad::Corrupt => { note_json_recovery(&path, "任务表", false); Vec::new() }
+        JsonLoad::Missing => Vec::new(),
     };
     let max_id = list.iter().map(|t| t.id).max().unwrap_or(0);
     (list.into_iter().map(|st| entry_from_saved(st, None)).collect(), max_id)
@@ -2846,14 +3207,6 @@ fn parse_proxy_url(url: &str) -> Result<Option<ureq::Proxy>, String> {
         "代理地址格式不对，要像 http://127.0.0.1:7890 或 socks5h://127.0.0.1:1080，没保存、也没改成直连。".to_string()
     })
 }
-fn agent_for_url_family(url: &str, family: ConnFamily) -> Result<ureq::Agent, ureq::Error> {
-    // 只读需要的字段，不整份克隆 Settings（每段建连接都走这里）
-    let timeout = app().settings.lock().unwrap_or_else(|e| e.into_inner()).connect_timeout_secs;
-    agent_for_url_family_timeouts(url, family, timeout, timeout.saturating_mul(2).max(30))
-}
-fn agent_for_url_family_timeouts(url: &str, family: ConnFamily, connect_secs: u64, recv_secs: u64) -> Result<ureq::Agent, ureq::Error> {
-    agent_for_url_family_timeouts_r(url, family, connect_secs, recv_secs, 10)
-}
 fn agent_for_url_family_timeouts_r(url: &str, family: ConnFamily, connect_secs: u64, recv_secs: u64, max_redirects: u32) -> Result<ureq::Agent, ureq::Error> {
     // 按（有效代理， 超时）缓存 Agent：连接池复用，设置改了自动换新 Agent 生效
     let proxy_manual = app().settings.lock().unwrap_or_else(|e| e.into_inner()).proxy_url.clone();
@@ -2967,7 +3320,12 @@ fn call_with_family_fallback_r<T>(url: &str, timeouts: Option<(u64, u64)>, max_r
         // 代理格式不对是确定性错误，换族也没用，直接报错（不静默直连）
         let ag = match timeouts {
             Some((connect, recv)) => agent_for_url_family_timeouts_r(url, family, connect, recv, max_redirects)?,
-            None => agent_for_url_family(url, family)?,
+            // None 也必须尊重 max_redirects：手动跟跳的下载段传 0，
+            // 旧版走默认 10 自动跟跳会把敏感头带过跨域跳转（A4）
+            None => {
+                let timeout = app().settings.lock().unwrap_or_else(|e| e.into_inner()).connect_timeout_secs;
+                agent_for_url_family_timeouts_r(url, family, timeout, timeout.saturating_mul(2).max(30), max_redirects)?
+            }
         };
         match make(ag) {
             Ok(v) => {
@@ -3003,26 +3361,34 @@ fn call_with_family_fallback_r<T>(url: &str, timeouts: Option<(u64, u64)>, max_r
 
 /// 带明确超时的 Agent（Tracker 拉取/UA 测速用，不走缓存）：连接超时与总时限都封顶。
 fn agent_timed_for_url(connect_secs: u64, global_secs: u64, url: &str) -> Result<ureq::Agent, ureq::Error> {
+    agent_timed_for_url_r(connect_secs, global_secs, url, 10)
+}
+fn agent_timed_for_url_r(connect_secs: u64, global_secs: u64, url: &str, max_redirects: u32) -> Result<ureq::Agent, ureq::Error> {
+    let proxy_manual = app().settings.lock().unwrap_or_else(|e| e.into_inner()).proxy_url.clone();
+    let (proxy_url, _source) = effective_proxy_for_url(&proxy_manual, url);
+    agent_timed_with_proxy(connect_secs, global_secs, &proxy_url, max_redirects)
+}
+/// 显式指定代理建 Agent（proxy_test 一次性探活输入框值用）：空串=真直连
+/// （不读系统环境变量代理），不落盘、不改设置。
+fn agent_timed_with_proxy(connect_secs: u64, global_secs: u64, proxy_url: &str, max_redirects: u32) -> Result<ureq::Agent, ureq::Error> {
     #[cfg(not(target_os = "android"))]
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
     #[cfg(target_os = "android")]
     let tls = ureq::tls::TlsConfig::builder().build();
-    let proxy_manual = app().settings.lock().unwrap_or_else(|e| e.into_inner()).proxy_url.clone();
-    let (proxy_url, _source) = effective_proxy_for_url(&proxy_manual, url);
     let mut builder = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(connect_secs)))
         .timeout_recv_response(Some(Duration::from_secs(global_secs)))
         .timeout_recv_body(Some(Duration::from_secs(global_secs)))
         .timeout_global(Some(Duration::from_secs(global_secs)))
-        .max_redirects(10)
+        .max_redirects(max_redirects)
         .http_status_as_error(false)
         .redirect_auth_headers(ureq::config::RedirectAuthHeaders::SameHost)
         .tls_config(tls);
     // 必须显式设置（含 None）：ureq 默认自己读环境变量代理，
     // 不显式关掉的话 localhost/NO_PROXY 豁免会被它绕回去。
-    builder = builder.proxy(parse_proxy_url(&proxy_url).map_err(|_| ureq::Error::InvalidProxyUrl)?);
+    builder = builder.proxy(parse_proxy_url(proxy_url).map_err(|_| ureq::Error::InvalidProxyUrl)?);
     Ok(builder.build().into())
 }
 
@@ -3039,13 +3405,17 @@ fn ua_speed_test_pick(url: &str, headers: &[(String, String)]) {
         let headers = headers.to_vec();
         std::thread::spawn(move || {
             let started = Instant::now();
-            let Ok(ag) = agent_timed_for_url(5, 8, &url) else { return };
-            let mut req = ag.get(&url).header("User-Agent", ua.as_str())
-                .header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY).header("Range", "bytes=0-262143");
-            for (k, v) in headers.iter().filter(|(k, _)| !is_reserved_header(k)) {
-                req = req.header(k.as_str(), v.as_str());
-            }
-            if let Ok(resp) = req.call() {
+            // 手动跟跳跨 host 剥敏感头（A4），与探测/下载同一口径
+            let Ok(ag) = agent_timed_for_url_r(5, 8, &url, 0) else { return };
+            let followed = get_follow_redirects(&url, &headers, 10, |cur, active| {
+                let mut req = ag.get(cur).header("User-Agent", ua.as_str())
+                    .header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY).header("Range", "bytes=0-262143");
+                for (k, v) in active.iter().filter(|(k, _)| !is_reserved_header(k)) {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                req.call()
+            });
+            if let Ok((resp, _final_url)) = followed {
                 let status = resp.status().as_u16();
                 let encoded = !content_encodings(resp.headers()).is_empty()
                     || is_multipart_byteranges(resp.headers().get("content-type")
@@ -3186,8 +3556,19 @@ fn cd_params(cd: &str) -> Vec<(String, String)> {
     let mut cur = String::new();
     let mut in_q = false;
     let mut parts = Vec::new();
-    for c in cd.chars() {
+    let mut chars = cd.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
+            // quoted-pair：引号内 \" \\ 是字面字符，不结束引号也不切分号
+            '\\' if in_q => {
+                if let Some(&next) = chars.peek() {
+                    if next == '"' || next == '\\' {
+                        cur.push(chars.next().unwrap());
+                        continue;
+                    }
+                }
+                cur.push(c);
+            }
             '"' => { in_q = !in_q; cur.push(c); }
             ';' if !in_q => { parts.push(cur.clone()); cur.clear(); }
             _ => cur.push(c),
@@ -3196,22 +3577,81 @@ fn cd_params(cd: &str) -> Vec<(String, String)> {
     parts.push(cur);
     for part in parts.into_iter().skip(1) {
         if let Some((k, v)) = part.split_once('=') {
-            out.push((k.trim().to_lowercase(), v.trim().trim_matches('"').to_string()));
+            let v = v.trim();
+            // 只剥一层包围引号，名字内部的引号保留给净化处理
+            let v = v.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(v);
+            out.push((k.trim().to_lowercase(), v.to_string()));
         }
     }
     out
 }
+/// RFC 5987/8187 ext-value 解码：charset'language'value。
+/// charset 只认 UTF-8（严格校验，坏字节不拿乱码当真名）与 ISO-8859-1
+/// 兜底；语言段可空可非空、忽略；+ 是字面加号不转空格；% 必须跟两位
+/// 十六进制，畸形返回 None 让调用方回退普通 filename。
+fn decode_rfc5987(value: &str) -> Option<String> {
+    let mut parts = value.trim().splitn(3, '\'');
+    let charset = parts.next()?.trim().to_ascii_lowercase();
+    let _language = parts.next()?;
+    let encoded = parts.next()?;
+    let bytes = percent_decode_bytes_strict(encoded)?;
+    match charset.as_str() {
+        "utf-8" | "utf8" => String::from_utf8(bytes).ok(),
+        "iso-8859-1" | "iso8859-1" | "latin1" => {
+            Some(bytes.iter().map(|b| *b as char).collect())
+        }
+        _ => None,
+    }
+}
+/// 严格百分号解码成字节：% 后不是两位十六进制即畸形返回 None。
+fn percent_decode_bytes_strict(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() { return None; }
+            out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+/// 普通 filename 的百分号处理：默认不解码（字面 %E4 可能是真名），
+/// 仅当整串含 %XX 且严格解码后是合法 UTF-8 非 ASCII（典型中文名被
+/// 服务器塞进普通 filename）才采用解码结果。
+fn plain_filename_decode(v: &str) -> String {
+    if v.contains('%') {
+        if let Some(bytes) = percent_decode_bytes_strict(v) {
+            if let Ok(decoded) = String::from_utf8(bytes) {
+                if decoded.chars().any(|c| !c.is_ascii()) {
+                    return decoded;
+                }
+            }
+        }
+    }
+    v.to_string()
+}
 fn filename_from_cd(cd: &str) -> Option<String> {
     let params = cd_params(cd);
+    // filename* 优先（中文名正路）；解码失败/为空/净化后为空回退 filename，
+    // 不把乱码或空名当真名落盘。重复参数取首个能解的。
     for (k, v) in &params {
         if k == "filename*" {
-            let v = v.split("''").nth(1).unwrap_or(v);
-            return Some(sanitize_filename(&percent_decode(v)));
+            if let Some(name) = decode_rfc5987(v) {
+                // sanitize 会把空名兜底成 download，必须先判空才不抢回退
+                if !name.trim().is_empty() && name.trim() != "." && name.trim() != ".." {
+                    return Some(sanitize_filename(&name));
+                }
+            }
         }
     }
     for (k, v) in &params {
-        if k == "filename" {
-            return Some(sanitize_filename(&percent_decode(v)));
+        if k == "filename" && !v.trim().is_empty() {
+            return Some(sanitize_filename(&plain_filename_decode(v)));
         }
     }
     None
@@ -3370,36 +3810,21 @@ enum HeadOutcome {
     Inconclusive(Probe),
     Failed(String),
 }
-/// 探测手动跟重定向（P1-24）：final_url 修真、最多 20 跳、循环中文不可重试。
+/// 探测手动跟重定向（P1-24）：final_url 修真、最多 20 跳、循环中文不可重试；
+/// 跨 host 剥敏感自定义头（A4，见 get_follow_redirects）。
 fn probe_call_follow(url: &str, extra: &[(String, String)], ua: &str, head: bool)
     -> Result<(ureq::http::Response<ureq::Body>, String), String> {
-    let mut current = url.to_string();
-    let mut visited = std::collections::HashSet::new();
-    for _ in 0..=20 {
-        if !visited.insert(current.clone()) {
-            return Err("链接重定向成环了，下不了。复制链接到浏览器确认。".into());
-        }
-        let cur = current.clone();
-        let resp = call_with_family_fallback_r(&cur, Some(probe_timeouts()), 0, |ag| {
+    get_follow_redirects(url, extra, 20, |cur, active| {
+        let cur = cur.to_string();
+        let active = active.to_vec();
+        call_with_family_fallback_r(&cur, Some(probe_timeouts()), 0, |ag| {
             let mut req = if head { ag.head(&cur) } else { ag.get(&cur) }
                 .header("User-Agent", ua).header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY);
             if !head { req = req.header("Range", "bytes=0-0"); }
-            for (k, v) in extra { if !is_reserved_header(k) { req = req.header(k.as_str(), v.as_str()); } }
+            for (k, v) in &active { if !is_reserved_header(k) { req = req.header(k.as_str(), v.as_str()); } }
             req.call()
-        }).map_err(|e| friendly_http_error(&e))?;
-        let status = resp.status().as_u16();
-        if [301, 302, 303, 307, 308].contains(&status) {
-            if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
-                let next = url::Url::parse(&current)
-                    .and_then(|base| base.join(loc))
-                    .map(|u| u.to_string()).unwrap_or_else(|_| loc.to_string());
-                current = next;
-                continue;
-            }
-        }
-        return Ok((resp, current));
-    }
-    Err("链接重定向太多次（超过 20 跳），下不了。".into())
+        })
+    })
 }
 fn probe_head(url: &str, extra: &[(String, String)], ua: &str) -> HeadOutcome {
     let result = probe_call_follow(url, extra, ua, true);
@@ -3407,14 +3832,16 @@ fn probe_head(url: &str, extra: &[(String, String)], ua: &str) -> HeadOutcome {
         Ok((resp, final_url)) => {
             let status = resp.status().as_u16();
             if status >= 400 {
-                return HeadOutcome::Failed(format!("服务器返回 {status}，链接可能已失效或需要登录。"));
+                // 处置表文案：451/407/408/425 各说各的，不一律「链接失效」
+                return HeadOutcome::Failed(http_status_message(status));
             }
             let h = resp.headers();
             let encodings = content_encodings(h);
             let encoded = !encodings.is_empty();
-            // 有编码时 Content-Length 是压缩后长度，不是文件总长；且禁止分段
+            // 有编码时 Content-Length 是压缩后长度，不是文件总长；且禁止分段。
+            // 声明重复不一致时总长不可信，按未知处理靠 Range 探测兜底。
             let total = if encoded { None } else {
-                h.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok())
+                content_length_header(h).ok().flatten()
             };
             let ct = h.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
             let range_ok = !encoded && !is_multipart_byteranges(Some(ct)) && h
@@ -3473,9 +3900,9 @@ fn probe_range(url: &str, extra: &[(String, String)], ua: &str) -> Result<Probe,
         };
     }
     if status == 200 {
-        // 有编码时 Content-Length 是压缩长度，总长未知
+        // 有编码时 Content-Length 是压缩长度，总长未知；声明不一致同样未知
         let total = if encodings.is_empty() {
-            h.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok())
+            content_length_header(&h).ok().flatten()
         } else { None };
         // 不读 body，避免把整个文件下下来；直接丢弃连接
         return Ok(Probe { total, range_ok: false, range_conclusive: true, filename, content_type: ct, status, final_url, validator, attachment, digest_sha256: digest.0, digest_source: digest.1, content_encoding: encoding });
@@ -3488,7 +3915,7 @@ fn probe_range(url: &str, extra: &[(String, String)], ua: &str) -> Result<Probe,
                 digest_sha256: digest.0, digest_source: digest.1, content_encoding: encoding });
         }
     }
-    Err(format!("服务器返回 {status}，链接可能已失效或需要登录。可以复制链接到浏览器确认能下，再手动粘贴添加。"))
+    Err(format!("{}可以复制链接到浏览器确认能下，再手动粘贴添加。", http_status_message(status)))
 }
 
 /// HEAD 先行（不消耗一次性链接）；HEAD 250ms 还没回来就并行发 Range 竞速，
@@ -3608,6 +4035,11 @@ fn friendly_error_text(raw_in: &str) -> String {
     } else if s.contains("lookup") || s.contains("No address") || s.contains("Name or service not known")
         || s.contains("failed to lookup") || s.contains("nodename") || s.contains("host not found") {
         "域名解析失败，这个地址查不到。可能是开着魔法时 DNS 被拦，或链接域名写错了。可以关魔法再试，或复制链接到浏览器确认。".into()
+    } else if s.contains("CONNECT proxy failed") || s.contains("407") {
+        // CONNECT 隧道被代理拒：是代理认证/代理不通，不是目标站拒绝
+        "经代理连接失败（CONNECT/407），代理要求认证或代理不通。检查设置里的代理地址与用户名密码，或关掉代理再试。".into()
+    } else if s.contains("451") {
+        "因法律原因不可用（451），已停止且不会自动重试。换个链接或来源再试。".into()
     } else if s.contains("403") {
         "服务器拒绝访问（403），可能需要登录或链接已过期。可以先在浏览器里登录，再复制链接手动添加。".into()
     } else if s.contains("404") {
@@ -3898,8 +4330,35 @@ pub fn add_http_opts(url: String, headers: Vec<(String, String)>, mut opts: AddO
     id
 }
 
+/// 直链已完成任务的文件是否还算数（B8 查重）：文件在，且总长已知时
+/// 大小必须对得上——被截断/替换成同名空文件不算下过，允许重下。
+fn http_done_file_ok(path: Option<&Path>, total: u64) -> bool {
+    match path {
+        Some(p) => std::fs::metadata(p)
+            .map(|m| m.is_file() && (total == 0 || m.len() == total))
+            .unwrap_or(false),
+        None => false,
+    }
+}
+/// 种子已完成任务的文件是否还算数（B8）：落盘路径（单文件或目录）
+/// 必须还在；旧版恒 true，文件删了也永远报“已经下过了”。
+fn torrent_done_file_ok(path: Option<&str>) -> bool {
+    path.map(|p| !p.trim().is_empty() && Path::new(p).exists()).unwrap_or(false)
+}
+/// 同链接已有任务是否拦截新建（B8）：下载中/排队/定时/暂停都拦
+/// （暂停的回传已有 id 让界面给“继续原任务”出口）；已完成且文件
+/// 还在拦；报错的放行（允许重下），已完成但文件没了放行。
+fn dup_blocks(state: TaskState, file_ok: bool) -> bool {
+    match state {
+        TaskState::Downloading | TaskState::Probing | TaskState::Queued
+        | TaskState::Scheduled | TaskState::Paused | TaskState::Unknown => true,
+        TaskState::Done => file_ok,
+        TaskState::Error => false,
+    }
+}
 /// 统一建任务入口（界面添加/批量导入/剪贴板免打扰共用）：
-/// 校验链接、真重复（同链接正在下或已下完文件还在）拒绝，其余照常建。
+/// 校验链接、真重复（同链接正在下/暂停中，或已下完文件还在）拒绝，
+/// 其余照常建。拦截文案带已有任务 id，界面据此给继续/再下一份出口。
 pub fn add_link(link: &str, headers: Vec<(String, String)>, mut opts: AddOptions) -> Result<u64, String> {
     let link = link.trim();
     // 模板展开快照（P2-39）：只收目录/分类/限速/延迟
@@ -3942,19 +4401,20 @@ pub fn add_link(link: &str, headers: Vec<(String, String)>, mut opts: AddOptions
     let dup = if opts.allow_duplicate { None } else { app.tasks.lock().unwrap_or_else(|e| e.into_inner()).iter().find_map(|e| {
         let (url, state, file_ok) = match &e.kind {
             TaskKind::Http(t) => (t.url.as_str(), *t.state.lock().unwrap_or_else(|e| e.into_inner()),
-                t.path.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.exists()).unwrap_or(false)),
-            TaskKind::Torrent(t) => (t.url.as_str(), *t.state.lock().unwrap_or_else(|e| e.into_inner()), true),
+                http_done_file_ok(t.path.lock().unwrap_or_else(|e| e.into_inner()).as_deref(),
+                    t.total.load(Ordering::SeqCst))),
+            TaskKind::Torrent(t) => (t.url.as_str(), *t.state.lock().unwrap_or_else(|e| e.into_inner()),
+                torrent_done_file_ok(t.path.lock().unwrap_or_else(|e| e.into_inner()).as_deref())),
         };
-        if link_dedup_key(url) == link_dedup_key(link) && (matches!(state, TaskState::Downloading | TaskState::Probing | TaskState::Queued | TaskState::Scheduled)
-            || (state == TaskState::Done && file_ok)) {
+        if link_dedup_key(url) == link_dedup_key(link) && dup_blocks(state, file_ok) {
             Some((e.id, state))
         } else { None }
     }) };
     if let Some((dup_id, st)) = dup {
-        let msg = if st == TaskState::Done {
-            format!("这个链接已经下过了（任务 {dup_id}），文件就在下载目录里，没有重复创建任务。想再下一份点「再下一份」，旧任务和旧文件都保留。")
-        } else {
-            format!("这个链接正在下载中（任务 {dup_id}），没有重复创建任务。")
+        let msg = match st {
+            TaskState::Done => format!("这个链接已经下过了（任务 {dup_id}），文件就在下载目录里，没有重复创建任务。想再下一份点「再下一份」，旧任务和旧文件都保留。"),
+            TaskState::Paused | TaskState::Unknown => format!("这个链接已经有暂停中的任务（任务 {dup_id}），没有重复创建。点原任务「继续」就能接着下；想另下一份点「再下一份」。"),
+            _ => format!("这个链接正在下载中（任务 {dup_id}），没有重复创建任务。"),
         };
         return Err(msg);
     }
@@ -4694,7 +5154,9 @@ fn run_http(task: &Arc<HttpTask>) {
                     path.parent().map(|p| p.to_path_buf()).unwrap_or_default()
                 };
                 let tot = task.total.load(Ordering::SeqCst);
-                match resolve_target(&dir, &fname, &task.url, if tot > 0 { Some(tot) } else { None }, if task.force_new_copy { "rename" } else { &settings_now.file_exists }) {
+                // 总长未知时拿 part 实际长度比已有文件，相等（且有预期哈希
+                // 时哈希对上，见下方 hash_gate）才 skip，绝不凭同名删新副本
+                match resolve_target(&dir, &fname, &task.url, skip_compare_total(tot, &part), if task.force_new_copy { "rename" } else { &settings_now.file_exists }) {
                     Target::Path(p) => final_path = p,
                     Target::Skip(p) => skip_existing = Some(p),
                 }
@@ -4739,7 +5201,7 @@ fn run_http(task: &Arc<HttpTask>) {
             Some(final_path.to_string_lossy().into_owned());
         journal_append("delivery_prepared", task.id, &final_path.to_string_lossy());
         save_tasks();
-        match finalize_part(&part, &final_path, &task.url,
+        match finalize_part(task.id, &part, &final_path, &task.url,
             if total > 0 { Some(total) } else { None }, if task.force_new_copy { "rename" } else { &settings_now.file_exists }) {
             Ok(actual) => {
                 let _ = std::fs::remove_file(task.sidecar_file(&path));
@@ -5113,9 +5575,14 @@ fn claim_segment(task: &HttpTask, worker_index: usize) -> Option<Arc<Segment>> {
         else { MIN_SPLIT };
     // 慢段救援优先：活跃段速度低于中位数 40% 且拖尾超 10 秒，对半分给空闲 worker
     {
+        // 救援相对判定用 EWMA（抗瞬时抖动），还没攒出 EWMA 的段用窗口均速
+        let seg_rate = |x: &Segment| {
+            let e = x.ewma_bps.load(Ordering::SeqCst);
+            if e > 0 { e } else { x.rate_bps.load(Ordering::SeqCst) }
+        };
         let rates: Vec<u64> = segs.iter()
             .filter(|x| x.active.load(Ordering::SeqCst) && x.remaining() > min_split)
-            .map(|x| x.rate_bps.load(Ordering::SeqCst)).filter(|r| *r > 0).collect();
+            .map(|x| seg_rate(x)).filter(|r| *r > 0).collect();
         let median = median_u64(rates);
         let mut rescue: Option<Arc<Segment>> = None;
         let mut worst_eta = 0.0f64;
@@ -5124,7 +5591,7 @@ fn claim_segment(task: &HttpTask, worker_index: usize) -> Option<Arc<Segment>> {
             if x.duplicate_tail.load(Ordering::SeqCst) && !x.tail_settled.load(Ordering::SeqCst) { continue; }
             let rem = x.remaining();
             if rem <= min_split { continue; }
-            let rate = x.rate_bps.load(Ordering::SeqCst);
+            let rate = seg_rate(x);
             let since = x.last_rescue.lock().unwrap_or_else(|e| e.into_inner()).map(|t| t.elapsed().as_secs());
             if should_rescue(rate, median, rem, since) {
                 let eta = rem as f64 / rate as f64;
@@ -5134,7 +5601,8 @@ fn claim_segment(task: &HttpTask, worker_index: usize) -> Option<Arc<Segment>> {
         if let Some(x) = rescue {
             let cur_end = x.end.load(Ordering::SeqCst);
             let pos = x.start + x.done.load(Ordering::SeqCst);
-            let split = pos + (cur_end - pos) / 2;
+            // EWMA 比例拆：慢段留小份、新连接拿走大份，预计同时下完
+            let split = ewma_split_point(pos, cur_end, seg_rate(&x), median);
             if split > pos && split < cur_end {
                 x.end.store(split, Ordering::SeqCst);
                 *x.last_rescue.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
@@ -5159,7 +5627,13 @@ fn claim_segment(task: &HttpTask, worker_index: usize) -> Option<Arc<Segment>> {
     if let Some(s) = best {
         let cur_end = s.end.load(Ordering::SeqCst);
         let pos = s.start + s.done.load(Ordering::SeqCst);
-        let split = pos + (cur_end - pos) / 2;
+        // 活跃段被偷时按 EWMA 比例切（新连接速度以活跃段 EWMA 中位数估）；
+        // 未活跃/无数据回退对半（ewma_split_point 内处理）
+        let own = s.ewma_bps.load(Ordering::SeqCst);
+        let peer = median_u64(segs.iter()
+            .filter(|x| x.active.load(Ordering::SeqCst))
+            .map(|x| x.ewma_bps.load(Ordering::SeqCst)).filter(|r| *r > 0).collect());
+        let split = ewma_split_point(pos, cur_end, own, peer);
         if split > pos && split < cur_end {
             s.end.store(split, Ordering::SeqCst);
             let new_seg = Arc::new(Segment::new(split, cur_end, 0));
@@ -5479,36 +5953,48 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
             Some(g) => g,
             None => return true,
         };
-        // 连接被重置（VPN TUN 常见）时换 IP 族重试，不再原地反复撞同一地址
-        let call_result = call_with_family_fallback(&task.url, |ag| {
-            let mut req = ag.get(&task.url).header("User-Agent", ua.as_str()).header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY);
-            if range_requested {
-                if end == u64::MAX {
-                    req = req.header("Range", format!("bytes={pos}-"));
-                } else {
-                    req = req.header("Range", format!("bytes={}-{}", pos, end - 1));
+        // 手动跟重定向（A4）：跨 host 剥 Authorization/Cookie 等敏感头，
+        // ureq 自动跟跳只剥 Authorization。连接被重置（VPN TUN 常见）时
+        // 每跳仍换 IP 族重试，不再原地反复撞同一地址。
+        let range_header = if range_requested {
+            Some(if end == u64::MAX { format!("bytes={pos}-") } else { format!("bytes={}-{}", pos, end - 1) })
+        } else { None };
+        let if_range = if range_requested { validator.as_ref().map(|v| v.value.clone()) } else { None };
+        let call_result = get_follow_redirects(&task.url, &task.headers, 10, |cur, active| {
+            let cur = cur.to_string();
+            let active = active.to_vec();
+            call_with_family_fallback_r(&cur, None, 0, |ag| {
+                let mut req = ag.get(&cur).header("User-Agent", ua.as_str()).header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY);
+                if let Some(r) = &range_header {
+                    req = req.header("Range", r.as_str());
+                    if let Some(v) = &if_range {
+                        req = req.header("If-Range", v.as_str());
+                    }
                 }
-                if let Some(v) = &validator {
-                    req = req.header("If-Range", v.value.as_str());
+                for (k, v) in &active {
+                    if !is_reserved_header(k) {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
                 }
-            }
-            for (k, v) in &task.headers {
-                if !is_reserved_header(k) {
-                    req = req.header(k.as_str(), v.as_str());
-                }
-            }
-            req.call()
+                req.call()
+            })
         });
         let resp = match call_result {
-            Ok(r) => r,
+            Ok((r, _final_url)) => r,
             Err(e) => {
-                fail_or_retry!(friendly_http_error(&e));
+                fail_or_retry!(e);
             }
         };
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
-        let content_length: Option<u64> = headers.get("content-length")
-            .and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+        // 声明长度严格解析：重复不一致/非数字 = 定界不可信，拒绝写盘重试；
+        // 与 Transfer-Encoding 并存时忽略 CL（TE 优先，见 content_length_header）
+        let content_length: Option<u64> = match content_length_header(&headers) {
+            Ok(cl) => cl,
+            Err(why) => {
+                fail_or_retry!(format!("服务器响应长度声明对不上（{why}），已拒绝写盘"));
+            }
+        };
         if status == 403 {
             task.http_403_count.fetch_add(1, Ordering::SeqCst);
             // 区分限连接与真拒绝：其他连接最近 3 秒还在收数据 = 服务器限连接数。
@@ -5652,6 +6138,31 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
             }
         }
         if status >= 400 {
+            // B1 处置表：408/425/421 时机问题换新连接重试（读 Retry-After
+            // 若有，不降并发不记上限）；451/407 不重试专文案报错（走下面
+            // Permanent 分支，error_code 区分）；429/503 限流退避减半。
+            if status_disposition(status) == StatusDisposition::RetryNewConnection {
+                retry_after = retry_after_secs(&headers);
+                fail_or_retry!(http_status_message(status));
+            }
+            if status == 407 {
+                // 代理认证：方案只支持 Basic（ureq 带凭据首连即发），
+                // NTLM/Negotiate 明确报不支持，不刷认证请求锁账号
+                let schemes = proxy_auth_schemes(&headers);
+                if !seg.duplicate_tail.load(Ordering::SeqCst) || seg.tail_settled.load(Ordering::SeqCst) {
+                    task.failed.store(true, Ordering::SeqCst);
+                    *task.meta.error_code.lock().unwrap_or_else(|e| e.into_inner()) =
+                        error_code_for_status(status).into();
+                    *task.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+                        if !schemes.is_empty() && !schemes.iter().any(|x| x == "basic") {
+                            format!("代理要求 {} 认证（407），当前只支持 Basic 代理认证。换个代理或改代理设置再试。",
+                                schemes.join("/"))
+                        } else {
+                            http_status_message(status)
+                        });
+                }
+                return false;
+            }
             if status == 429 || status == 503 {
                 if status == 429 {
                     task.http_429_count.fetch_add(1, Ordering::SeqCst);
@@ -5672,11 +6183,14 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                     *task.cap_source.lock().unwrap_or_else(|e| e.into_inner()) = cap_source_for_status(status).into();
                     note_host_conn_cap(&task.url, cap);
                 }
-                // 服务器明说了等多久就等多久（封顶 60 秒），别按 1 秒退避抢跑再撞限流
+                // 服务器明说了等多久就等多久（秒数/HTTP-date 都认；>60 秒
+                // 走挂起自动继续、>1 小时等手动，见 fail_or_retry 三档），
+                // 没给 Retry-After 时 fail_or_retry 按指数退避+抖动等
                 retry_after = retry_after_secs(&headers);
             }
             if classify_http_status(status) == HttpErrClass::Permanent || status == 401 {
-                // 永久错误不白重试（P1-8）
+                // 永久错误不白重试（P1-8）；451 法律阻断在此停下，
+                // 已下分片与任务记录保留，不自动换代理/地区绕过
                 if !seg.duplicate_tail.load(Ordering::SeqCst) || seg.tail_settled.load(Ordering::SeqCst) {
                     task.failed.store(true, Ordering::SeqCst);
                     *task.meta.error_code.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -5807,6 +6321,13 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                     task.clear_error();
                     return true;
                 }
+                // 三方对账：200 整文件长与已知总长对不上且已有字节 =
+                // 换版证据，整份重下；不能按「不认 Range」保留旧前缀拼新版
+                if let LengthReconcile::FileChanged(n) = reconcile_total(
+                    total, content_length, task.downloaded.load(Ordering::SeqCst)) {
+                    signal_file_changed(task, validator_from_response(&headers), n);
+                    return true;
+                }
                 // 没带 If-Range 回 200 = 服务器不认 Range：降级单连接保留连续前缀
                 *task.notice.lock().unwrap_or_else(|e| e.into_inner()) = Some(
                     "这个服务器不认分段请求（返回整文件），已自动降级为单连接顺序下载，不会下坏。".into());
@@ -5814,14 +6335,25 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                 return true;
             }
             if sequential {
-                // 普通 GET 返回整文件：跳过已下的连续前缀，只写后面的部分
+                // 普通 GET 返回整文件：跳过已下的连续前缀，只写后面的部分。
+                // 三方对账：还没字节时以本次响应长为准更新总长（探测撒谎
+                // 不打死）；已有字节时总长变了 = 换版整份重下不拼前缀。
                 let total = task.total.load(Ordering::SeqCst);
-                if let Some(cl) = content_length {
-                    if total > 0 && cl != total {
-                        // 整文件大小变了 = 换版：整份重下不拼前缀
-                        signal_file_changed(task, validator_from_response(&headers), cl);
+                match reconcile_total(total, content_length,
+                                      task.downloaded.load(Ordering::SeqCst)) {
+                    LengthReconcile::FileChanged(n) => {
+                        signal_file_changed(task, validator_from_response(&headers), n);
                         return true;
                     }
+                    LengthReconcile::UpdateTotal(n) => {
+                        task.total.store(n, Ordering::SeqCst);
+                        if pos == 0 && seg.end.load(Ordering::SeqCst) != u64::MAX {
+                            seg.end.store(n, Ordering::SeqCst);
+                        }
+                    }
+                    LengthReconcile::Keep => {}
+                }
+                if let Some(cl) = content_length {
                     if cl < pos {
                         signal_file_changed(task, validator_from_response(&headers), cl);
                         return true;
@@ -5847,14 +6379,10 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
         }
         remember_ua_success(&task.url, ua_key);
         // 读 body 放到线程+通道，主线程带空闲超时收：长时间没数据判定假死并重试。
-        // gzip/deflate 在这里流式解压，写盘的永远是原文件字节；解压截断
+        // gzip/deflate/br 在这里流式解压，写盘的永远是原文件字节；解压截断
         // 会以读错误暴露，不会干净收尾误判完成。
         let raw_reader = resp.into_body().into_reader();
-        let mut reader: Box<dyn Read + Send> = match decode {
-            Some("gzip") => Box::new(flate2::read::GzDecoder::new(raw_reader)),
-            Some(_) => Box::new(flate2::read::ZlibDecoder::new(raw_reader)),
-            None => Box::new(raw_reader),
-        };
+        let mut reader: Box<dyn Read + Send> = decode_reader(decode, raw_reader);
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(4);
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 64 * 1024];
@@ -5916,7 +6444,17 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                     .collect();
                 if rates.len() >= 2 {
                     let median = median_u64(rates);
-                    if should_evict(rate, median, seg.remaining(), span,
+                    // 慢滴相对判定（EWMA < 中位 EWMA 的 1/5 且观察满 8 秒）
+                    // 与原慢连接剔除（窗口均速 < 中位 1/4）任一成立即还段
+                    let ewmas: Vec<u64> = task.segments.lock().unwrap_or_else(|e| e.into_inner()).iter()
+                        .filter(|x| x.active.load(Ordering::SeqCst) && x.remaining() > 0
+                            && !x.duplicate_tail.load(Ordering::SeqCst))
+                        .map(|x| x.ewma_bps.load(Ordering::SeqCst)).filter(|r| *r > 0)
+                        .collect();
+                    let drip = ewmas.len() >= 2 && should_slow_drip(
+                        seg.ewma_bps.load(Ordering::SeqCst), median_u64(ewmas),
+                        seg.remaining(), span, seg.evict_count.load(Ordering::SeqCst));
+                    if drip || should_evict(rate, median, seg.remaining(), span,
                                     seg.evict_count.load(Ordering::SeqCst)) {
                         seg.evict_count.fetch_add(1, Ordering::SeqCst);
                         task.slow_evictions.fetch_add(1, Ordering::SeqCst);
@@ -6042,7 +6580,10 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
         }
         // 未知总大小的单段：只有干净收尾且字节数对得上 Content-Length 才算下完
         if !range_mode && task.total.load(Ordering::SeqCst) == 0 {
-            let length_ok = content_length.map(|cl| skipped + received >= cl || cl == 0).unwrap_or(true);
+            // 实际 vs 声明对账：少了不算下完（提前 EOF），多了只认声明内
+            let length_ok = !matches!(reconcile_actual(content_length, skipped + received),
+                                      ActualLength::Short)
+                || content_length == Some(0);
             if clean_eof && read_error.is_none() && length_ok {
                 let downloaded = task.downloaded.load(Ordering::SeqCst);
                 task.total.store(downloaded, Ordering::SeqCst);
@@ -6053,7 +6594,7 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
         }
         let reason = if let Some(e) = read_error {
             format!("连接中断（{e}）")
-        } else if content_length.map(|cl| skipped + received < cl).unwrap_or(false) {
+        } else if reconcile_actual(content_length, skipped + received) == ActualLength::Short {
             "连接提前结束，收到的数据比服务器声明的少".to_string()
         } else {
             "连接提前结束，本段还没下完".to_string()
@@ -6229,6 +6770,7 @@ struct TorrentMeta {
     files: Vec<(String, u64)>,
     meta_version: u64,
     has_pieces: bool,
+    padding_bytes: u64, // BEP47 attr=p 填充总量（不进 files/total 展示口径）
 }
 fn bencode_parse(data: &[u8], pos: &mut usize, depth: usize) -> Option<BVal> {
     if depth > 32 { return None; }
@@ -6326,6 +6868,14 @@ fn parse_torrent_meta(bytes: &[u8]) -> Option<TorrentMeta> {
     if let Some(files) = info.get("files").and_then(|v| v.as_list()) {
         for f in files {
             let len = f.get("length").and_then(|v| v.as_int()).unwrap_or(0).max(0) as u64;
+            // BEP47 padding（attr 含 p）：全零填充推 piece 边界，不落盘
+            // 不展示、不计入文件数与总大小；引擎侧 librqbit 同样识别。
+            // 无 attr 的 __padding__ 类不自动隐藏（怕误伤真文件）。
+            let attr = f.get("attr").and_then(|v| v.as_str()).unwrap_or_default();
+            if attr.contains('p') {
+                m.padding_bytes += len;
+                continue;
+            }
             let path = f.get("path").and_then(|v| v.as_list())
                 .map(|parts| parts.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("/"))
                 .unwrap_or_default();
@@ -6335,11 +6885,41 @@ fn parse_torrent_meta(bytes: &[u8]) -> Option<TorrentMeta> {
     }
     Some(m)
 }
+/// 私有种子三关（B5）：private=1 或元数据未确认（磁力阶段）时
+/// DHT / PEX / LSD / 全局 tracker / 全局 scrape 一律关，只用种子自带
+/// announce。引擎侧 librqbit 8.1 本身对 private 关 DHT 与 PEX 收发、
+/// 且无 LSD 实现；这里是应用层第二道闸（会话选择/scrape/展示口径），
+/// 任一层漏了另一层兜。确认非 private 后才全开（DHT 仍受设置开关）。
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct PrivateGate {
+    dht: bool,
+    pex: bool,
+    lsd: bool,
+    global_trackers: bool,
+}
+fn private_gate(private: bool, metadata_known: bool) -> PrivateGate {
+    let open = !private && metadata_known;
+    PrivateGate { dht: open, pex: open, lsd: false, global_trackers: open }
+    // lsd 恒 false：librqbit 8.1 无 LSD 实现，展示口径如实报关，
+    // 不假装局域网发现已开；将来引擎支持时 private 仍须强制关。
+}
+/// 磁力 tr= 带 passkey/authkey 等凭据 = 私有站嫌疑：元数据确认前就按
+/// private 处置（进私有会话、关 DHT/全局 tracker），免得磁力阶段先把
+/// infohash 泄给 DHT/公开 tracker，确认 private 时已经晚了。
+fn magnet_looks_private(magnet: &str) -> bool {
+    magnet.split('&').any(|kv| {
+        let kv = kv.strip_prefix("magnet:?").unwrap_or(kv);
+        kv.strip_prefix("tr=")
+            .map(|v| url_has_secrets(&percent_decode(v)))
+            .unwrap_or(false)
+    })
+}
 fn torrent_session_for(task: &TorrentTask) -> Option<Arc<librqbit::Session>> {
     let app = app();
     if task.is_private.load(Ordering::SeqCst) {
+        // 私有任务绝不回落公共会话：句柄在私有会话里，拿公共会话操作
+        // 轻则失败、重则把私有种子带进带 DHT/全局 tracker 的会话
         app.torrent_session_private.lock().unwrap_or_else(|e| e.into_inner()).clone()
-            .or_else(|| app.torrent_session.lock().unwrap_or_else(|e| e.into_inner()).clone())
     } else {
         app.torrent_session.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -6515,6 +7095,9 @@ pub fn add_torrent_opts(url: String, opts: AddOptions) -> u64 {
         if task.task_trackers.lock().unwrap_or_else(|e| e.into_inner()).is_empty() && !trs.is_empty() {
             *task.task_trackers.lock().unwrap_or_else(|e| e.into_inner()) = trs;
         }
+        if magnet_looks_private(&url) {
+            task.is_private.store(true, Ordering::SeqCst);
+        }
     }
     app.tasks.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(TaskEntry { id, kind: TaskKind::Torrent(task.clone()) }));
     save_tasks();
@@ -6676,6 +7259,9 @@ fn start_torrent(task: Arc<TorrentTask>) {
                         meta.announce_tiers.clone();
                 }
             }
+        }
+        if url.starts_with("magnet:") && magnet_looks_private(&url) {
+            task.is_private.store(true, Ordering::SeqCst);
         }
         let private = task.is_private.load(Ordering::SeqCst);
         let session = match ensure_torrent_session(&app, &settings, private).await {
@@ -7089,11 +7675,16 @@ fn auto_retry_delay_secs(count: u32, retry_interval_secs: u64) -> u64 {
 /// 等自动重试只会反复撞墙，必须等用户处置。
 fn is_permanent_error_code(code: &str) -> bool {
     matches!(code, "enospc" | "write_error" | "content_encoding_unsupported"
-        | "multipart_byteranges" | "login_page" | "part_missing" | "hash_mismatch")
+        | "multipart_byteranges" | "login_page" | "part_missing" | "hash_mismatch"
+        | "http_407" | "http_451") // 代理认证/法律阻断自动重试只会反复撞墙
 }
 fn is_permanent_error(msg: &str) -> bool {
-    if msg.contains("429") {
-        return false;
+    if msg.contains("429") || msg.contains("408") || msg.contains("425")
+        || msg.contains("421") {
+        return false; // 时机问题可重试，别被「服务器返回 4」误判永久
+    }
+    if msg.contains("451") || msg.contains("407") {
+        return true;
     }
     // ENOSPC 文案对齐：errno_message 实际写「磁盘空间不够了（ENOSPC）」，
     // 旧关键词「磁盘可能满」永远对不上，盘满任务会被自动重试反复拉起撞墙
@@ -7216,12 +7807,11 @@ fn fetch_bytes_once(url: &str, ua: &str) -> Result<Vec<u8>, String> {
             }
         }
     }
-    // 压缩响应不许把压缩字节当 bencode：gzip/deflate 解压，br/zstd 明确报错
+    // 压缩响应不许把压缩字节当 bencode：gzip/deflate/br 解压，zstd 明确报错
     let raw = resp.into_body().into_reader();
-    let mut reader: Box<dyn Read> = match decodable_encoding(&encodings) {
-        Some("gzip") => Box::new(flate2::read::GzDecoder::new(raw)),
-        Some(_) => Box::new(flate2::read::ZlibDecoder::new(raw)),
-        None if encodings.is_empty() => Box::new(raw),
+    let mut reader: Box<dyn Read + Send> = match decodable_encoding(&encodings) {
+        Some(enc) => decode_reader(Some(enc), raw),
+        None if encodings.is_empty() => decode_reader(None, raw),
         None => return Err(format!(
             "服务器把种子文件用 {} 压缩传输了，当前解不了这个编码，已拒绝把压缩数据当种子文件。", encodings.join(","))),
     };
@@ -8557,6 +9147,16 @@ fn replace_url(id: u64, new_url: &str) -> Result<serde_json::Value, String> {
     save_tasks();
     Ok(serde_json::json!({"ok": true, "id": new_id}))
 }
+/// 任务动作名规范化（A5 路由契约）：安卓 CoreApi 发的是
+/// POST /api/task/{id}/note，核心原先只认 note-tags，备注保存必失败。
+/// 两条都认、统一到 note-tags；其余动作名原样。改任一端路径前先看
+/// 契约测试 note_route_contract。
+fn canonical_task_action(action: &str) -> &str {
+    match action {
+        "note" => "note-tags",
+        other => other,
+    }
+}
 fn set_note_tags(id: u64, note: &str, tags: &[String]) -> Result<serde_json::Value, String> {
     if note.chars().count() > 500 { return Err("备注最多 500 字。".into()); }
     let tags = normalize_tags(tags)?;
@@ -8770,6 +9370,26 @@ fn task_json_with(entry: &TaskEntry, settings: &Settings) -> serde_json::Value {
             let mut checking = false;
             let mut checked_bytes = 0u64;
             let mut state = *t.state.lock().unwrap_or_else(|e| e.into_inner());
+            // 元数据一到立刻回填 private（磁力阶段 is_private 可能是猜的/
+            // 未知）：不回填的话 scrape 会把私有种子并进全局 tracker 泄漏。
+            // file_list 同步补齐且剔除 BEP47 padding 文件。
+            let metadata_known = handle.as_ref()
+                .map(|h| h.with_metadata(|m| {
+                    if m.info.private && !t.is_private.load(Ordering::SeqCst) {
+                        t.is_private.store(true, Ordering::SeqCst);
+                    }
+                    if t.file_list.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                        let files: Vec<(String, u64)> = m.file_infos.iter()
+                            .filter(|f| !f.attrs.padding)
+                            .map(|f| (f.relative_filename.to_string_lossy().into_owned(), f.len))
+                            .collect();
+                        if !files.is_empty() {
+                            *t.file_list.lock().unwrap_or_else(|e| e.into_inner()) = files;
+                        }
+                    }
+                    true
+                }).unwrap_or(false))
+                .unwrap_or(false);
             if let Some(h) = &handle {
                 if let Some(n) = h.name() {
                     *t.name.lock().unwrap_or_else(|e| e.into_inner()) = n;
@@ -8803,7 +9423,6 @@ fn task_json_with(entry: &TaskEntry, settings: &Settings) -> serde_json::Value {
                 Some(info_hash) => {
                     let own = t.task_trackers.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let global = effective_trackers(&settings);
-                    let metadata_known = handle.is_some() && total > 0;
                     let trackers = scrape_trackers(
                         t.is_private.load(Ordering::SeqCst), metadata_known, &own, &global);
                     if trackers.is_empty() {
@@ -8855,7 +9474,10 @@ fn task_json_with(entry: &TaskEntry, settings: &Settings) -> serde_json::Value {
                 "checked_bytes": checked_bytes,
                 "checking_percent": checking_percent,
                 "scrape": scrape,
-                "dht_enabled": settings.bt_dht && !t.is_private.load(Ordering::SeqCst),
+                "dht_enabled": settings.bt_dht
+                    && private_gate(t.is_private.load(Ordering::SeqCst), metadata_known).dht,
+                "pex_enabled": private_gate(t.is_private.load(Ordering::SeqCst), metadata_known).pex,
+                "lsd_enabled": private_gate(t.is_private.load(Ordering::SeqCst), metadata_known).lsd,
                 "peer_count": active_peers,
                 "incognito": t.meta.incognito,
                 "rev": t.meta.rev.load(Ordering::SeqCst),
@@ -9053,6 +9675,21 @@ fn effective_trackers(s: &Settings) -> Vec<String> {
     }
     out
 }
+/// 旧字段 bt_trackers 保存回写（A6）：界面读到的是合并后的有效列表
+/// （订阅层+手填层镜像），整表发回时若原样写进手填层，订阅层会被
+/// 复制进手填层、之后订阅更新删不掉旧的。核心侧先扣掉订阅层已有
+/// 的行，剩下的才是手填层：原样回写=手填层不变；界面加一行=进
+/// 手填层；界面删手填行=真删；删订阅行删不掉（订阅层归订阅更新管，
+/// 这正是分层语义）。显式 bt_user_trackers 字段不走这里、原样落层。
+fn apply_legacy_bt_trackers(s: &mut Settings, incoming_lines: &[String]) {
+    let subscription: std::collections::HashSet<&str> = s.bt_subscription_trackers
+        .lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    let mut seen = std::collections::HashSet::new();
+    let user: Vec<&str> = incoming_lines.iter().map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !subscription.contains(l) && seen.insert(*l))
+        .collect();
+    s.bt_user_trackers = user.join("\n");
+}
 fn validate_tracker_lines(text: &str) -> (Vec<String>, Vec<String>) {
     let mut ok = Vec::new(); let mut bad = Vec::new();
     for line in text.lines() {
@@ -9186,10 +9823,112 @@ fn tracker_relay_registry() -> &'static Mutex<std::collections::HashMap<String, 
     static REG: OnceLock<Mutex<std::collections::HashMap<String, String>>> = OnceLock::new();
     REG.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
-/// 喂引擎的 tracker 地址：http/https 且带非空查询串 → relay 地址；其余原样。
+/// BEP41 URLData 选项编码：类型 0x2 + 长度字节 + 数据，超 255 字节
+/// 分片连续发（接收端拼接），末尾 EndOfOptions(0x0) 终止。
+/// 数据是 announce URL 的 path+query（passkey 在 query 里）——只进
+/// UDP 包发给 tracker 本身，不落盘、不进日志。
+fn bep41_url_data_options(path_query: &str) -> Vec<u8> {
+    let data = path_query.as_bytes();
+    let mut out = Vec::with_capacity(data.len() + data.len() / 255 * 2 + 3);
+    for chunk in data.chunks(255) {
+        out.push(0x2);
+        out.push(chunk.len() as u8);
+        out.extend_from_slice(chunk);
+    }
+    out.push(0x0); // EndOfOptions
+    out
+}
+/// 给 UDP announce 包（BEP15，98 字节定长 + BEP41 选项区）附 URLData。
+/// 非 announce 包（connect/scrape）、短包、已带选项区的包原样透传，
+/// 不重复附、不乱改定长字段。
+fn udp_announce_with_url_data(packet: &[u8], path_query: &str) -> Vec<u8> {
+    let is_announce = packet.len() == 98
+        && u32::from_be_bytes(packet[8..12].try_into().unwrap()) == 1;
+    if !is_announce || path_query.is_empty() {
+        return packet.to_vec();
+    }
+    let mut out = packet.to_vec();
+    out.extend_from_slice(&bep41_url_data_options(path_query));
+    out
+}
+/// UDP tracker 的 path+query（BEP41 URLData 内容）；无 query 返回 None
+/// （公共 UDP tracker 不附 URLData，省包长也少暴露）。
+fn udp_tracker_path_query(u: &url::Url) -> Option<String> {
+    let q = u.query().filter(|q| !q.is_empty())?;
+    let path = if u.path().is_empty() { "/" } else { u.path() };
+    Some(format!("{path}?{q}"))
+}
+fn udp_relay_registry() -> &'static Mutex<std::collections::HashMap<String, u16>> {
+    static REG: OnceLock<Mutex<std::collections::HashMap<String, u16>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+/// 带 passkey 的 UDP tracker 不能直喂引擎：librqbit UDP announce 不带
+/// BEP41 URLData，query 里的 passkey 被丢、私有站认不出用户。绕法同
+/// HTTP relay：喂引擎回环 UDP 地址，本地 relay 转发时给 announce 包
+/// 附 URLData(path+query)。原地址只存内存注册表，不落盘。
+/// relay 线程随进程存活（每条带凭据 UDP tracker 一条，数量有界）；
+/// 绑定失败回退原地址（旧行为：announce 不带 passkey）。
+fn udp_tracker_relay_url(tracker: &str, u: &url::Url) -> Option<String> {
+    let path_query = udp_tracker_path_query(u)?;
+    {
+        let reg = udp_relay_registry().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(port) = reg.get(tracker) {
+            return Some(format!("udp://127.0.0.1:{port}/announce"));
+        }
+    }
+    let host = u.host_str()?.to_string();
+    let port = u.port().unwrap_or(80);
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
+    let relay_port = sock.local_addr().ok()?.port();
+    {
+        let mut reg = udp_relay_registry().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = reg.get(tracker) {
+            return Some(format!("udp://127.0.0.1:{existing}/announce"));
+        }
+        reg.insert(tracker.to_string(), relay_port);
+    }
+    std::thread::spawn(move || {
+        use std::net::ToSocketAddrs;
+        let upstream = match std::net::UdpSocket::bind("0.0.0.0:0") {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+        let _ = upstream.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut client: Option<std::net::SocketAddr> = None;
+        let mut buf = [0u8; 4096];
+        loop {
+            // 引擎 → tracker：announce 包附 URLData，其余原样
+            if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                client = Some(from);
+                if let Ok(mut addrs) = (host.as_str(), port).to_socket_addrs() {
+                    if let Some(addr) = addrs.next() {
+                        let packet = udp_announce_with_url_data(&buf[..n], &path_query);
+                        let _ = upstream.send_to(&packet, addr);
+                    }
+                }
+            }
+            // tracker → 引擎：原样回最近的引擎地址
+            if let Ok((n, _)) = upstream.recv_from(&mut buf) {
+                if let Some(c) = client {
+                    let _ = sock.send_to(&buf[..n], c);
+                }
+            }
+        }
+    });
+    Some(format!("udp://127.0.0.1:{relay_port}/announce"))
+}
+/// 喂引擎的 tracker 地址：http/https 带查询串 → HTTP relay；udp 带
+/// 查询串（passkey）→ UDP relay 附 BEP41 URLData；其余原样。
 fn engine_tracker_url(tracker: &str) -> String {
     let t = tracker.trim();
     let Ok(u) = url::Url::parse(t) else { return t.to_string() };
+    if u.scheme() == "udp" {
+        if let Some(relay) = udp_tracker_relay_url(t, &u) {
+            return relay;
+        }
+        return t.to_string();
+    }
     if !matches!(u.scheme(), "http" | "https")
         || u.query().map(|q| q.is_empty()).unwrap_or(true) {
         return t.to_string();
@@ -9226,6 +9965,44 @@ fn tracker_relay_target(original: &str, incoming_query: &str) -> Option<String> 
     u.set_query(if merged.is_empty() { None } else { Some(&merged) });
     Some(u.to_string())
 }
+/// BEP31 tracker 失败重试指示：failure 响应里的 "retry in"，
+/// 整数=分钟数、字符串 "never"=别再试。封顶 24 小时防坏 tracker
+/// 回天文数字把种子锁死；never 同样只冷却 24 小时（会话级禁用+
+/// 到期自动恢复，不永久写死进种子）。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum TrackerRetry { AfterSecs(u64), Never }
+fn parse_tracker_retry_in(data: &[u8]) -> Option<TrackerRetry> {
+    let mut pos = 0;
+    let root = bencode_parse(data, &mut pos, 0)?;
+    match root.get("retry in")? {
+        BVal::Int(n) if *n > 0 => Some(TrackerRetry::AfterSecs(
+            (*n as u64).saturating_mul(60).min(24 * 3600))),
+        BVal::Bytes(b) if b == b"never" => Some(TrackerRetry::Never),
+        _ => None,
+    }
+}
+fn tracker_retry_cooldown_secs(retry: TrackerRetry) -> u64 {
+    match retry {
+        TrackerRetry::AfterSecs(secs) => secs.min(24 * 3600),
+        TrackerRetry::Never => 24 * 3600,
+    }
+}
+/// relay 冷却表：key=relay id（随机串，不含 passkey），value=冷却截止
+/// unix 秒。只在内存，passkey 本体不落盘、不进日志。
+fn tracker_cooldown_registry() -> &'static Mutex<std::collections::HashMap<String, u64>> {
+    static REG: OnceLock<Mutex<std::collections::HashMap<String, u64>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+fn tracker_cooldown_remaining(id: &str, now: u64) -> u64 {
+    tracker_cooldown_registry().lock().unwrap_or_else(|e| e.into_inner())
+        .get(id).map(|until| until.saturating_sub(now)).unwrap_or(0)
+}
+fn tracker_note_retry_in(id: &str, data: &[u8], now: u64) -> Option<u64> {
+    let secs = tracker_retry_cooldown_secs(parse_tracker_retry_in(data)?);
+    tracker_cooldown_registry().lock().unwrap_or_else(|e| e.into_inner())
+        .insert(id.to_string(), now + secs);
+    Some(secs)
+}
 fn tracker_failure_body(reason: &str) -> Vec<u8> {
     format!("d14:failure reason{}:{}e", reason.len(), reason).into_bytes()
 }
@@ -9239,6 +10016,17 @@ fn handle_tracker_relay(req: tiny_http::Request, id: &str, incoming_query: &str)
             tracker_failure_body("unknown relay id")).with_status_code(404));
         return;
     };
+    // BEP31 冷却期内不转发 announce（不计失败、不锤 tracker），
+    // 回 failure reason + retry in 剩余分钟，引擎按自己的节奏再来
+    let remaining = tracker_cooldown_remaining(id, now_unix());
+    if remaining > 0 {
+        let mins = (remaining + 59) / 60;
+        let body = format!("d14:failure reason{}:tracker cooling down (BEP31)8:retry ini{}ee",
+            "tracker cooling down (BEP31)".len(), mins);
+        let _ = req.respond(tiny_http::Response::from_data(body.into_bytes())
+            .with_status_code(200));
+        return;
+    }
     let Some(target) = tracker_relay_target(&original, incoming_query) else {
         let _ = req.respond(tiny_http::Response::from_data(
             tracker_failure_body("bad tracker url")).with_status_code(502));
@@ -9255,17 +10043,17 @@ fn handle_tracker_relay(req: tiny_http::Request, id: &str, incoming_query: &str)
                 .and_then(|v| v.to_str().ok()).map(|s| s.to_string());
             let encodings = content_encodings(resp.headers());
             let raw = resp.into_body().into_reader();
-            let mut reader: Box<dyn Read> = match decodable_encoding(&encodings) {
-                Some("gzip") => Box::new(flate2::read::GzDecoder::new(raw)),
-                Some(_) => Box::new(flate2::read::ZlibDecoder::new(raw)),
-                None => Box::new(raw),
-            };
+            // relay 原样回引擎：能解的编码解开回明文 bencode，解不了原样透传
+            let mut reader: Box<dyn Read + Send> =
+                decode_reader(decodable_encoding(&encodings), raw);
             let mut data = Vec::new();
             if reader.by_ref().take(1024 * 1024).read_to_end(&mut data).is_err() {
                 let _ = req.respond(tiny_http::Response::from_data(
                     tracker_failure_body("tracker response read failed")).with_status_code(502));
                 return;
             }
+            // BEP31：tracker 明说多久后再试就记冷却，后续 announce 先拦
+            let _ = tracker_note_retry_in(id, &data, now_unix());
             let mut out = tiny_http::Response::from_data(data).with_status_code(status);
             if let Some(ct) = content_type {
                 if let Ok(h) = tiny_http::Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()) {
@@ -9452,10 +10240,10 @@ fn scrape_trackers(private: bool, metadata_known: bool,
                    own: &[String], global: &[String]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    let sources: &[&[String]] = if private || !metadata_known {
-        &[own]
-    } else {
+    let sources: &[&[String]] = if private_gate(private, metadata_known).global_trackers {
         &[own, global]
+    } else {
+        &[own]
     };
     for list in sources {
         for t in *list {
@@ -9519,54 +10307,62 @@ fn parse_http_scrape(data: &[u8], info_hash: &[u8; 20]) -> Option<(u64, u64, u64
     let get = |k: &str| entry.get(k).and_then(|v| v.as_int()).unwrap_or(0).max(0) as u64;
     Some((get("complete"), get("incomplete"), get("downloaded")))
 }
-fn http_scrape(announce: &str, info_hash: &[u8; 20]) -> Result<(u64, u64, u64), String> {
+/// scrape 失败：msg 只进内部判定不展示；retry_after_secs 是 BEP31
+/// "retry in" 换算的冷却（有则与本地退避取大，不短于 tracker 要求）。
+struct ScrapeFailure { retry_after_secs: Option<u64> }
+fn scrape_fail(retry_after_secs: Option<u64>) -> ScrapeFailure {
+    ScrapeFailure { retry_after_secs }
+}
+fn http_scrape(announce: &str, info_hash: &[u8; 20]) -> Result<(u64, u64, u64), ScrapeFailure> {
     let url = scrape_url_for(announce, info_hash)
-        .ok_or_else(|| "tracker 地址派生不了 scrape".to_string())?;
-    let ag = agent_timed_for_url(5, 8, &url).map_err(|e| friendly_http_error(&e))?;
+        .ok_or_else(|| scrape_fail(None))?;
+    let ag = agent_timed_for_url(5, 8, &url).map_err(|_| scrape_fail(None))?;
     let resp = ag.get(&url).header("User-Agent", ua_preset("blankdown").as_str())
         .header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY).call()
-        .map_err(|e| friendly_http_error(&e))?;
+        .map_err(|_| scrape_fail(None))?;
     if resp.status().as_u16() >= 400 {
-        return Err(format!("scrape 返回 {}", resp.status().as_u16()));
+        // 429/503 的 Retry-After 同样作冷却下限
+        return Err(scrape_fail(retry_after_secs(resp.headers())));
     }
     let encodings = content_encodings(resp.headers());
     let raw = resp.into_body().into_reader();
-    let mut reader: Box<dyn Read> = match decodable_encoding(&encodings) {
-        Some("gzip") => Box::new(flate2::read::GzDecoder::new(raw)),
-        Some(_) => Box::new(flate2::read::ZlibDecoder::new(raw)),
-        None if encodings.is_empty() => Box::new(raw),
-        None => return Err(format!("scrape 响应编码 {} 解不了", encodings.join(","))),
+    let mut reader: Box<dyn Read + Send> = match decodable_encoding(&encodings) {
+        Some(enc) => decode_reader(Some(enc), raw),
+        None if encodings.is_empty() => decode_reader(None, raw),
+        None => return Err(scrape_fail(None)),
     };
     let mut data = Vec::new();
     reader.by_ref().take(256 * 1024).read_to_end(&mut data)
-        .map_err(|e| e.to_string())?;
-    parse_http_scrape(&data, info_hash).ok_or_else(|| "scrape 响应解析不了".to_string())
+        .map_err(|_| scrape_fail(None))?;
+    // BEP31：failure 响应带 retry in 时把冷却带回 scrape_health
+    parse_http_scrape(&data, info_hash).ok_or_else(|| scrape_fail(
+        parse_tracker_retry_in(&data).map(tracker_retry_cooldown_secs)))
 }
 /// UDP scrape（BEP 15）：connect 后 action=2，响应每种子 12 字节
 /// （complete/downloaded/incomplete 三个 u32）。校验 action+transaction_id。
-fn udp_scrape(announce: &str, info_hash: &[u8; 20]) -> Result<(u64, u64, u64), String> {
+fn udp_scrape(announce: &str, info_hash: &[u8; 20]) -> Result<(u64, u64, u64), ScrapeFailure> {
     use std::net::ToSocketAddrs;
-    let u = url::Url::parse(announce).map_err(|_| "tracker 地址不对".to_string())?;
-    let host = u.host_str().ok_or("tracker 没主机名")?;
+    let u = url::Url::parse(announce).map_err(|_| scrape_fail(None))?;
+    let host = u.host_str().ok_or_else(|| scrape_fail(None))?;
     let port = u.port().unwrap_or(80);
     let addr = (host, port).to_socket_addrs()
-        .map_err(|e| e.to_string())?.next()
-        .ok_or("tracker 域名解析不到")?;
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+        .map_err(|_| scrape_fail(None))?.next()
+        .ok_or_else(|| scrape_fail(None))?;
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|_| scrape_fail(None))?;
     sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
     sock.set_write_timeout(Some(Duration::from_secs(5))).ok();
-    sock.connect(addr).map_err(|e| e.to_string())?;
+    sock.connect(addr).map_err(|_| scrape_fail(None))?;
     let txn: u32 = (now_unix() as u32) ^ (std::process::id() << 8) ^ (info_hash[0] as u32);
     let mut connect = Vec::with_capacity(16);
     connect.extend_from_slice(&0x0000_0417_2710_1980u64.to_be_bytes());
     connect.extend_from_slice(&0u32.to_be_bytes()); // action=connect
     connect.extend_from_slice(&txn.to_be_bytes());
-    sock.send(&connect).map_err(|e| e.to_string())?;
+    sock.send(&connect).map_err(|_| scrape_fail(None))?;
     let mut buf = [0u8; 2048];
-    let n = sock.recv(&mut buf).map_err(|e| e.to_string())?;
+    let n = sock.recv(&mut buf).map_err(|_| scrape_fail(None))?;
     if n < 16 || u32::from_be_bytes(buf[0..4].try_into().unwrap()) != 0
         || u32::from_be_bytes(buf[4..8].try_into().unwrap()) != txn {
-        return Err("UDP tracker connect 响应不对".into());
+        return Err(scrape_fail(None));
     }
     let conn_id = &buf[8..16];
     let mut scrape = Vec::with_capacity(36);
@@ -9574,25 +10370,25 @@ fn udp_scrape(announce: &str, info_hash: &[u8; 20]) -> Result<(u64, u64, u64), S
     scrape.extend_from_slice(&2u32.to_be_bytes()); // action=scrape
     scrape.extend_from_slice(&txn.to_be_bytes());
     scrape.extend_from_slice(info_hash);
-    sock.send(&scrape).map_err(|e| e.to_string())?;
-    let n = sock.recv(&mut buf).map_err(|e| e.to_string())?;
+    sock.send(&scrape).map_err(|_| scrape_fail(None))?;
+    let n = sock.recv(&mut buf).map_err(|_| scrape_fail(None))?;
     if n < 20 || u32::from_be_bytes(buf[0..4].try_into().unwrap()) != 2
         || u32::from_be_bytes(buf[4..8].try_into().unwrap()) != txn {
-        return Err("UDP tracker scrape 响应不对".into());
+        return Err(scrape_fail(None));
     }
     let complete = u32::from_be_bytes(buf[8..12].try_into().unwrap()) as u64;
     let downloaded = u32::from_be_bytes(buf[12..16].try_into().unwrap()) as u64;
     let incomplete = u32::from_be_bytes(buf[16..20].try_into().unwrap()) as u64;
     Ok((complete, incomplete, downloaded))
 }
-fn scrape_one(tracker: &str, info_hash: &[u8; 20]) -> Result<(u64, u64, u64), String> {
+fn scrape_one(tracker: &str, info_hash: &[u8; 20]) -> Result<(u64, u64, u64), ScrapeFailure> {
     let lower = tracker.to_ascii_lowercase();
     if lower.starts_with("udp://") {
         udp_scrape(tracker, info_hash)
     } else if lower.starts_with("http://") || lower.starts_with("https://") {
         http_scrape(tracker, info_hash)
     } else {
-        Err("不支持的 tracker 协议".into())
+        Err(scrape_fail(None))
     }
 }
 #[derive(Clone, Default)]
@@ -9627,23 +10423,30 @@ fn scrape_health(info_hash: [u8; 20], trackers: Vec<String>) -> serde_json::Valu
             e.in_flight = true;
             let key2 = key.clone();
             std::thread::spawn(move || {
-                let (tx, rx) = std::sync::mpsc::channel::<(u64, u64, u64)>();
+                let (tx, rx) = std::sync::mpsc::channel::<Result<(u64, u64, u64), Option<u64>>>();
                 for t in &trackers {
                     let tx = tx.clone();
                     let t = t.clone();
                     std::thread::spawn(move || {
-                        if let Ok(r) = scrape_one(&t, &info_hash) {
-                            let _ = tx.send(r);
-                        }
+                        let _ = tx.send(scrape_one(&t, &info_hash)
+                            .map_err(|e| e.retry_after_secs));
                     });
                 }
                 drop(tx);
                 let (mut complete, mut incomplete, mut downloaded, mut ok) = (0u64, 0u64, 0u64, 0usize);
-                for (c, i, d) in rx {
-                    complete = complete.max(c);
-                    incomplete = incomplete.max(i);
-                    downloaded = downloaded.max(d);
-                    ok += 1;
+                let mut retry_floor = 0u64;
+                for r in rx {
+                    match r {
+                        Ok((c, i, d)) => {
+                            complete = complete.max(c);
+                            incomplete = incomplete.max(i);
+                            downloaded = downloaded.max(d);
+                            ok += 1;
+                        }
+                        // BEP31 retry in / Retry-After：冷却下限取最大
+                        Err(Some(secs)) => retry_floor = retry_floor.max(secs),
+                        Err(None) => {}
+                    }
                 }
                 let now = now_unix();
                 let mut cache = scrape_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -9660,7 +10463,9 @@ fn scrape_health(info_hash: [u8; 20], trackers: Vec<String>) -> serde_json::Valu
                     } else {
                         e.failures = e.failures.saturating_add(1);
                         let seed = u64::from_le_bytes(info_hash[..8].try_into().unwrap());
-                        e.next_retry_at = now + tracker_backoff_secs(e.failures, seed);
+                        // 本地退避与 tracker 要求的冷却取大，不抢跑
+                        e.next_retry_at = now + tracker_backoff_secs(e.failures, seed)
+                            .max(retry_floor);
                     }
                 }
             });
@@ -9774,33 +10579,47 @@ fn apply_guard(metered: bool, battery_percent: u64, charging: bool) -> serde_jso
     }
     serde_json::json!({"ok": true, "action": format!("{action:?}"), "paused": paused, "resumed": resumed})
 }
-fn proxy_test() -> serde_json::Value {
+/// proxy_test 探活对象（A10 契约）：请求体带 proxy_url 字段（含空串）
+/// 测输入框当前值——空串=测直连、非空=测这个代理，一次性不落盘；
+/// 字段缺失（或 null）才测已保存值（手动优先、留空读系统环境代理）。
+/// 返回 (代理地址, 来源)；地址为空表示直连。
+fn proxy_test_target(body: &serde_json::Value, saved: &str) -> (String, &'static str) {
+    match body.get("proxy_url") {
+        Some(serde_json::Value::String(v)) => {
+            let v = v.trim().to_string();
+            if v.is_empty() { (String::new(), "direct") } else { (v, "input") }
+        }
+        _ => effective_proxy(saved),
+    }
+}
+fn proxy_test(body: &serde_json::Value) -> serde_json::Value {
     let settings = current_settings();
-    let (effective, source) = effective_proxy(&settings.proxy_url);
-    if effective.is_empty() {
-        return serde_json::json!({"ok": true, "source": source, "message": "当前直连（没设代理）。"});
-    }
-    if let Err(e) = parse_proxy_url(&effective) {
-        return serde_json::json!({"ok": false, "source": source, "error": e});
-    }
+    let (effective, source) = proxy_test_target(body, &settings.proxy_url);
     let started = Instant::now();
-    // 验活：经代理 HEAD 一个稳定小目标（只验连通，不带用户数据）
-    match agent_timed_for_url(5, 8, "https://example.com/") {
+    let ms = |started: Instant| started.elapsed().as_millis() as u64;
+    if let Err(e) = parse_proxy_url(&effective) {
+        return serde_json::json!({"ok": false, "source": source, "error": e, "ms": ms(started)});
+    }
+    // 验活：经指定代理（或直连）HEAD 一个稳定小目标，只验连通不带用户数据；
+    // 耗时字段统一 ms（安卓侧按此读）。
+    match agent_timed_with_proxy(5, 8, &effective, 10) {
         Ok(ag) => match ag.head("https://example.com/").call() {
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 if status == 407 {
-                    serde_json::json!({"ok": false, "source": source,
-                        "error": "代理要求认证（407），检查代理用户名密码。"})
+                    serde_json::json!({"ok": false, "source": source, "status": status,
+                        "error": "代理要求认证（407），检查代理用户名密码。", "ms": ms(started)})
                 } else {
                     serde_json::json!({"ok": true, "source": source, "status": status,
-                        "ms": started.elapsed().as_millis() as u64})
+                        "message": if effective.is_empty() { "直连正常。" } else { "代理连通。" },
+                        "ms": ms(started)})
                 }
             }
             Err(e) => serde_json::json!({"ok": false, "source": source,
-                "error": friendly_http_error(&e)}),
+                "error": friendly_http_error(&e), "ms": ms(started)}),
         },
-        Err(e) => serde_json::json!({"ok": false, "source": source, "error": friendly_http_error(&e)}),
+        Err(e) => serde_json::json!({"ok": false, "source": source,
+            "error": friendly_http_error(&e), "ms": ms(started)}),
     }
 }
 fn speed_test(url: &str, budget_mb: u64) -> Result<serde_json::Value, String> {
@@ -10019,7 +10838,7 @@ fn migrate_dir_execute(new_dir: &str) -> Result<serde_json::Value, String> {
         let from = PathBuf::from(item["from"].as_str().unwrap_or(""));
         let to = PathBuf::from(item["to"].as_str().unwrap_or(""));
         journal_append("migrate_prepare", item["id"].as_u64().unwrap_or(0), &to.to_string_lossy());
-        match copy_deliver(&from, &to, false) {
+        match copy_deliver(item["id"].as_u64().unwrap_or(0), &from, &to, false) {
             Ok(_) => {
                 if let Some(entry) = find_task(item["id"].as_u64().unwrap_or(0)) {
                     match &entry.kind {
@@ -10271,7 +11090,8 @@ fn handle_request_inner(mut req: tiny_http::Request) {
                     if !bad.is_empty() {
                         err = Some(format!("Tracker 有 {} 行格式不对，没保存：{}", bad.len(), bad.join("；")));
                     } else {
-                        s.bt_user_trackers = ok_lines.join("\n");
+                        // 扣订阅层再落手填层，防合并列表污染分层（A6）
+                        apply_legacy_bt_trackers(&mut s, &ok_lines);
                     }
                 }
                 if let Some(v) = body["bt_user_trackers"].as_str() {
@@ -10287,7 +11107,6 @@ fn handle_request_inner(mut req: tiny_http::Request) {
                 if let Some(v) = body["tz_offset_mins"].as_i64() { s.tz_offset_mins = v; }
                 if let Some(v) = body["adaptive_shadow"].as_bool() { s.adaptive_shadow = v; }
                 if let Some(v) = body["domain_stats_enabled"].as_bool() { s.domain_stats_enabled = v; }
-                if let Some(v) = body["integrity_patrol_mode"].as_u64() { s.integrity_patrol_mode = v; }
                 if let Some(v) = body["auto_unzip_default"].as_bool() { s.auto_unzip_default = v; }
                 if let Some(v) = body["guard_metered_pause"].as_bool() { s.guard_metered_pause = v; }
                 if let Some(v) = body["guard_seed_on_metered"].as_bool() { s.guard_seed_on_metered = v; }
@@ -10295,7 +11114,6 @@ fn handle_request_inner(mut req: tiny_http::Request) {
                     s.templates = arr.iter().filter_map(|t| serde_json::from_value::<TaskTemplate>(t.clone()).ok()).collect();
                 }
                 if let Some(v) = body["segment_mode"].as_str() { s.segment_mode = v.to_string(); }
-                if let Some(v) = body["ua_speed_test"].as_bool() { s.ua_speed_test = v; }
                 if let Some(v) = body["threads_auto"].as_bool() { s.threads_auto = v; }
                 if let Some(v) = body["fixed_segments"].as_u64() { s.fixed_segments = v as usize; }
                 if let Some(v) = body["low_battery_percent"].as_u64() { s.low_battery_percent = v; }
@@ -10444,7 +11262,9 @@ fn handle_request_inner(mut req: tiny_http::Request) {
                 body["charging"].as_bool().unwrap_or(false))));
         }
         ("POST", "/api/proxy/test") => {
-            let _ = req.respond(json_response(proxy_test()));
+            // 读请求体 proxy_url 测输入框值（空串=直连、缺失=已保存值），不落盘
+            let body = read_body(&mut req);
+            let _ = req.respond(json_response(proxy_test(&body)));
         }
         ("POST", "/api/speed-test") => {
             let body = read_body(&mut req);
@@ -10552,7 +11372,8 @@ fn handle_request_inner(mut req: tiny_http::Request) {
             if method == "POST" && parts.len() == 5 && parts[1] == "api" && parts[2] == "task" {
                 if let Ok(id) = parts[3].parse::<u64>() {
                     let mut ok = true;
-                    match parts[4] {
+                    // note/note-tags 两条都认（A5，安卓现发 note）
+                    match canonical_task_action(parts[4]) {
                         "pause" => pause_task(id),
                         "resume" => resume_task(id),
                         "delete" => {
@@ -10595,7 +11416,7 @@ fn handle_request_inner(mut req: tiny_http::Request) {
                         }
                         "locate-part" | "locate-done" | "replace-url" | "note-tags" | "boost" | "unzip" => {
                             let body = read_body(&mut req);
-                            let r = match parts[4] {
+                            let r = match canonical_task_action(parts[4]) {
                                 "locate-part" => locate_part(id, body["path"].as_str().unwrap_or("")),
                                 "locate-done" => locate_done(id, body["path"].as_str().unwrap_or("")),
                                 "replace-url" => replace_url(id, body["url"].as_str().unwrap_or("")),
@@ -10882,10 +11703,17 @@ mod tests {
     fn file_exists_three_modes() {
         let dir = temp_dir("file-exists");
         std::fs::write(dir.join("a.zip"), b"old").unwrap();
-        // skip：返回已有文件
-        match resolve_target(&dir, "a.zip", "https://example.com/a.zip", None, "skip") {
+        // skip 且大小确切一致（3 字节）：返回已有文件
+        match resolve_target(&dir, "a.zip", "https://example.com/a.zip", Some(3), "skip") {
             Target::Skip(p) => assert_eq!(p, dir.join("a.zip")),
             Target::Path(_) => panic!("skip 应返回 Skip"),
+        }
+        // A1：总大小未知（None/0）不许 skip，改名下，绝不凭同名丢新文件
+        for total in [None, Some(0)] {
+            match resolve_target(&dir, "a.zip", "https://example.com/a.zip", total, "skip") {
+                Target::Path(p) => assert_ne!(p, dir.join("a.zip")),
+                Target::Skip(_) => panic!("总大小未知不许 skip"),
+            }
         }
         // overwrite：原名
         match resolve_target(&dir, "a.zip", "https://example.com/a.zip", None, "overwrite") {
@@ -11357,10 +12185,192 @@ mod tests {
         let part = dir.join("b.zip.part.1");
         std::fs::write(&part, b"new").unwrap();
         std::fs::write(dir.join("b.zip"), b"old").unwrap();
-        let actual = finalize_part(&part, &dir.join("b.zip"), "https://example.com/b.zip", Some(3), "rename").unwrap();
+        let actual = finalize_part(1, &part, &dir.join("b.zip"), "https://example.com/b.zip", Some(3), "rename").unwrap();
         assert_ne!(actual, dir.join("b.zip"));
         assert_eq!(std::fs::read(dir.join("b.zip")).unwrap(), b"old");
         assert_eq!(std::fs::read(&actual).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a1_skip_compare_total_uses_part_len() {
+        let dir = temp_dir("a1-skip");
+        let part = dir.join("f.zip.part.7");
+        std::fs::write(&part, b"1234567").unwrap();
+        // 已知总长用总长；未知用 part 实际长度比已有文件
+        assert_eq!(skip_compare_total(99, &part), Some(99));
+        assert_eq!(skip_compare_total(0, &part), Some(7));
+        // part 不在/为空：没有证据，不许 skip
+        assert_eq!(skip_compare_total(0, &dir.join("nope.part")), None);
+        std::fs::write(dir.join("empty.part"), b"").unwrap();
+        assert_eq!(skip_compare_total(0, &dir.join("empty.part")), None);
+        // 完成时同名旧文件与 part 等长才 skip，不等长改名交付新副本
+        std::fs::write(dir.join("f.zip"), b"oldold!").unwrap();
+        match resolve_target(&dir, "f.zip", "https://example.com/f.zip",
+            skip_compare_total(0, &part), "skip") {
+            Target::Skip(_) => {}
+            Target::Path(_) => panic!("等长应 skip"),
+        }
+        std::fs::write(dir.join("g.zip"), b"short").unwrap();
+        match resolve_target(&dir, "g.zip", "https://example.com/g.zip",
+            skip_compare_total(0, &part), "skip") {
+            Target::Path(p) => assert_ne!(p, dir.join("g.zip")),
+            Target::Skip(_) => panic!("不等长不许 skip（会删新 part）"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a2_deliver_tmp_name_unique_per_task() {
+        // 同秒连取也不重名，且带任务 id 可辨认
+        let a = deliver_tmp_name(42);
+        let b = deliver_tmp_name(42);
+        let c = deliver_tmp_name(43);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert!(a.contains("-42-") && c.contains("-43-"));
+        // 两任务同目录交付互不踩踏、无临时残留
+        let dir = temp_dir("a2-deliver");
+        let p1 = dir.join("x.part.1"); std::fs::write(&p1, b"one").unwrap();
+        let p2 = dir.join("y.part.2"); std::fs::write(&p2, b"two!").unwrap();
+        copy_deliver(1, &p1, &dir.join("x.bin"), false).unwrap();
+        copy_deliver(2, &p2, &dir.join("y.bin"), false).unwrap();
+        assert_eq!(std::fs::read(dir.join("x.bin")).unwrap(), b"one");
+        assert_eq!(std::fs::read(dir.join("y.bin")).unwrap(), b"two!");
+        assert!(!std::fs::read_dir(&dir).unwrap()
+            .any(|e| e.unwrap().file_name().to_string_lossy().contains("liubai-deliver")));
+        // 非 overwrite 目标已存在：报错且旧文件原样、新 part 保留
+        let p3 = dir.join("z.part.3"); std::fs::write(&p3, b"new").unwrap();
+        assert!(copy_deliver(3, &p3, &dir.join("x.bin"), false).is_err());
+        assert_eq!(std::fs::read(dir.join("x.bin")).unwrap(), b"one");
+        assert!(p3.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a3_load_json_with_bak_recovers() {
+        let dir = temp_dir("a3-bak");
+        let path = dir.join("liubai-tasks.json");
+        // 主文件损坏、.bak 完好：从 .bak 恢复（旧版直接空表）
+        std::fs::write(&path, b"{broken").unwrap();
+        std::fs::write(dir.join("liubai-tasks.json.bak"), b"{\"tasks\":[1]}").unwrap();
+        match load_json_with_bak(&path) {
+            JsonLoad::Bak(v) => assert_eq!(v["tasks"][0], 1),
+            _ => panic!("应从 .bak 恢复"),
+        }
+        // 主文件完好：用主文件，不看 .bak
+        std::fs::write(&path, b"{\"tasks\":[2]}").unwrap();
+        match load_json_with_bak(&path) {
+            JsonLoad::Main(v) => assert_eq!(v["tasks"][0], 2),
+            _ => panic!("应读主文件"),
+        }
+        // 主文件为空（崩溃窗口）也回落 .bak
+        std::fs::write(&path, b"").unwrap();
+        assert!(matches!(load_json_with_bak(&path), JsonLoad::Bak(_)));
+        // 两边都坏：Corrupt（调用方隔离+空表）；都不存在：Missing
+        std::fs::write(dir.join("liubai-tasks.json.bak"), b"nope").unwrap();
+        assert!(matches!(load_json_with_bak(&path), JsonLoad::Corrupt));
+        assert!(matches!(load_json_with_bak(&dir.join("none.json")), JsonLoad::Missing));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a4_redirect_strips_sensitive_headers_cross_host() {
+        let headers = vec![
+            ("Authorization".to_string(), "Bearer x".to_string()),
+            ("Cookie".to_string(), "session=abc".to_string()),
+            ("X-Api-Key".to_string(), "k".to_string()),
+            ("Referer".to_string(), "https://a.example.com/".to_string()),
+            ("Accept-Language".to_string(), "zh".to_string()),
+        ];
+        // 同 host（含尾点/大小写差异）：全保留
+        let same = filter_headers_for_hop(&headers,
+            "https://a.example.com/f.zip", "https://A.example.com./cdn/f.zip");
+        assert_eq!(same.len(), headers.len());
+        // 跨 host：凭据全剥，非凭据保留
+        let cross = filter_headers_for_hop(&headers,
+            "https://a.example.com/f.zip", "https://cdn.other.net/f.zip");
+        let names: Vec<&str> = cross.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["Referer", "Accept-Language"]);
+        // https→http 同 host 降级也剥
+        let down = filter_headers_for_hop(&headers,
+            "https://a.example.com/f.zip", "http://a.example.com/f.zip");
+        assert!(!down.iter().any(|(k, _)| k == "Cookie"));
+        // 跳回原 host 不恢复已剥的凭据（状态化过滤）
+        let back = filter_headers_for_hop(&cross,
+            "https://cdn.other.net/f.zip", "https://a.example.com/f.zip");
+        assert!(!back.iter().any(|(k, _)| is_sensitive_header(k)));
+    }
+
+    #[test]
+    fn note_route_contract() {
+        // A5 契约：安卓 CoreApi 现发 note，核心 note-tags 也保留，两条都通
+        assert_eq!(canonical_task_action("note"), "note-tags");
+        assert_eq!(canonical_task_action("note-tags"), "note-tags");
+        assert_eq!(canonical_task_action("pause"), "pause");
+    }
+
+    #[test]
+    fn a6_legacy_trackers_do_not_pollute_user_layer() {
+        let mut s = Settings::default();
+        s.bt_subscription_trackers = "udp://sub1:1337\nudp://sub2:1337".into();
+        s.bt_user_trackers = "udp://mine:1337".into();
+        s.normalize();
+        let effective = s.bt_trackers.clone();
+        // 界面把合并列表原样发回：手填层不变，订阅层不进手填层
+        let lines: Vec<String> = effective.lines().map(|l| l.to_string()).collect();
+        apply_legacy_bt_trackers(&mut s, &lines);
+        assert_eq!(s.bt_user_trackers, "udp://mine:1337");
+        // 界面在合并列表上加一行：新行进手填层，订阅行仍不进
+        let mut lines2 = lines.clone();
+        lines2.push("udp://added:1337".into());
+        apply_legacy_bt_trackers(&mut s, &lines2);
+        assert_eq!(s.bt_user_trackers, "udp://mine:1337\nudp://added:1337");
+        // 界面删掉手填行：真删；订阅层原样
+        apply_legacy_bt_trackers(&mut s, &["udp://sub1:1337".to_string()]);
+        assert_eq!(s.bt_user_trackers, "");
+        assert!(s.bt_subscription_trackers.contains("sub1"));
+    }
+
+    #[test]
+    fn a13_deleted_fake_switches_stripped_from_old_settings() {
+        // 旧设置文件带假开关字段：能读（serde 兼容），normalize 后清掉，
+        // 再序列化不再出现；功能本体（智能测速判定）不受影响
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"ua_speed_test":true,"integrity_patrol_mode":2,"threads":4}"#).unwrap();
+        let mut s = settings_from_value(&v);
+        s.normalize();
+        let out = serde_json::to_value(&s).unwrap();
+        assert!(out.get("ua_speed_test").is_none());
+        assert!(out.get("integrity_patrol_mode").is_none());
+        assert_eq!(out["threads"], 4);
+    }
+
+    #[test]
+    fn b8_dup_blocks_paused_and_verifies_done_files() {
+        // Paused 纳入拦截（回传已有 id 给继续出口），Error 放行重下
+        assert!(dup_blocks(TaskState::Paused, false));
+        assert!(dup_blocks(TaskState::Downloading, false));
+        assert!(!dup_blocks(TaskState::Error, false));
+        assert!(dup_blocks(TaskState::Done, true));
+        assert!(!dup_blocks(TaskState::Done, false));
+        let dir = temp_dir("b8-dup");
+        // 直链 Done 比大小：截断/同名空文件不算下过
+        let f = dir.join("a.zip");
+        std::fs::write(&f, b"12345").unwrap();
+        assert!(http_done_file_ok(Some(&f), 5));
+        assert!(!http_done_file_ok(Some(&f), 999));
+        assert!(http_done_file_ok(Some(&f), 0)); // 总长未知只验存在
+        assert!(!http_done_file_ok(Some(&dir.join("gone.zip")), 5));
+        assert!(!http_done_file_ok(None, 5));
+        // 种子 Done 验 path 存在：目录/文件都行，删了放行
+        let sub = dir.join("movie");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(torrent_done_file_ok(Some(sub.to_str().unwrap())));
+        assert!(torrent_done_file_ok(Some(f.to_str().unwrap())));
+        assert!(!torrent_done_file_ok(Some(dir.join("gone").to_str().unwrap())));
+        assert!(!torrent_done_file_ok(None));
+        assert!(!torrent_done_file_ok(Some("")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12207,7 +13217,7 @@ mod tests {
         assert_eq!(content_encodings(&hm), vec!["gzip".to_string()]);
         assert_eq!(decodable_encoding(&content_encodings(&hm)), Some("gzip"));
         hm.insert("content-encoding", "br".parse().unwrap());
-        assert_eq!(decodable_encoding(&content_encodings(&hm)), None);
+        assert_eq!(decodable_encoding(&content_encodings(&hm)), Some("br")); // B7 纯 Rust brotli
         hm.insert("content-encoding", "zstd".parse().unwrap());
         assert_eq!(decodable_encoding(&content_encodings(&hm)), None);
         hm.insert("content-encoding", "gzip, br".parse().unwrap());
@@ -12326,6 +13336,280 @@ mod tests {
         assert_eq!(meta.announce_tiers[0].len(), 2);
         assert_eq!(meta.announce_tiers[1], vec!["http://c/annc".to_string()]);
         assert_eq!(meta.announce.len(), 3);
+    }
+
+    #[test]
+    fn b1_status_disposition_table() {
+        // 时机问题换新连接重试，不降并发不当限流
+        for st in [408, 421, 425] {
+            assert_eq!(status_disposition(st), StatusDisposition::RetryNewConnection, "{st}");
+            assert_eq!(classify_http_status(st), HttpErrClass::Transient);
+            assert!(!is_permanent_error(&http_status_message(st)), "{st}");
+        }
+        // 429/503 限流退避；Retry-After 秒数与日期形都认
+        assert_eq!(status_disposition(429), StatusDisposition::RateLimited);
+        assert_eq!(status_disposition(503), StatusDisposition::RateLimited);
+        assert_eq!(parse_retry_after("30", 1000), Some(30));
+        assert!(parse_retry_after("Wed, 21 Oct 2099 07:28:00 GMT", 0).unwrap() > 3600);
+        // 451 法律阻断不重试、永久类、专属 error_code，自动重试不拉起
+        assert_eq!(status_disposition(451), StatusDisposition::LegalBlocked);
+        assert_eq!(classify_http_status(451), HttpErrClass::Permanent);
+        assert_eq!(error_code_for_status(451), "http_451");
+        assert!(is_permanent_error_code("http_451"));
+        assert!(is_permanent_error(&http_status_message(451)));
+        assert!(http_status_message(451).contains("不会自动重试"));
+        // 407 代理认证与 401 目标站登录分开
+        assert_eq!(status_disposition(407), StatusDisposition::ProxyAuth);
+        assert_eq!(error_code_for_status(407), "http_407");
+        assert!(is_permanent_error_code("http_407"));
+        assert!(http_status_message(407).contains("代理"));
+        assert!(friendly_error_text("CONNECT proxy failed: 407").contains("代理"));
+        // 未知码按类别：4xx 终止、5xx 有限重试
+        assert_eq!(status_disposition(499), StatusDisposition::Permanent);
+        assert_eq!(status_disposition(599), StatusDisposition::Transient);
+        // Proxy-Authenticate 方案解析
+        let mut hm = ureq::http::HeaderMap::new();
+        hm.insert("proxy-authenticate", "NTLM, Basic realm=\"x\"".parse().unwrap());
+        assert_eq!(proxy_auth_schemes(&hm), vec!["ntlm".to_string(), "basic".to_string()]);
+    }
+
+    #[test]
+    fn b2_if_range_strong_validator_and_length_reconcile() {
+        // 强 ETag 才进 If-Range；弱/列表/裸串/* 一律不用，落日期退路
+        assert!(is_strong_etag("\"abc\""));
+        for bad in ["W/\"abc\"", "\"a\", \"b\"", "abc", "*", "\"a\"b\""] {
+            assert!(!is_strong_etag(bad), "{bad}");
+            assert!(validator_from_headers(Some(bad), None).is_none(), "{bad}");
+        }
+        let v = validator_from_headers(Some("W/\"abc\""),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT")).unwrap();
+        assert!(!v.is_etag, "弱 ETag 落日期退路");
+        // 日期退路只认可解析 HTTP-date，垃圾串不发 If-Range
+        assert!(validator_from_headers(None, Some("not-a-date")).is_none());
+        assert!(validator_from_headers(None, Some("Wed, 21 Oct 2015 07:28:00 GMT")).is_some());
+        // Content-Length 严格解析：重复相同认、不同拒、非数字拒、TE 并存忽略
+        let mut hm = ureq::http::HeaderMap::new();
+        hm.append("content-length", "100".parse().unwrap());
+        hm.append("content-length", "100".parse().unwrap());
+        assert_eq!(content_length_header(&hm), Ok(Some(100)));
+        hm.append("content-length", "101".parse().unwrap());
+        assert!(content_length_header(&hm).is_err());
+        let mut hm2 = ureq::http::HeaderMap::new();
+        hm2.insert("content-length", "10, 10".parse().unwrap());
+        assert_eq!(content_length_header(&hm2), Ok(Some(10)));
+        hm2.insert("content-length", "10x".parse().unwrap());
+        assert!(content_length_header(&hm2).is_err());
+        hm2.insert("transfer-encoding", "chunked".parse().unwrap());
+        assert_eq!(content_length_header(&hm2), Ok(None), "TE 优先忽略 CL");
+        assert_eq!(content_length_header(&ureq::http::HeaderMap::new()), Ok(None));
+        // 三方对账：没字节以响应为准更新，已有字节总长变=换版
+        assert_eq!(reconcile_total(0, Some(500), 0), LengthReconcile::UpdateTotal(500));
+        assert_eq!(reconcile_total(1000, Some(500), 0), LengthReconcile::UpdateTotal(500));
+        assert_eq!(reconcile_total(1000, Some(500), 10), LengthReconcile::FileChanged(500));
+        assert_eq!(reconcile_total(1000, Some(1000), 10), LengthReconcile::Keep);
+        assert_eq!(reconcile_total(1000, None, 10), LengthReconcile::Keep);
+        // 实际 vs 声明
+        assert_eq!(reconcile_actual(Some(100), 99), ActualLength::Short);
+        assert_eq!(reconcile_actual(Some(100), 100), ActualLength::Exact);
+        assert_eq!(reconcile_actual(Some(100), 101), ActualLength::Over);
+        assert_eq!(reconcile_actual(None, 100), ActualLength::Unknown);
+    }
+
+    #[test]
+    fn b3_slow_drip_relative_and_ewma_split() {
+        assert_eq!(ewma_update(0, 1000), 1000);
+        assert_eq!(ewma_update(1000, 0), 1000);
+        assert_eq!(ewma_update(1000, 2000), 1300);
+        // 慢滴：EWMA 不到中位 1/5、观察满 8 秒、剩余拖尾够长
+        assert!(should_slow_drip(100_000, 1_000_000, 4 * 1024 * 1024, 10.0, 0));
+        assert!(!should_slow_drip(250_000, 1_000_000, 4 * 1024 * 1024, 10.0, 0));
+        assert!(!should_slow_drip(100_000, 1_000_000, 4 * 1024 * 1024, 5.0, 0));
+        assert!(!should_slow_drip(100_000, 100_000, 4 * 1024 * 1024, 10.0, 0),
+            "全员都慢（弱网/限速）不砍");
+        assert!(!should_slow_drip(100_000, 1_000_000, 4 * 1024 * 1024, 10.0, 2));
+        // EWMA 比例拆段：慢段留小份（钳 25%），快段留大份（钳 75%），无数据对半
+        assert_eq!(ewma_split_point(0, 1000, 100, 900), 250);
+        assert_eq!(ewma_split_point(0, 1000, 900, 100), 750);
+        assert_eq!(ewma_split_point(0, 1000, 500, 500), 500);
+        assert_eq!(ewma_split_point(100, 1100, 0, 900), 600);
+        let sp = ewma_split_point(0, 1000, 300, 700);
+        assert!((250..=750).contains(&sp));
+    }
+
+    #[test]
+    fn b4_filename_star_rfc5987() {
+        // 中文名正路 + 语言段非空 + charset 大小写
+        assert_eq!(filename_from_cd(
+            "attachment; filename=\"fallback.txt\"; filename*=UTF-8'zh-CN'%E4%B8%AD%E6%96%87.txt"
+        ).as_deref(), Some("中文.txt"));
+        assert_eq!(decode_rfc5987("utf-8''a+b%20c.txt").as_deref(), Some("a+b c.txt"),
+            "+ 是字面加号");
+        // ISO-8859-1 兜底
+        assert_eq!(decode_rfc5987("ISO-8859-1''caf%E9.txt").as_deref(), Some("café.txt"));
+        // 畸形 filename*（坏 %/坏 UTF-8/未知 charset/空）回退普通 filename
+        for cd in [
+            "attachment; filename=\"ok.txt\"; filename*=UTF-8''%ZZ.txt",
+            "attachment; filename=\"ok.txt\"; filename*=UTF-8''%FF%FE.txt",
+            "attachment; filename=\"ok.txt\"; filename*=GBK''%D6%D0.txt",
+            "attachment; filename=\"ok.txt\"; filename*=UTF-8''",
+        ] {
+            assert_eq!(filename_from_cd(cd).as_deref(), Some("ok.txt"), "{cd}");
+        }
+        // 普通 filename：字面 % 不乱解，整串百分号中文才解
+        assert_eq!(filename_from_cd("attachment; filename=\"100%25.txt\"").as_deref(),
+            Some("100%25.txt"));
+        assert_eq!(filename_from_cd(
+            "attachment; filename=\"%E4%B8%AD%E6%96%87.txt\"").as_deref(), Some("中文.txt"));
+        // 路径穿越净化
+        let n = filename_from_cd("attachment; filename*=UTF-8''..%2F..%2Fevil.txt").unwrap();
+        assert!(!n.contains('/') && !n.contains('\\'), "{n}");
+        // 引号内分号与转义引号
+        assert_eq!(filename_from_cd("attachment; filename=\"a;b.txt\"").as_deref(),
+            Some("a;b.txt"));
+    }
+
+    #[test]
+    fn b5_private_gate_and_magnet_suspect() {
+        // private/未确认：DHT/PEX/全局 tracker 全关；LSD 恒关（引擎无实现）
+        for (priv_, known) in [(true, true), (true, false), (false, false)] {
+            let g = private_gate(priv_, known);
+            assert!(!g.dht && !g.pex && !g.lsd && !g.global_trackers, "{priv_} {known}");
+        }
+        let g = private_gate(false, true);
+        assert!(g.dht && g.pex && g.global_trackers && !g.lsd);
+        // 磁力 tr 带 passkey = 私有嫌疑，元数据前就按 private
+        assert!(magnet_looks_private(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=http%3A%2F%2Ftr.example%2Fannounce%3Fpasskey%3DSECRET"));
+        assert!(!magnet_looks_private(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp%3A%2F%2Ftracker.example%3A6969%2Fannounce"));
+        // scrape 私有只问自带（回归）
+        let own = vec!["https://own/announce?passkey=x".to_string()];
+        let global = vec!["udp://g:6969/announce".to_string()];
+        assert_eq!(scrape_trackers(true, true, &own, &global), own);
+    }
+
+    #[test]
+    fn b6_bep31_retry_in_and_padding() {
+        // retry in 分钟→秒、封顶 24h、never 冷却 24h、无字段 None
+        assert_eq!(parse_tracker_retry_in(b"d14:failure reason2:no8:retry ini30ee"),
+            Some(TrackerRetry::AfterSecs(1800)));
+        assert_eq!(parse_tracker_retry_in(b"d8:retry ini100000ee"),
+            Some(TrackerRetry::AfterSecs(24 * 3600)));
+        assert_eq!(parse_tracker_retry_in(b"d8:retry in5:nevere"),
+            Some(TrackerRetry::Never));
+        assert_eq!(tracker_retry_cooldown_secs(TrackerRetry::Never), 24 * 3600);
+        assert_eq!(parse_tracker_retry_in(b"d14:failure reason2:noe"), None);
+        // 冷却表：记了之后剩余>0，过期归零（key 用随机 id 不含 passkey）
+        let id = format!("test-{}", new_uuid());
+        assert_eq!(tracker_cooldown_remaining(&id, 1000), 0);
+        assert_eq!(tracker_note_retry_in(&id, b"d8:retry ini10ee", 1000), Some(600));
+        assert_eq!(tracker_cooldown_remaining(&id, 1100), 500);
+        assert_eq!(tracker_cooldown_remaining(&id, 2000), 0);
+        // BEP47 padding：attr=p 不进 files/total，padding_bytes 单记
+        let torrent = b"d4:infod5:filesld6:lengthi100e4:pathl5:a.txteed4:attr1:p6:lengthi4096e4:pathl4:.pad4:4096eed6:lengthi200e4:pathl5:b.txteee4:name4:test12:piece lengthi16384e6:pieces20:01234567890123456789ee";
+        let meta = parse_torrent_meta(torrent).unwrap();
+        assert_eq!(meta.files.len(), 2);
+        assert_eq!(meta.total, 300);
+        assert_eq!(meta.padding_bytes, 4096);
+    }
+
+    #[test]
+    fn b6_bep41_url_data_and_udp_relay() {
+        // URLData 编码：类型+长度+数据+EndOfOptions，超 255 分片
+        assert_eq!(bep41_url_data_options("/announce?passkey=x"),
+            [vec![0x2, 19], b"/announce?passkey=x".to_vec(), vec![0x0]].concat());
+        let long = format!("/announce?passkey={}", "a".repeat(300));
+        let opts = bep41_url_data_options(&long);
+        assert_eq!(opts[0], 0x2); assert_eq!(opts[1], 255);
+        assert_eq!(opts[257], 0x2);
+        assert_eq!(*opts.last().unwrap(), 0x0);
+        // announce 包附选项；connect 包/已带选项不附
+        let mut announce = vec![0u8; 98];
+        announce[8..12].copy_from_slice(&1u32.to_be_bytes());
+        let with = udp_announce_with_url_data(&announce, "/announce?passkey=x");
+        assert_eq!(with.len(), 98 + 2 + 19 + 1);
+        assert_eq!(&with[98..100], &[0x2, 19]);
+        let mut connect = vec![0u8; 16];
+        connect[8..12].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(udp_announce_with_url_data(&connect, "/a?passkey=x"), connect);
+        assert_eq!(udp_announce_with_url_data(&with, "/a?passkey=x"), with);
+        // 无 query 的公共 UDP tracker 不走 relay、不附 URLData
+        assert_eq!(engine_tracker_url("udp://tracker.example:6969/announce"),
+            "udp://tracker.example:6969/announce");
+        // 本地假 tracker 集成：relay 转发 announce 带 URLData passkey，
+        // 响应原样回引擎侧；relay 地址本身不带 passkey
+        // 沙箱环境可能禁 UDP（Operation not permitted）：绑定/发送被拒时
+        // 只验编码层，relay 集成留真机；能绑就必须真跑通转发
+        let Ok(fake) = std::net::UdpSocket::bind("127.0.0.1:0") else { return };
+        let fake_port = fake.local_addr().unwrap().port();
+        fake.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            if let Ok((n, from)) = fake.recv_from(&mut buf) {
+                let _ = tx.send(buf[..n].to_vec());
+                let _ = fake.send_to(b"tracker-reply", from);
+            }
+        });
+        let relay = engine_tracker_url(
+            &format!("udp://127.0.0.1:{fake_port}/announce?passkey=SECRET9"));
+        assert!(relay.starts_with("udp://127.0.0.1:"), "{relay}");
+        assert!(!relay.contains("SECRET9"), "relay 地址不带 passkey: {relay}");
+        let relay_addr = relay.trim_start_matches("udp://").trim_end_matches("/announce");
+        let Ok(client) = std::net::UdpSocket::bind("127.0.0.1:0") else { return };
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        if client.send_to(&announce, relay_addr).is_err() { return; }
+        let got = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(got.len(), 98 + 2 + "/announce?passkey=SECRET9".len() + 1);
+        assert!(got.windows(7).any(|w| w == b"SECRET9"), "URLData 带 passkey 到 tracker");
+        let mut buf = [0u8; 64];
+        let (n, _) = client.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"tracker-reply");
+    }
+
+    #[test]
+    fn b7_brotli_decode_and_zstd_unsupported() {
+        assert_eq!(decodable_encoding(&["br".to_string()]), Some("br"));
+        assert_eq!(decodable_encoding(&["zstd".to_string()]), None,
+            "zstd 未引入（C 绑定风险），明确报错不写坏文件");
+        assert_eq!(decodable_encoding(&["gzip".to_string(), "br".to_string()]), None);
+        // 真 br 流解压（python brotli 压缩 "hello blankdown brotli" 的固定样本）
+        let compressed: Vec<u8> = vec![
+            0x8b, 0x0a, 0x80, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x20, 0x62,
+            0x6c, 0x61, 0x6e, 0x6b, 0x64, 0x6f, 0x77, 0x6e, 0x20, 0x62,
+            0x72, 0x6f, 0x74, 0x6c, 0x69, 0x03];
+        let mut out = String::new();
+        decode_reader(Some("br"), std::io::Cursor::new(compressed))
+            .read_to_string(&mut out).unwrap();
+        assert_eq!(out, "hello blankdown brotli");
+        // 坏 br 流以读错误暴露，不干净收尾
+        let mut sink = Vec::new();
+        assert!(decode_reader(Some("br"), std::io::Cursor::new(vec![0xFF; 32]))
+            .read_to_end(&mut sink).is_err());
+    }
+
+    #[test]
+    fn a10_proxy_test_target_contract() {
+        // 带 proxy_url（含空串）测输入框值：空串=真直连（不读环境代理）
+        assert_eq!(proxy_test_target(&serde_json::json!({"proxy_url": ""}),
+            "http://127.0.0.1:7890"), (String::new(), "direct"));
+        assert_eq!(proxy_test_target(
+            &serde_json::json!({"proxy_url": " socks5h://127.0.0.1:1080 "}),
+            "http://127.0.0.1:7890"),
+            ("socks5h://127.0.0.1:1080".to_string(), "input"));
+        // 字段缺失/null 测已保存值
+        assert_eq!(proxy_test_target(&serde_json::json!({}),
+            "http://127.0.0.1:7890"),
+            ("http://127.0.0.1:7890".to_string(), "manual"));
+        assert_eq!(proxy_test_target(&serde_json::json!({"proxy_url": null}),
+            "http://127.0.0.1:7890"),
+            ("http://127.0.0.1:7890".to_string(), "manual"));
+        // 坏输入一次性报错带 ms，不落盘（不改已保存设置）
+        let before = current_settings().proxy_url;
+        let v = proxy_test(&serde_json::json!({"proxy_url": "://bad url"}));
+        assert_eq!(v["ok"], false);
+        assert!(v["ms"].is_u64(), "耗时字段名 ms: {v}");
+        assert_eq!(current_settings().proxy_url, before);
     }
 
     #[test]

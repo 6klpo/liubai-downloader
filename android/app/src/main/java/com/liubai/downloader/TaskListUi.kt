@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,10 +38,16 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -59,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -70,6 +79,7 @@ import java.util.Locale
 import kotlin.math.max
 
 // ---------- 新建下载（含定时）----------
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddDialog(
     pal: Pal,
@@ -116,7 +126,8 @@ fun AddDialog(
                         Surface(
                             shape = RoundedCornerShape(16.dp),
                             color = if (selected) pal.primary else pal.chipBg,
-                            modifier = Modifier.clickable { delayMinutes = mins; customDelay = "" },
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                                .clickable { delayMinutes = mins; customDelay = "" },
                         ) {
                             Text(
                                 label, color = if (selected) Color.White else pal.sub, fontSize = 13.sp,
@@ -210,6 +221,7 @@ fun AddDialog(
 }
 
 // ---------- 下载页 ----------
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DownloadScreen(
     pal: Pal,
@@ -256,6 +268,24 @@ fun DownloadScreen(
     var limitTask by remember { mutableStateOf<CoreApi.Task?>(null) }
     var deleteTask by remember { mutableStateOf<CoreApi.Task?>(null) }
     var throughputExpanded by remember { mutableStateOf(false) }
+    // C3 滑动软删除：先本地隐藏 + 撤销窗口，超时才真删记录（文件保留）；
+    // 撤销=取消隐藏，核心从未动过。窗口内离开本页则不删、任务重现（安全侧）。
+    var pendingDelete by remember { mutableStateOf<CoreApi.Task?>(null) }
+    var confirmBatchDelete by remember { mutableStateOf(false) }
+    // C2 顶部 ETA 平滑器（与任务行各自独立）
+    val topEtaSmoother = remember { TaskUiLogic.EtaSmoother() }
+    var shownTopEta by remember { mutableStateOf(eta) }
+    LaunchedEffect(eta, active, tasks.sumOf { it.downloaded }) {
+        shownTopEta = topEtaSmoother.update(eta, System.currentTimeMillis(), active > 0)
+    }
+    LaunchedEffect(pendingDelete?.id) {
+        val pending = pendingDelete ?: return@LaunchedEffect
+        delay(5_000)
+        if (pendingDelete?.id == pending.id) {
+            pendingDelete = null
+            onDeleteTask(pending.id, false)
+        }
+    }
 
     fun importLinks(raw: String, source: String) {
         // 浏览器下载记录 JSON/CSV（批8 P2-33）：先解析成链接再走同一预览
@@ -425,7 +455,9 @@ fun DownloadScreen(
             id = { it.id }, total = { it.total }, name = { it.name },
             queueOrder = UiPrefs.queueOrder(context),
         )
-    }
+    }.filter { it.id != pendingDelete?.id } // C3 软删除隐藏中，撤销前不算可见
+
+    Box(modifier = Modifier.fillMaxSize()) {
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -437,18 +469,18 @@ fun DownloadScreen(
                 Text("下载", color = pal.text, fontSize = 34.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Cursive, modifier = Modifier.weight(1f))
                 Surface(
                     shape = CircleShape, color = pal.card,
-                    modifier = Modifier.size(44.dp).shadow(4.dp, CircleShape),
+                    modifier = Modifier.size(48.dp).shadow(4.dp, CircleShape),
                 ) {
-                    IconButton(onClick = onOpenSearch) {
+                    IconButton(onClick = onOpenSearch, modifier = Modifier.size(48.dp)) {
                         Icon(BdIcons.Search, contentDescription = "搜索下载", tint = pal.text)
                     }
                 }
                 Spacer(Modifier.width(10.dp))
                 Surface(
                     shape = CircleShape, color = pal.card,
-                    modifier = Modifier.size(44.dp).shadow(4.dp, CircleShape),
+                    modifier = Modifier.size(48.dp).shadow(4.dp, CircleShape),
                 ) {
-                    IconButton(onClick = onDarkToggle) {
+                    IconButton(onClick = onDarkToggle, modifier = Modifier.size(48.dp)) {
                         Icon(
                             if (dark) BdIcons.Sun else BdIcons.Moon,
                             contentDescription = "切换深色模式",
@@ -492,7 +524,7 @@ fun DownloadScreen(
                         Spacer(Modifier.width(16.dp))
                         Text("活跃 $active", color = Color.White.copy(alpha = 0.9f), fontSize = 13.sp)
                         Spacer(Modifier.width(16.dp))
-                        Text("剩余 ${fmtEta(eta)}", color = Color.White.copy(alpha = 0.9f), fontSize = 13.sp)
+                        Text("剩余 ${fmtEta(shownTopEta)}", color = Color.White.copy(alpha = 0.9f), fontSize = 13.sp)
                     }
                     if (throughputExpanded) {
                         Column(modifier = Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -521,7 +553,7 @@ fun DownloadScreen(
                         Surface(
                             shape = RoundedCornerShape(20.dp),
                             color = Color.White.copy(alpha = 0.22f),
-                            modifier = Modifier.weight(1f).clickable { onPauseAll() },
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).clickable { onPauseAll() },
                         ) {
                             Row(
                                 modifier = Modifier.padding(vertical = 10.dp),
@@ -536,7 +568,7 @@ fun DownloadScreen(
                         Surface(
                             shape = RoundedCornerShape(20.dp),
                             color = Color.White.copy(alpha = 0.22f),
-                            modifier = Modifier.weight(1f).clickable { onResumeAll() },
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).clickable { onResumeAll() },
                         ) {
                             Row(
                                 modifier = Modifier.padding(vertical = 10.dp),
@@ -577,7 +609,7 @@ fun DownloadScreen(
                                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                TextButton(onClick = { onCancelCoreScheduled(task) }) {
+                                TextButton(onClick = { onCancelCoreScheduled(task) }, modifier = Modifier.minimumInteractiveComponentSize()) {
                                     Text("取消", color = Color(0xFFEF4444))
                                 }
                             }
@@ -594,7 +626,7 @@ fun DownloadScreen(
                                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                TextButton(onClick = { onCancelScheduled(item) }) {
+                                TextButton(onClick = { onCancelScheduled(item) }, modifier = Modifier.minimumInteractiveComponentSize()) {
                                     Text("取消", color = Color(0xFFEF4444))
                                 }
                             }
@@ -613,6 +645,31 @@ fun DownloadScreen(
                             "已选 ${selectedIds.size} 个（点任务勾选/取消）",
                             color = pal.text, fontWeight = FontWeight.Bold, fontSize = 15.sp,
                         )
+                        // C3 全选只选当前可见（当前页签/分类下看得见的），隐藏项不带进来
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val visibleIds = shown.map { it.id }
+                            val allVisible = TaskUiLogic.allVisibleSelected(selectedIds, visibleIds)
+                            Button(
+                                onClick = {
+                                    selectedIds = TaskUiLogic.toggleSelectVisible(selectedIds, visibleIds)
+                                },
+                                enabled = visibleIds.isNotEmpty(),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(
+                                    if (allVisible) "取消全选当前页"
+                                    else "全选当前页 ${visibleIds.size} 个",
+                                )
+                            }
+                            TextButton(
+                                onClick = { multiSelect = false; selectedIds = emptySet() },
+                                modifier = Modifier.minimumInteractiveComponentSize(),
+                            ) { Text("退出多选") }
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             val pauseN = ToolsLogic.batchApplicable("pause", states)
                             val resumeN = ToolsLogic.batchApplicable("resume", states)
@@ -631,6 +688,7 @@ fun DownloadScreen(
                                 },
                                 enabled = pauseN > 0,
                                 shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                             ) { Text("暂停 $pauseN") }
                             Button(
                                 onClick = {
@@ -648,27 +706,14 @@ fun DownloadScreen(
                                 },
                                 enabled = resumeN > 0,
                                 shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                             ) { Text("继续 $resumeN") }
                             Button(
-                                onClick = {
-                                    val ids = selectedIds.toList()
-                                    scope.launch {
-                                        val n = withContext(Dispatchers.IO) {
-                                            ids.count { CoreApi.deleteTask(it, false) }
-                                        }
-                                        Toast.makeText(
-                                            context, "已删 $n 条记录（文件保留）",
-                                            Toast.LENGTH_SHORT,
-                                        ).show()
-                                        multiSelect = false; selectedIds = emptySet(); onRefresh()
-                                    }
-                                },
+                                onClick = { confirmBatchDelete = true },
                                 enabled = selectedIds.isNotEmpty(),
                                 shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                             ) { Text("删记录 ${selectedIds.size}") }
-                            TextButton(onClick = {
-                                multiSelect = false; selectedIds = emptySet()
-                            }) { Text("退出多选") }
                         }
                     }
                 }
@@ -684,7 +729,8 @@ fun DownloadScreen(
                     Surface(
                         shape = RoundedCornerShape(20.dp),
                         color = if (selected) pal.primary else pal.chipBg,
-                        modifier = Modifier.clickable { onStateFilter(tabName) },
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                            .clickable { onStateFilter(tabName) },
                     ) {
                         Text(
                             "$tabName ${countFor(tabName)}",
@@ -708,7 +754,7 @@ fun DownloadScreen(
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = if (selected) pal.primary.copy(alpha = if (UiPrefs.hasBg) 0.35f else 0.12f) else pal.chipBg,
-                        modifier = Modifier.clickable {
+                        modifier = Modifier.minimumInteractiveComponentSize().clickable {
                             if (selected) {
                                 UiPrefs.sortDesc = !UiPrefs.sortDesc
                             } else {
@@ -734,7 +780,8 @@ fun DownloadScreen(
                         Surface(
                             shape = RoundedCornerShape(16.dp),
                             color = if (selected) pal.primary.copy(alpha = if (UiPrefs.hasBg) 0.35f else 0.12f) else pal.chipBg,
-                            modifier = Modifier.clickable { onCategoryFilter(cat) },
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                                .clickable { onCategoryFilter(cat) },
                         ) {
                             Text(
                                 cat,
@@ -773,29 +820,140 @@ fun DownloadScreen(
                         if (kind == TaskUiLogic.EmptyKind.FILTER_EMPTY ||
                             kind == TaskUiLogic.EmptyKind.TAB_EMPTY
                         ) {
-                            TextButton(onClick = {
-                                onStateFilter("全部"); onCategoryFilter("全部")
-                            }) { Text("看全部任务") }
+                            TextButton(
+                                onClick = {
+                                    onStateFilter("全部"); onCategoryFilter("全部")
+                                },
+                                modifier = Modifier.minimumInteractiveComponentSize(),
+                            ) { Text("看全部任务") }
                         }
                     }
                 }
             }
         }
         items(shown, key = { it.id }) { task ->
-            TaskRow(
-                pal, task,
-                onClick = {
-                    if (multiSelect) {
-                        selectedIds = if (task.id in selectedIds) {
-                            selectedIds - task.id
-                        } else selectedIds + task.id
-                    } else onOpenTask(task.id)
+            // C3 左滑删记录（文件保留）：滑到底不直接真删，先软隐藏进撤销窗口；
+            // 多选模式下禁用滑动，免得勾选时误滑。多选批量删走确认框。
+            val dismissState = rememberSwipeToDismissBoxState(
+                confirmValueChange = { value ->
+                    if (value == SwipeToDismissBoxValue.EndToStart && !multiSelect) {
+                        // 已有待删的先落定，再挂新的，保证撤销条只对应一条
+                        pendingDelete?.let { prev ->
+                            if (prev.id != task.id) onDeleteTask(prev.id, false)
+                        }
+                        pendingDelete = task
+                    }
+                    false // 行本身不消失动画，靠软隐藏+撤销条接管，撤销时原位回来
                 },
-                onAction = { a -> onTaskAction(task.id, a) },
-                onLongClick = { menuTask = task },
-                selected = multiSelect && task.id in selectedIds,
             )
+            SwipeToDismissBox(
+                state = dismissState,
+                enableDismissFromStartToEnd = false,
+                enableDismissFromEndToStart = !multiSelect,
+                backgroundContent = {
+                    Surface(
+                        shape = RoundedCornerShape(if (UiPrefs.compactList) 18.dp else 24.dp),
+                        color = Color(0xFFEF4444),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 20.dp),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                BdIcons.Delete, contentDescription = null,
+                                tint = Color.White, modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "删记录（文件保留）", color = Color.White,
+                                fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                },
+            ) {
+                TaskRow(
+                    pal, task,
+                    onClick = {
+                        if (multiSelect) {
+                            selectedIds = if (task.id in selectedIds) {
+                                selectedIds - task.id
+                            } else selectedIds + task.id
+                        } else onOpenTask(task.id)
+                    },
+                    onAction = { a -> onTaskAction(task.id, a) },
+                    onLongClick = { menuTask = task },
+                    selected = multiSelect && task.id in selectedIds,
+                    multiSelect = multiSelect,
+                )
+            }
         }
+    }
+    // C3 撤销条：5 秒内可撤销（核心未删，撤销即恢复显示）
+    pendingDelete?.let { pending ->
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = pal.text,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .shadow(8.dp, RoundedCornerShape(20.dp)),
+        ) {
+            Row(
+                modifier = Modifier.padding(start = 16.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "已删记录「${pending.name}」（文件保留）",
+                    color = pal.card, fontSize = 13.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                TextButton(
+                    onClick = { pendingDelete = null },
+                    modifier = Modifier.minimumInteractiveComponentSize(),
+                ) { Text("撤销", color = pal.primary, fontWeight = FontWeight.Bold) }
+            }
+        }
+    }
+    } // Box
+
+    if (confirmBatchDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmBatchDelete = false },
+            containerColor = pal.card,
+            title = { Text("删除 ${selectedIds.size} 条记录", color = pal.text, fontWeight = FontWeight.Bold) },
+            text = { Text("只删任务记录，下好的文件保留。批量删除没有撤销，确认再删。", color = pal.sub) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmBatchDelete = false
+                        val ids = selectedIds.toList()
+                        scope.launch {
+                            val n = withContext(Dispatchers.IO) {
+                                ids.count { CoreApi.deleteTask(it, false) }
+                            }
+                            Toast.makeText(
+                                context, "已删 $n 条记录（文件保留）",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            multiSelect = false; selectedIds = emptySet(); onRefresh()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444)),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { confirmBatchDelete = false },
+                    modifier = Modifier.minimumInteractiveComponentSize(),
+                ) { Text("取消") }
+            },
+        )
     }
 
     // 长按菜单
@@ -1032,7 +1190,8 @@ fun DownloadScreen(
                         listOf(0L, 256L, 512L, 1024L, 5120L).forEach { v ->
                             Surface(
                                 shape = RoundedCornerShape(14.dp), color = pal.chipBg,
-                                modifier = Modifier.clickable { limitText = if (v == 0L) "" else v.toString() },
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                                    .clickable { limitText = if (v == 0L) "" else v.toString() },
                             ) {
                                 Text(
                                     if (v == 0L) "不限" else "$v",
@@ -1216,7 +1375,8 @@ private fun MenuLine(pal: Pal, label: String, danger: Boolean = false, onClick: 
         label,
         color = if (danger) Color(0xFFEF4444) else pal.text,
         fontSize = 15.sp,
-        modifier = Modifier.fillMaxWidth().clickable { onClick() }.padding(vertical = 12.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { onClick() }
+            .padding(vertical = 14.dp),
     )
 }
 
@@ -1616,9 +1776,28 @@ fun TaskRow(
     onAction: (String) -> Unit,
     onLongClick: () -> Unit = {},
     selected: Boolean = false,
+    multiSelect: Boolean = false,
 ) {
     val context = LocalContext.current
     val compact = UiPrefs.compactList
+    // C2 本行 ETA 平滑（EWMA+不往回跳），原始 eta 只作输入不直接显示
+    val etaSmoother = remember(task.id) { TaskUiLogic.EtaSmoother() }
+    var shownEta by remember(task.id) { mutableStateOf(task.eta) }
+    LaunchedEffect(task.id, task.eta, task.downloaded, task.state, task.seeding) {
+        shownEta = etaSmoother.update(
+            task.eta, System.currentTimeMillis(),
+            active = task.active && !task.seeding,
+        )
+    }
+    val statusKind = TaskUiLogic.statusKind(task.state, task.seeding)
+    val statusColor = when (statusKind) {
+        TaskUiLogic.StatusKind.DOWNLOADING, TaskUiLogic.StatusKind.PROBING -> pal.primary
+        TaskUiLogic.StatusKind.DONE -> Color(0xFF22C55E)
+        TaskUiLogic.StatusKind.ERROR -> Color(0xFFEF4444)
+        TaskUiLogic.StatusKind.SEEDING -> Color(0xFF14B8A6)
+        TaskUiLogic.StatusKind.QUEUED, TaskUiLogic.StatusKind.SCHEDULED -> Color(0xFFF59E0B)
+        TaskUiLogic.StatusKind.PAUSED, TaskUiLogic.StatusKind.UNKNOWN -> pal.sub
+    }
     Surface(
         shape = RoundedCornerShape(if (compact) 18.dp else 24.dp),
         color = if (selected) pal.primary.copy(alpha = 0.14f) else pal.card,
@@ -1671,24 +1850,70 @@ fun TaskRow(
                         if (task.tags.isNotEmpty()) append(" · " + task.tags.joinToString(" #", "#"))
                     }
                     Text(meta, color = pal.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
+                    // C6 状态双编码：颜色点（形状也分）+ 文字标签，所有状态都显示，
+                    // 不只靠颜色/进度条。多选选中另加勾+「已选」文字，不只靠底色。
+                    Row(
+                        modifier = Modifier.padding(top = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .then(
+                                    when (TaskUiLogic.statusShape(statusKind)) {
+                                        "diamond" -> Modifier.rotate(45f)
+                                            .clip(RoundedCornerShape(2.dp))
+                                        "square" -> Modifier.clip(RoundedCornerShape(2.dp))
+                                        else -> Modifier.clip(CircleShape)
+                                    },
+                                )
+                                .background(statusColor),
+                        )
+                        Text(
+                            TaskUiLogic.statusLabel(statusKind),
+                            color = statusColor, fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (multiSelect) {
+                            if (selected) {
+                                Icon(
+                                    BdIcons.Check, contentDescription = null,
+                                    tint = pal.primary, modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    "已选", color = pal.primary, fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            } else {
+                                Text("未选", color = pal.sub, fontSize = 12.sp)
+                            }
+                        }
+                    }
                 }
                 when {
                     task.active -> {
-                        IconButton(onClick = { onAction("pause") }) {
+                        IconButton(onClick = { onAction("pause") }, modifier = Modifier.size(48.dp)) {
                             Icon(BdIcons.Pause, contentDescription = "暂停", tint = pal.primary)
                         }
                     }
                     task.state == "paused" || task.state == "error" -> {
-                        IconButton(onClick = { onAction("resume") }) {
+                        IconButton(onClick = { onAction("resume") }, modifier = Modifier.size(48.dp)) {
                             Icon(BdIcons.Play, contentDescription = "继续", tint = pal.primary)
                         }
                     }
                     task.state == "done" -> {
                         Surface(
                             shape = RoundedCornerShape(16.dp), color = pal.chipBg,
-                            modifier = Modifier.clickable { openTaskFile(context, task) },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                                .clickable { openTaskFile(context, task) },
                         ) {
-                            Text("打开", color = pal.text, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+                            Box(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text("打开", color = pal.text, fontSize = 13.sp)
+                            }
                         }
                     }
                 }
@@ -1718,7 +1943,7 @@ fun TaskRow(
                     )
                     Spacer(Modifier.weight(1f))
                     if (task.speed > 0) {
-                        Text("${fmtSpeed(task.speed)} · 剩余 ${fmtEta(task.eta)}", color = pal.sub, fontSize = 12.sp)
+                        Text("${fmtSpeed(task.speed)} · 剩余 ${fmtEta(shownEta)}", color = pal.sub, fontSize = 12.sp)
                     }
                     if (task.kind == "http" && task.activeConnections > 0) {
                         Text(
@@ -1944,6 +2169,7 @@ fun shareTaskFile(context: Context, task: CoreApi.Task) {
 }
 
 // ---------- 搜索页：先选分类（也可不选）再搜名字 ----------
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SearchScreen(
     pal: Pal,
@@ -1979,8 +2205,8 @@ fun SearchScreen(
     ) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Surface(shape = CircleShape, color = pal.card, modifier = Modifier.size(42.dp)) {
-                    IconButton(onClick = onBack) {
+                Surface(shape = CircleShape, color = pal.card, modifier = Modifier.size(48.dp)) {
+                    IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
                         Icon(BdIcons.Back, contentDescription = "返回", tint = pal.text)
                     }
                 }
@@ -1999,10 +2225,13 @@ fun SearchScreen(
                 leadingIcon = { Icon(BdIcons.Search, contentDescription = null, tint = pal.sub) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
-                        TextButton(onClick = {
-                            query = ""
-                            UiPrefs.saveSearchQuery(context, "")
-                        }) { Text("清空") }
+                        TextButton(
+                            onClick = {
+                                query = ""
+                                UiPrefs.saveSearchQuery(context, "")
+                            },
+                            modifier = Modifier.minimumInteractiveComponentSize(),
+                        ) { Text("清空") }
                     }
                 },
                 singleLine = true,
@@ -2023,7 +2252,8 @@ fun SearchScreen(
                     Surface(
                         shape = RoundedCornerShape(18.dp),
                         color = if (selected) pal.primary else pal.chipBg,
-                        modifier = Modifier.clickable { selectedCategory = cat },
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                            .clickable { selectedCategory = cat },
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),

@@ -11,13 +11,13 @@
 - 下载：[GitHub Releases](https://github.com/6klpo/liubai-downloader/releases) 里最新预发布的 `liubai-downloader.apk`（固定资产名，每版只挂这一个 APK）。
 - 校验和：同版 Release 附 `liubai-downloader.apk.sha256`，下载后核对（Windows：`certutil -hashfile liubai-downloader.apk SHA256`；Linux/macOS：`sha256sum -c liubai-downloader.apk.sha256`）。对不上就不要装。
 - 构建证明：`gh attestation verify liubai-downloader.apk --repo 6klpo/liubai-downloader` 可验证该包确实由本仓库源码在 GitHub Actions 构建。
-- 签名证书 SHA-256 指纹（长期不变，换签名会在更新日志里加粗公告）：`6e625896e01c6459fe846cd64741d05deafd4e4feb87084a6d4a9a7992bb6816`。指纹对不上的包不是官方包，不要装。
+- 签名证书 SHA-256 指纹：以 Release 页 / Obtainium 配置为准。文档内旧指纹记录曾出现不一致，待用 apksigner 对官方 Release 包实测后在此回填统一值；在此之前不要只凭本文旧记录判断，Obtainium 配置里钉的指纹不符时拒绝安装。换签名会在更新日志里加粗公告。
 
 ### 用 Obtainium 自动更新（进阶用户）
 
 装了 [Obtainium](https://github.com/ImranR98/Obtainium) 的可以一键添加（带全部设置）：[添加到 Obtainium](https://apps.obtainium.imranr.dev/redirect?r=obtainium%3A%2F%2Fapp%2F%7B%22id%22%3A%22com.liubai.downloader%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2F6klpo%2Fliubai-downloader%22%2C%22author%22%3A%226klpo%22%2C%22name%22%3A%22BlankDown%22%2C%22additionalSettings%22%3A%22%7B%5C%22includePrereleases%5C%22%3Atrue%2C%5C%22verifyLatestTag%5C%22%3Afalse%2C%5C%22fallbackToOlderReleases%5C%22%3Atrue%2C%5C%22apkFilterRegEx%5C%22%3A%5C%22%5Eliubai-downloader%5C%5C%5C%5C.apk%24%5C%22%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22%5Ev%28.%2B%3F%29%28%3F%3A-beta%29%3F%24%5C%22%2C%5C%22matchGroupToUse%5C%22%3A%5C%221%5C%22%2C%5C%22autoApkFilterByArch%5C%22%3Atrue%2C%5C%22allowedSigningCertHashes%5C%22%3A%5C%226E625896E01C6459FE846CD64741D05DEAFD4E4FEB87084A6D4A9A7992BB6816%5C%22%7D%22%7D)
 
-手动配置要点：来源填本仓库地址；**必须打开「包含预发布」（includePrereleases）**，现在全是预发布版，不开永远查不到新版；「验证最新标签」（verifyLatestTag）保持关；APK 过滤正则 `^liubai-downloader\.apk$`；版本提取正则 `^v(.+?)(?:-beta)?$`、匹配组 1；期望签名证书填上面那个指纹（不符拒绝安装）。同一配置的 JSON（Obtainium 导入用）：
+手动配置要点：来源填本仓库地址；**必须打开「包含预发布」（includePrereleases）**，现在全是预发布版，不开永远查不到新版；「验证最新标签」（verifyLatestTag）保持关；APK 过滤正则 `^liubai-downloader\.apk$`；版本提取正则 `^v(.+?)(?:-beta)?$`、匹配组 1；期望签名证书以 Release 页 / Obtainium 配置里钉的指纹为准（不符拒绝安装；指纹值待 apksigner 实测回填，见上）。同一配置的 JSON（Obtainium 导入用）：
 
 ```json
 {"apps":[{"id":"com.liubai.downloader","url":"https://github.com/6klpo/liubai-downloader","author":"6klpo","name":"BlankDown","additionalSettings":"{\"includePrereleases\":true,\"verifyLatestTag\":false,\"fallbackToOlderReleases\":true,\"apkFilterRegEx\":\"^liubai-downloader\\\\.apk$\",\"versionExtractionRegEx\":\"^v(.+?)(?:-beta)?$\",\"matchGroupToUse\":\"1\",\"autoApkFilterByArch\":true,\"allowedSigningCertHashes\":\"6E625896E01C6459FE846CD64741D05DEAFD4E4FEB87084A6D4A9A7992BB6816\"}"}]}
@@ -73,7 +73,7 @@ BlankDown 没有账号系统、没有广告、没有第三方统计/广告 SDK�
 
 - 开发者：留白（6klpo）
 - 项目地址：https://github.com/6klpo/liubai-downloader
-- 版本：0.2.18（测试版）
+- 版本：0.2.19（测试版）
 - 参考声明：当前版本（过渡版）界面布局参考 FluxDown 手机版的路子，界面与下载核心代码自写，后期将整体替换为自有 UI。
 - 反馈与参与：[CONTRIBUTING.md](CONTRIBUTING.md)（提 Issue 前先看，链接只写域名）；安全漏洞走 [SECURITY.md](SECURITY.md) 私密通道，不要开公开 Issue。
 

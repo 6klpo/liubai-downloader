@@ -1,0 +1,69 @@
+# cargo-deny 单门禁配置（CI 的 deny job 跑 `check advisories licenses bans sources`，
+# 不再另跑 cargo-audit，避免两套门禁口径不一致）。
+# 本项目许可证 AGPL-3.0-only：下面白名单只放与 AGPL-3.0 组合分发兼容的许可证。
+# 注意 GPL-2.0-only / 专有 / SSPL / BUSL 等不在白名单，进依赖树会直接红；
+# LGPL 也不放（现有 r-efi 是 MIT OR Apache-2.0 OR LGPL 三选一，走 MIT 分支即可）。
+# 新增许可证进白名单前先确认与 AGPL-3.0-only 兼容，并在提交说明里写清是哪个 crate 带来的。
+
+[graph]
+# 只查真正构建的两个目标：安卓 arm64（出包）+ Linux x86_64（cargo test 宿主）。
+# 不写 targets 会把 Windows/macOS/wasm 的传递依赖也算进来，许可证与公告误报一堆。
+targets = [
+    "aarch64-linux-android",
+    "x86_64-unknown-linux-gnu",
+]
+# 只查实际出包的 feature 组合，不开 all-features（没启用的 feature 不该拦发版）。
+all-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+version = 2
+# RustSec 公告（漏洞/unsound/yanked）默认即拦。确需忽略时逐条写明原因与到期日，例如：
+# ignore = [{ id = "RUSTSEC-0000-0000", reason = "为何不受影响/等上游修复", expiry = "2027-01-31" }]
+# 不要无理由、无期限地 ignore，过期未处理会重新变红提醒复查。
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "AGPL-3.0-only",                    # 本项目自身
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",   # wasi-libc 系传递依赖
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",                              # ring / rustls-webpki / aws-lc-rs 等
+    "Zlib",                             # foldhash / zlib-rs 等
+    "Unlicense",
+    "CC0-1.0",
+    "0BSD",
+    "BSL-1.0",
+    "Unicode-3.0",                      # ICU4X 系（idna 传递依赖）
+    "CDLA-Permissive-2.0",              # webpki-roots 根证书数据
+    "MPL-2.0",                          # 文件级 copyleft，与 AGPL-3.0 组合分发兼容（option-ext）
+]
+exceptions = []
+
+[licenses.private]
+ignore = true
+
+[bans]
+# 重复版本现在就有不少（base64/hashbrown 等多版本并存），先 warn 盯着，
+# 等依赖收敛后再改 deny；直接 deny 会让门禁第一天就红、没人看。
+multiple-versions = "warn"
+# 版本要求写 * 的依赖不许进（不可复现）。
+wildcards = "deny"
+deny = []
+skip = []
+
+[sources]
+# 只许 crates.io 官方源；git 依赖和第三方 registry 一律拦，
+# 真要用先在这里显式放行并说明来源。
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

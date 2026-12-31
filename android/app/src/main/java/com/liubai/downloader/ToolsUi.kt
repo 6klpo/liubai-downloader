@@ -424,12 +424,12 @@ fun ToolsPage(
     val scope = rememberCoroutineScope()
     var section by remember { mutableStateOf("hash") }
     val sections = listOf(
-        "hash" to "文件校验", "log" to "运行日志", "stats" to "统计",
+        "hash" to "文件校验", "eco" to "生态", "log" to "运行日志", "stats" to "统计",
         "cleanup" to "存储清理", "feedback" to "反馈", "update" to "检查更新",
     )
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         sections.forEach { (key, label) ->
             Surface(
@@ -440,7 +440,7 @@ fun ToolsPage(
                 Text(
                     label,
                     color = if (section == key) Color.White else pal.sub,
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(vertical = 8.dp),
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -450,6 +450,7 @@ fun ToolsPage(
     }
     when (section) {
         "hash" -> HashToolSection(pal)
+        "eco" -> EcologySection(pal, tasks)
         "log" -> LogSection(pal)
         "stats" -> StatsSection(pal, tasks)
         "cleanup" -> CleanupSection(pal, tasks, onRefresh)
@@ -458,7 +459,7 @@ fun ToolsPage(
     }
     Spacer(Modifier.height(4.dp))
     Text(
-        "二维码分享/扫码、局域网远程、HLS 下载等大件当前版本还没做，清单里标了未做，不假装有。",
+        "二维码分享/扫码、局域网远程等大件当前版本还没做；HLS 只做清单识别、不下载分片，不假装有。",
         color = pal.sub, fontSize = 12.sp,
     )
 }
@@ -552,6 +553,268 @@ private fun HashToolSection(pal: Pal) {
             },
             fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
         )
+    }
+}
+
+// ---------- 生态与内容（批E：HLS 识别/LFS 指针/分卷预检/APK 验真） ----------
+@Composable
+private fun EcologySection(pal: Pal, tasks: List<CoreApi.Task>) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    Text("生态与内容检查", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        "HLS 只识别清单、不下载分片合并；下到的小文本可能是 Git LFS 指针；" +
+            "分卷包先查缺卷再解压；APK 安装前先验包名/版本/签名。",
+        color = pal.sub, fontSize = 13.sp,
+    )
+
+    // 任务里现成的线索：m3u8 链接 + 分卷命名
+    val hlsTasks = remember(tasks) {
+        tasks.filter { EcologyLogic.looksLikeHls(it.url) || EcologyLogic.looksLikeHls(it.name) }
+    }
+    if (hlsTasks.isNotEmpty()) {
+        Text("任务里有 HLS 清单", color = pal.text, fontWeight = FontWeight.SemiBold)
+        hlsTasks.take(5).forEach { t ->
+            Text("⚠ ${t.name}：${EcologyLogic.hlsNotice()}", color = Color(0xFFEF4444), fontSize = 12.sp)
+        }
+    }
+    val volumeGroups = remember(tasks) { EcologyLogic.groupVolumes(tasks.map { it.name }) }
+    Text("分卷包预检（按任务名）", color = pal.text, fontWeight = FontWeight.SemiBold)
+    if (volumeGroups.isEmpty()) {
+        Text("任务名里没发现分卷包（.part1/.001/.zip.001 这类命名）。", color = pal.sub, fontSize = 12.sp)
+    } else {
+        volumeGroups.forEach { g ->
+            Text(
+                (if (g.noGapSeen) "· " else "⚠ ") + g.summary(),
+                color = if (g.noGapSeen) pal.sub else Color(0xFFEF4444),
+                fontSize = 12.sp,
+            )
+        }
+    }
+
+    // 粘贴识别：LFS 指针文本 / m3u8 清单 / 一行一个分卷文件名，自动分拣
+    var paste by remember { mutableStateOf("") }
+    var pasteResult by remember { mutableStateOf<String?>(null) }
+    Text("粘贴识别", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        "把下载到的小文本、m3u8 清单内容，或一行一个的分卷文件名粘进来，自动判断是什么。",
+        color = pal.sub, fontSize = 12.sp,
+    )
+    OutlinedTextField(
+        value = paste,
+        onValueChange = { paste = it },
+        placeholder = { Text("粘贴文本/清单/文件名列表", color = pal.sub, fontSize = 13.sp) },
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+        minLines = 3,
+        maxLines = 6,
+    )
+    Button(onClick = {
+        val text = paste.trim()
+        pasteResult = when {
+            text.isEmpty() -> "先粘点内容进来。"
+            EcologyLogic.parseLfsPointer(text) != null -> {
+                val p = EcologyLogic.parseLfsPointer(text)!!
+                "⚠ " + EcologyLogic.lfsWarning(
+                    p, p.sizeBytes?.let { fmtSize(it) },
+                ) + (p.oidSha256?.let { "\n指针 oid：${EcologyLogic.shortDigest(it)}" } ?: "")
+            }
+            text.contains("#EXTM3U") -> {
+                val playlist = EcologyLogic.parseHls(text)
+                "⚠ " + EcologyLogic.hlsNotice(playlist) +
+                    playlist.sampleUris.takeIf { it.isNotEmpty() }
+                        ?.joinToString("\n", prefix = "\n样本地址：\n") { "· $it" }.orEmpty()
+            }
+            else -> {
+                val groups = EcologyLogic.groupVolumes(text.lines().map { it.trim() })
+                if (groups.isEmpty()) {
+                    "没认出来：不是 LFS 指针、不是 m3u8 清单，文件名也不像分卷包。"
+                } else {
+                    groups.joinToString("\n") { it.summary() }
+                }
+            }
+        }
+    }, shape = RoundedCornerShape(14.dp)) { Text("识别") }
+    pasteResult?.let { Text(it, color = pal.text, fontSize = 13.sp) }
+
+    // APK 验真卡：选文件→流式算哈希+拷临时文件→getPackageArchiveInfo 读包名/版本/签名
+    var apkBusy by remember { mutableStateOf(false) }
+    var apkInfo by remember { mutableStateOf<EcologyLogic.ApkInfo?>(null) }
+    var installedVersion by remember { mutableStateOf<Long?>(null) }
+    var installedSigner by remember { mutableStateOf<String?>(null) }
+    var expectedSha by remember { mutableStateOf("") }
+    val apkLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        apkBusy = true
+        apkInfo = null
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                inspectApk(context, uri)
+            }
+            apkBusy = false
+            if (result == null) {
+                Toast.makeText(context, "文件读不出来，没验成", Toast.LENGTH_LONG).show()
+            } else {
+                apkInfo = result.first
+                installedVersion = result.second
+                installedSigner = result.third
+            }
+        }
+    }
+    Text("APK 验真", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        "选个 APK，读包内真实包名/版本/签名摘要并算文件哈希；已装同包名时会比版本与签名。" +
+            "只验真、不安装。",
+        color = pal.sub, fontSize = 12.sp,
+    )
+    Button(onClick = { apkLauncher.launch("*/*") }, shape = RoundedCornerShape(14.dp)) {
+        Text(if (apkBusy) "验真中…" else "选 APK 验真")
+    }
+    apkInfo?.let { info ->
+        EcologyLogic.apkCardLines(info, fmtSize(info.sizeBytes)).forEach {
+            Text(it, color = pal.sub, fontSize = 12.sp)
+        }
+        OutlinedTextField(
+            value = expectedSha,
+            onValueChange = { expectedSha = it },
+            placeholder = { Text("期望 SHA-256（可选，发布页给的）", color = pal.sub, fontSize = 13.sp) },
+            singleLine = true,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        val check = EcologyLogic.apkCheck(
+            info,
+            expectedSha256 = expectedSha.takeIf { it.isNotBlank() },
+            installedVersionCode = installedVersion,
+            installedSignerSha256 = installedSigner,
+        )
+        check.messages.forEach { msg ->
+            Text(
+                when (check.verdict) {
+                    EcologyLogic.ApkVerdict.BAD -> "✗ $msg"
+                    EcologyLogic.ApkVerdict.WARN -> "⚠ $msg"
+                    EcologyLogic.ApkVerdict.OK -> "✓ $msg"
+                },
+                color = when (check.verdict) {
+                    EcologyLogic.ApkVerdict.BAD -> Color(0xFFEF4444)
+                    EcologyLogic.ApkVerdict.WARN -> Color(0xFFD97706)
+                    EcologyLogic.ApkVerdict.OK -> Color(0xFF059669)
+                },
+                fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+            )
+        }
+        info.sha256?.let { sha ->
+            TextButton(onClick = {
+                copyLinkToClipboard(context, sha, sensitive = false)
+                Toast.makeText(context, "SHA-256 已复制", Toast.LENGTH_SHORT).show()
+            }) { Text("复制完整 SHA-256") }
+        }
+    }
+}
+
+/**
+ * APK 验真接线（E3）：content Uri 先流式拷到缓存临时文件（同时算 SHA-256 与大小），
+ * 再 getPackageArchiveInfo 读包名/版本/签名；同包名已装则一并读已装版本与签名比对。
+ * 临时文件用完即删。返回 (ApkInfo, 已装 versionCode, 已装签名摘要)，读文件失败返回 null。
+ */
+@Suppress("DEPRECATION") // API<28 的 GET_SIGNATURES/signatures/versionCode 兜底
+private fun inspectApk(
+    context: Context,
+    uri: Uri,
+): Triple<EcologyLogic.ApkInfo, Long?, String?>? {
+    var displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "所选文件.apk"
+    try {
+        context.contentResolver.query(
+            uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                cursor.getString(0)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+            }
+        }
+    } catch (e: Exception) {
+        // 拿不到显示名就用 Uri 尾段，不影响验真
+    }
+    val tmp = File(context.cacheDir, "apk-check-${System.nanoTime()}.apk")
+    try {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var size = 0L
+        val input = context.contentResolver.openInputStream(uri) ?: return null
+        input.use { ins ->
+            tmp.outputStream().use { out ->
+                val buf = ByteArray(256 * 1024)
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n < 0) break
+                    digest.update(buf, 0, n)
+                    out.write(buf, 0, n)
+                    size += n
+                }
+            }
+        }
+        val sha = digest.digest().joinToString("") { "%02x".format(it) }
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= 28) {
+            android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            android.content.pm.PackageManager.GET_SIGNATURES
+        }
+        val pkg = pm.getPackageArchiveInfo(tmp.absolutePath, flags)
+        fun signerOf(info: android.content.pm.PackageInfo?): String? {
+            if (info == null) return null
+            val certBytes = if (Build.VERSION.SDK_INT >= 28) {
+                info.signingInfo?.apkContentsSigners?.firstOrNull()?.toByteArray()
+            } else {
+                info.signatures?.firstOrNull()?.toByteArray()
+            }
+            return certBytes?.let { EcologyLogic.sha256Hex(it) }
+        }
+        fun versionCodeOf(info: android.content.pm.PackageInfo?): Long? {
+            if (info == null) return null
+            return if (Build.VERSION.SDK_INT >= 28) {
+                info.longVersionCode
+            } else {
+                info.versionCode.toLong()
+            }
+        }
+        val label = pkg?.applicationInfo?.let { appInfo ->
+            appInfo.sourceDir = tmp.absolutePath
+            appInfo.publicSourceDir = tmp.absolutePath
+            try {
+                appInfo.loadLabel(pm).toString()
+            } catch (e: Exception) {
+                null
+            }
+        }
+        val apkInfo = EcologyLogic.ApkInfo(
+            fileName = displayName,
+            sizeBytes = size,
+            packageName = pkg?.packageName,
+            versionName = pkg?.versionName,
+            versionCode = versionCodeOf(pkg),
+            minSdk = pkg?.applicationInfo?.minSdkVersion,
+            targetSdk = pkg?.applicationInfo?.targetSdkVersion,
+            label = label,
+            sha256 = sha,
+            signerSha256 = signerOf(pkg),
+        )
+        var installedVersion: Long? = null
+        var installedSigner: String? = null
+        if (!pkg?.packageName.isNullOrBlank()) {
+            try {
+                val installed = pm.getPackageInfo(pkg!!.packageName, flags)
+                installedVersion = versionCodeOf(installed)
+                installedSigner = signerOf(installed)
+            } catch (e: android.content.pm.PackageManager.NameNotFoundException) {
+                // 没装过同包名，正常
+            }
+        }
+        return Triple(apkInfo, installedVersion, installedSigner)
+    } catch (e: Exception) {
+        return null
+    } finally {
+        tmp.delete()
     }
 }
 
@@ -874,11 +1137,19 @@ private fun UpdateSection(pal: Pal) {
     var checking by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<String?>(null) }
     var downloadUrl by remember { mutableStateOf<String?>(null) }
+    // 发布页 digest 随检查结果保存、随下载传递（addWithHash 交核心），
+    // 下完点「验包并安装」再拿它与文件实算 SHA-256 真比对，不只展示。
+    var downloadDigest by remember { mutableStateOf<String?>(null) }
+    var downloadAssetName by remember { mutableStateOf<String?>(null) }
+    var downloadStarted by remember { mutableStateOf(false) }
+    var verifying by remember { mutableStateOf(false) }
     var channel by remember { mutableStateOf(UiPrefs.updateChannel(context) ?: "auto") }
     Text("检查更新", color = pal.text, fontWeight = FontWeight.SemiBold)
     Text(
         "当前版本 ${appVersionName(context)}（构建 ${appVersionCode(context)}）。" +
-            "只查 GitHub 发布页，不自动下载安装；下到更新包后安装前会验校验和/包名/签名。",
+            "只查 GitHub 发布页，不自动下载安装；从这里下载的更新包，下完回本页点" +
+            "「验包并安装」，验校验和/包名/版本/签名都过才拉系统安装器。" +
+            "在任务列表里直接打开文件不走这套验签。",
         color = pal.sub, fontSize = 13.sp,
     )
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -908,11 +1179,14 @@ private fun UpdateSection(pal: Pal) {
         }
         checking = true
         scope.launch {
-            val (msg, url) = withContext(Dispatchers.IO) { checkGithubUpdate(context, channel) }
+            val check = withContext(Dispatchers.IO) { checkGithubUpdate(context, channel) }
             checking = false
             UiPrefs.saveUpdateLastCheckAt(context, System.currentTimeMillis())
-            result = msg
-            downloadUrl = url
+            result = check.message
+            downloadUrl = check.apkUrl
+            downloadDigest = check.digest
+            downloadAssetName = check.assetName
+            downloadStarted = false
         }
     }, shape = RoundedCornerShape(14.dp)) {
         Text(if (checking) "检查中…" else "检查更新")
@@ -922,12 +1196,20 @@ private fun UpdateSection(pal: Pal) {
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Button(onClick = {
                 scope.launch {
-                    val err = withContext(Dispatchers.IO) { CoreApi.add(url) }
+                    // digest 随下载传递：解析成裸 SHA-256 交核心做哈希门禁；
+                    // 解析不了传 null，安装前 verifyDownloadedUpdate 会拦下明说。
+                    val err = withContext(Dispatchers.IO) {
+                        CoreApi.addWithHash(url, ToolsLogic.parseDigest(downloadDigest))
+                    }
                     Toast.makeText(
-                        context, err ?: "更新包已开始下载，下完在任务里点安装",
+                        context,
+                        err ?: "更新包已开始下载，下完回本页点「验包并安装」",
                         if (err == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
                     ).show()
-                    if (err == null) DownloadService.ensureRunning(context)
+                    if (err == null) {
+                        downloadStarted = true
+                        DownloadService.ensureRunning(context)
+                    }
                 }
             }, shape = RoundedCornerShape(14.dp)) { Text("用 BlankDown 下载更新包") }
             TextButton(onClick = {
@@ -935,11 +1217,44 @@ private fun UpdateSection(pal: Pal) {
                 Toast.makeText(context, "下载直链已复制", Toast.LENGTH_SHORT).show()
             }) { Text("复制直链") }
         }
+        if (downloadStarted) {
+            Button(onClick = {
+                if (verifying) return@Button
+                verifying = true
+                scope.launch {
+                    val msg = withContext(Dispatchers.IO) {
+                        verifyAndInstallDownloadedUpdate(
+                            context, url, downloadAssetName, downloadDigest,
+                        )
+                    }
+                    verifying = false
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            }, shape = RoundedCornerShape(14.dp)) {
+                Text(if (verifying) "验包中…" else "验包并安装")
+            }
+            Text(
+                "点「验包并安装」会先找已下完的更新包，验校验和/包名/版本/签名，" +
+                    "有一项不对就拦下不安装并说明原因；都过才拉系统安装器。",
+                color = pal.sub, fontSize = 12.sp,
+            )
+        }
     }
 }
 
-/** 查 GitHub releases：渠道过滤+版本名比较；失败如实报，不编造「已是最新」。 */
-private fun checkGithubUpdate(context: Context, channel: String): Pair<String, String?> {
+/** 更新检查结果：文案 + 选中 asset 的直链/digest/文件名，digest 随下载与验包传递。 */
+private data class UpdateCheckResult(
+    val message: String,
+    val apkUrl: String? = null,
+    val digest: String? = null,
+    val assetName: String? = null,
+)
+
+/**
+ * 查 GitHub releases：版本与渠道判定走 ToolsLogic.updateAvailableByName，
+ * 挑包走 ToolsLogic.selectUpdateApkAsset（按本机 ABI）；失败如实报，不编造「已是最新」。
+ */
+private fun checkGithubUpdate(context: Context, channel: String): UpdateCheckResult {
     return try {
         val conn = java.net.URL(
             "https://api.github.com/repos/6klpo/liubai-downloader/releases?per_page=10",
@@ -953,57 +1268,177 @@ private fun checkGithubUpdate(context: Context, channel: String): Pair<String, S
         val code = conn.responseCode
         if (code !in 200..299) {
             conn.disconnect()
-            return "检查失败：GitHub 返回 HTTP $code（开魔法/换网络再试），没法确认是不是最新。" to null
+            return UpdateCheckResult(
+                "检查失败：GitHub 返回 HTTP $code（开魔法/换网络再试），没法确认是不是最新。",
+            )
         }
         val text = conn.inputStream.bufferedReader().readText()
         conn.disconnect()
         val arr = org.json.JSONArray(text)
         val current = appVersionName(context)
-        val currentBeta = current.contains("beta", ignoreCase = true)
         val wantChannel = if (channel == "auto") {
-            if (currentBeta) "beta" else "stable"
+            if (current.contains("beta", ignoreCase = true)) "beta" else "stable"
         } else channel
-        fun versionParts(v: String): List<Int> =
-            v.removePrefix("v").substringBefore("-").split(".")
-                .map { it.filter { c -> c.isDigit() }.toIntOrNull() ?: 0 }
-        fun isNewer(candidate: String): Boolean {
-            val a = versionParts(candidate)
-            val b = versionParts(current)
-            for (i in 0 until maxOf(a.size, b.size)) {
-                val x = a.getOrElse(i) { 0 }
-                val y = b.getOrElse(i) { 0 }
-                if (x != y) return x > y
-            }
-            return candidate.contains("beta", true) && !currentBeta
-        }
         for (i in 0 until arr.length()) {
             val rel = arr.optJSONObject(i) ?: continue
             if (rel.optBoolean("draft", false)) continue
             val pre = rel.optBoolean("prerelease", false)
-            val relChannel = if (pre) "beta" else "stable"
-            if (wantChannel == "stable" && relChannel != "stable") continue
             val tag = rel.optString("tag_name")
-            if (!isNewer(tag)) continue
+            if (!ToolsLogic.updateAvailableByName(current, tag, pre, wantChannel)) continue
+            val relChannel = if (pre) "beta" else "stable"
             val assets = rel.optJSONArray("assets")
-            var apkUrl: String? = null
-            var digest = ""
-            if (assets != null) {
-                for (j in 0 until assets.length()) {
-                    val asset = assets.optJSONObject(j) ?: continue
-                    if (asset.optString("name").endsWith(".apk")) {
-                        apkUrl = asset.optString("browser_download_url")
-                        digest = asset.optString("digest")
-                        break
+            val assetList = buildList {
+                if (assets != null) {
+                    for (j in 0 until assets.length()) {
+                        assets.optJSONObject(j)?.let { add(it) }
                     }
                 }
             }
+            val names = assetList.map { it.optString("name") }
+            val pickedName = ToolsLogic.selectUpdateApkAsset(
+                names, Build.SUPPORTED_ABIS?.toList() ?: emptyList(),
+            )
+            if (pickedName == null) {
+                val hasApk = names.any { it.endsWith(".apk", ignoreCase = true) }
+                return UpdateCheckResult(
+                    "有新版本 $tag（$relChannel 渠道），但" +
+                        if (hasApk) {
+                            "发布页的 APK 没有适合本机 ABI" +
+                                "（${Build.SUPPORTED_ABIS?.joinToString("/") ?: "未知"}）的，" +
+                                "不下错包，去发布页手动选。"
+                        } else {
+                            "发布页没附 APK，没法在这里下载，去发布页看看。"
+                        },
+                )
+            }
+            val picked = assetList.first { it.optString("name") == pickedName }
+            val apkUrl = picked.optString("browser_download_url").takeIf { it.isNotBlank() }
+            val digest = picked.optString("digest").takeIf { it.isNotBlank() }
             val notes = rel.optString("body").take(300)
-            return "有新版本 $tag（$relChannel 渠道）" +
-                (if (digest.isNotEmpty()) "\n校验和：$digest" else "") +
-                (if (notes.isNotEmpty()) "\n$notes" else "") to apkUrl
+            return UpdateCheckResult(
+                message = "有新版本 $tag（$relChannel 渠道），更新包 $pickedName" +
+                    (if (digest != null) {
+                        "\n校验和：$digest（下载时交给核心，下完验包再真比对）"
+                    } else {
+                        "\n发布页没给校验和（digest）：能下载，但本页验包会拦下不安装，" +
+                            "要装得去发布页核对后手动装。"
+                    }) +
+                    (if (notes.isNotEmpty()) "\n$notes" else ""),
+                apkUrl = apkUrl,
+                digest = digest,
+                assetName = pickedName,
+            )
         }
-        "当前 $current 已是${if (wantChannel == "beta") "测试" else "正式"}渠道最新（刚查过 GitHub）。" to null
+        UpdateCheckResult(
+            "当前 $current 已是${if (wantChannel == "beta") "测试" else "正式"}渠道最新（刚查过 GitHub）。",
+        )
     } catch (e: Exception) {
-        "检查失败：${e.javaClass.simpleName} ${e.message ?: ""}。没法确认是不是最新，换网络再试。" to null
+        UpdateCheckResult(
+            "检查失败：${e.javaClass.simpleName} ${e.message ?: ""}。没法确认是不是最新，换网络再试。",
+        )
+    }
+}
+
+/**
+ * 「验包并安装」接线：按直链（兜底文件名）找下载任务，没下完如实报进度；
+ * 下完用 getPackageArchiveInfo 读包名/versionCode/签名摘要，与已装比对后
+ * 调 ToolsLogic.verifyDownloadedUpdate，返回非 null 拦下不安装并明说原因；
+ * 返回 null 才拉系统安装器。返回给界面 toast 的文案。
+ */
+@Suppress("DEPRECATION") // API<28 的 GET_SIGNATURES/signatures/versionCode 兜底
+private fun verifyAndInstallDownloadedUpdate(
+    context: Context,
+    url: String,
+    assetName: String?,
+    digest: String?,
+): String {
+    val tasks = CoreApi.fetchTasks()
+        ?: return "下载核心没响应，找不到更新包任务，稍等一下再点。"
+    val task = tasks.firstOrNull { it.url == url }
+        ?: assetName?.let { name -> tasks.firstOrNull { it.name == name } }
+        ?: return "没找到这个更新包的下载任务，可能被删了，重新下载再验。"
+    if (task.state != "done") {
+        val pct = if (task.total > 0) {
+            "（${(task.downloaded * 100 / task.total).coerceIn(0L, 100L)}%）"
+        } else ""
+        return "更新包还没下完（状态 ${task.state}$pct），下完再点验包并安装。"
+    }
+    val path = task.path?.takeIf { it.isNotBlank() && it != "null" }
+        ?: return "任务显示下完了但没拿到文件路径，没法验包，不安装。"
+    val file = File(path)
+    val pm = context.packageManager
+    val flags = if (Build.VERSION.SDK_INT >= 28) {
+        android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+    } else {
+        android.content.pm.PackageManager.GET_SIGNATURES
+    }
+    fun signerDigests(info: android.content.pm.PackageInfo?): Set<String> {
+        if (info == null) return emptySet()
+        val certs = if (Build.VERSION.SDK_INT >= 28) {
+            info.signingInfo?.apkContentsSigners?.map { it.toByteArray() }
+        } else {
+            info.signatures?.map { it.toByteArray() }
+        }
+        return certs.orEmpty().map { ToolsLogic.sha256Hex(it) }.toSet()
+    }
+    fun versionCodeOf(info: android.content.pm.PackageInfo?): Long? {
+        if (info == null) return null
+        return if (Build.VERSION.SDK_INT >= 28) info.longVersionCode
+        else info.versionCode.toLong()
+    }
+    val archive = try {
+        pm.getPackageArchiveInfo(file.absolutePath, flags)
+    } catch (e: Exception) {
+        null
+    }
+    val installed = try {
+        pm.getPackageInfo(context.packageName, flags)
+    } catch (e: Exception) {
+        null
+    }
+    val archiveSigners = signerDigests(archive)
+    val installedSigners = signerDigests(installed)
+    val block = ToolsLogic.verifyDownloadedUpdate(
+        apkFile = file,
+        expectedDigest = digest,
+        packageMatches = archive?.packageName == context.packageName,
+        versionHigher = (versionCodeOf(archive) ?: 0L) >
+            (versionCodeOf(installed) ?: appVersionCode(context)),
+        signatureMatches = archiveSigners.isNotEmpty() && archiveSigners == installedSigners,
+    )
+    if (block != null) {
+        // 校验和不对的文案写了「已删包」，真删掉才不算假承诺；删失败明说文件还在。
+        if (block.contains("校验和不对") && file.exists() && !file.delete()) {
+            return "$block（删包失败，坏包还在：$path，别手动装它）"
+        }
+        return block
+    }
+    if (Build.VERSION.SDK_INT >= 26 && !pm.canRequestPackageInstalls()) {
+        try {
+            context.startActivity(
+                Intent(
+                    android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${context.packageName}"),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        } catch (e: Exception) {
+            // 跳不过去就只靠文案说明
+        }
+        return "验包通过，但还没允许 BlankDown 安装未知应用，已跳去授权页；" +
+            "打开后回本页再点「验包并安装」。"
+    }
+    return try {
+        val uri = androidx.core.content.FileProvider.getUriForFile(
+            context, "com.liubai.downloader.fileprovider", file,
+        )
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            clipData = ClipData.newUri(context.contentResolver, file.name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        "验包通过（校验和/包名/版本/签名都对），已拉起系统安装器，最后一步在系统界面确认。"
+    } catch (e: Exception) {
+        "验包通过，但拉不起系统安装器（${e.javaClass.simpleName}），更新包在：$path"
     }
 }

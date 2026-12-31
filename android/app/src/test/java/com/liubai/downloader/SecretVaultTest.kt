@@ -66,6 +66,22 @@ class SecretVaultTest {
     }
 
     @Test
+    fun atSignInPathIsNotUserinfo() {
+        // 路径/查询里的 @ 不许误认成 userinfo（旧版全串找最后一个 @）
+        val url = "http://127.0.0.1:7890/a@b?x=1:2"
+        assertNull(SecretVault.proxyPassword(url))
+        assertEquals(url, SecretVault.stripProxyPassword(url))
+        assertEquals(url, SecretVault.redactProxy(url))
+        // 真 userinfo + 路径带 @：只动 authority 段
+        val withPass = "http://user:pass@127.0.0.1:7890/a@b"
+        assertEquals("pass", SecretVault.proxyPassword(withPass))
+        assertEquals("http://user@127.0.0.1:7890/a@b",
+            SecretVault.stripProxyPassword(withPass))
+        assertEquals("http://user:***@127.0.0.1:7890/a@b",
+            SecretVault.redactProxy(withPass))
+    }
+
+    @Test
     fun proxyUserOnlyNoPassword() {
         val url = "http://user@127.0.0.1:7890"
         assertNull(SecretVault.proxyPassword(url))

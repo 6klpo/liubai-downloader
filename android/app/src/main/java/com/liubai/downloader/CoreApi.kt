@@ -163,7 +163,13 @@ object CoreApi {
         val sequentialMode: Boolean = false,
         val note: String = "",
         val tags: List<String> = emptyList(),
+        /** 核心 error_code（批A A13）：旧核心/无错误时为空串，界面按码给中文提示。 */
+        val errorCode: String = "",
     ) {
+        /** 按 error_code 的中文处置提示；无码/未知码为 null（界面退回 error 文案）。 */
+        val errorHint: String? get() = errorCodeHint(errorCode)
+        /** 展示用错误：核心文案优先，没有文案时用 error_code 映射，不空白。 */
+        val displayError: String? get() = error?.takeIf { it.isNotBlank() } ?: errorHint
         val progress: Float
             get() = if (total > 0) (downloaded.toFloat() / total).coerceIn(0f, 1f) else 0f
         val seeding: Boolean get() = seedingFlag ?: (kind == "torrent" && state == "done")
@@ -400,6 +406,7 @@ object CoreApi {
                     hasHeaders = o.optBoolean("has_headers", false),
                     isPrivate = o.optBoolean("is_private", o.optBoolean("private", false)),
                     sequentialMode = o.optBoolean("sequential_mode", false),
+                    errorCode = o.optString("error_code").takeIf { it != "null" } ?: "",
                     note = o.optString("note").takeIf { it != "null" } ?: "",
                     tags = o.optJSONArray("tags")?.let { arr ->
                         (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { t -> t.isNotEmpty() } }
@@ -646,6 +653,155 @@ object CoreApi {
     }
 
     /**
+     * error_code -> 中文处置提示（批A A13）。码表与核心 lib.rs 对齐：
+     * 非 HTTP 七码（enospc/hash_mismatch/part_missing/login_page/write_error/
+     * multipart_byteranges/content_encoding_unsupported）+ HTTP 八码
+     * （http_401/403/404/410/416/429/503/other）。未知码返回 null，
+     * 界面退回核心 error 文案，不编造。
+     */
+    fun errorCodeHint(code: String?): String? = when (code?.trim()?.lowercase()) {
+        "enospc" -> "磁盘空间不够了，任务已暂停。清出空间后点继续，不用重新下载。"
+        "hash_mismatch" -> "文件校验和对不上，下载到的内容和预期不一致。删掉重下，或核对链接是不是换版了。"
+        "part_missing" -> "未完成文件不见了（可能被清理或移动），没法续传，只能重新下载。"
+        "login_page" -> "链接打开的是登录页不是文件。先在浏览器登录后复制真实下载链接再添加。"
+        "write_error" -> "写文件失败（存储不可用或权限问题）。检查下载目录还能不能写，再重试。"
+        "multipart_byteranges" -> "服务器把分段打包成特殊格式返回，不是文件本身，已拒绝写盘。换个直链再试。"
+        "content_encoding_unsupported" -> "服务器强制用当前版本解不了的压缩编码传输，已拒绝写盘。换个直链或稍后再试。"
+        "http_401" -> "需要登录或链接已过期（401）。重新复制带登录状态的下载链接。"
+        "http_403" -> "服务器拒绝访问（403），链接可能过期或需要登录。换新链接再试。"
+        "http_404" -> "文件不存在（404），链接已失效。确认链接没复制错，或换个来源。"
+        "http_410" -> "文件已被删除（410），链接失效，换个来源。"
+        "http_416" -> "续传位置对不上（416），文件可能已换版。删掉任务重新添加。"
+        "http_429" -> "请求太频繁被限流（429），已自动放慢稍后继续，不用手动重试。"
+        "http_503" -> "服务器暂时不可用（503），稍后自动重试。"
+        "http_other" -> "服务器返回了错误，链接可能已失效或需要登录。换新链接再试。"
+        else -> null
+    }
+
+    /** 与核心 is_permanent_error_code 同口径：这些码自动重试只会撞墙，等用户处置。 */
+    fun isPermanentErrorCode(code: String?): Boolean =
+        code?.trim()?.lowercase() in setOf(
+            "enospc", "write_error", "content_encoding_unsupported",
+            "multipart_byteranges", "login_page", "part_missing", "hash_mismatch",
+        )
+
+    /** base32（A-Z2-7）解码成字节；非法字符/长度返回 null。磁力 btih 规范化用。 */
+    fun base32Decode(text: String): ByteArray? {
+        val t = text.trim().uppercase().trimEnd('=')
+        if (t.isEmpty()) return null
+        val out = ArrayList<Byte>(t.length * 5 / 8)
+        var buffer = 0
+        var bits = 0
+        for (c in t) {
+            val v = when (c) {
+                in 'A'..'Z' -> c - 'A'
+                in '2'..'7' -> c - '2' + 26
+                else -> return null
+            }
+            buffer = (buffer shl 5) or v
+            bits += 5
+            if (bits >= 8) {
+                bits -= 8
+                out.add(((buffer shr bits) and 0xFF).toByte())
+            }
+        }
+        return ByteArray(out.size) { out[it] }
+    }
+
+    /** 百分号规范化（与核心 normalize_percent 同口径）：十六进制大写，可选解未保留字符。 */
+    private fun normalizePercent(text: String, decodeUnreserved: Boolean): String {
+        if (!text.contains('%')) return text
+        val out = StringBuilder(text.length)
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (c == '%' && i + 2 < text.length) {
+                val v = text.substring(i + 1, i + 3).toIntOrNull(16)
+                if (v != null) {
+                    val ch = v.toChar()
+                    if (decodeUnreserved && (ch.isLetterOrDigit() && ch.code < 128 ||
+                            ch == '-' || ch == '.' || ch == '_' || ch == '~')
+                    ) {
+                        out.append(ch)
+                    } else {
+                        out.append('%').append(text.substring(i + 1, i + 3).uppercase())
+                    }
+                    i += 3
+                    continue
+                }
+            }
+            out.append(c)
+            i++
+        }
+        return out.toString()
+    }
+
+    /**
+     * 去重键，与核心 link_dedup_key 同口径（批A B8 安卓侧对齐，ImportPreviewLogic
+     * 的 dedupeKey 应改为委托本函数）：
+     * - 磁力只取 xt btih，32 位 base32 转 40 位 hex（与 hex 写法同键）；
+     * - http/https 不等价（scheme 原样保留小写）；
+     * - host 小写、剥尾点；默认端口只剥本 scheme 的（http:80 / https:443，
+     *   http:443、https:80 保留）；IPv6 host 带方括号不切碎；
+     * - userinfo 保留（核心 url 串保留，带不同账号不算同一链接）；
+     * - fragment 剥掉；路径百分号解未保留字符，query 只统一十六进制大小写、
+     *   不排序不解码（签名参数顺序可能参与签名）。
+     */
+    fun linkDedupKey(url: String): String {
+        val t = url.trim()
+        if (t.startsWith("magnet:", ignoreCase = true)) {
+            val hash = Regex("xt=urn:btih:([A-Za-z0-9]+)", RegexOption.IGNORE_CASE)
+                .find(t)?.groupValues?.get(1)
+            if (hash != null) {
+                if (hash.length == 32) {
+                    base32Decode(hash)?.takeIf { it.size == 20 }?.let { bytes ->
+                        return "magnet:" + bytes.joinToString("") { "%02x".format(it) }
+                    }
+                }
+                return "magnet:" + hash.lowercase()
+            }
+            return "magnet:" + t.lowercase()
+        }
+        val noFrag = t.substringBefore('#')
+        val schemeEnd = noFrag.indexOf("://")
+        if (schemeEnd < 0) return noFrag
+        val scheme = noFrag.substring(0, schemeEnd).lowercase()
+        val rest = noFrag.substring(schemeEnd + 3)
+        val authorityEnd = rest.indexOfFirst { it == '/' || it == '?' }
+            .let { if (it < 0) rest.length else it }
+        val authority = rest.substring(0, authorityEnd)
+        var tail = rest.substring(authorityEnd)
+        val at = authority.lastIndexOf('@')
+        val userInfo = if (at >= 0) authority.substring(0, at + 1) else ""
+        val hostPort = if (at >= 0) authority.substring(at + 1) else authority
+        val host: String
+        val port: String
+        if (hostPort.startsWith("[")) {
+            val close = hostPort.indexOf(']')
+            if (close < 0) return noFrag
+            host = hostPort.substring(0, close + 1).lowercase()
+            port = if (close + 1 < hostPort.length && hostPort[close + 1] == ':') {
+                hostPort.substring(close + 2)
+            } else ""
+        } else {
+            host = hostPort.substringBefore(':').lowercase().trimEnd('.')
+            port = hostPort.substringAfter(':', "")
+        }
+        val isDefaultPort = (scheme == "http" && port == "80") ||
+            (scheme == "https" && port == "443")
+        val portPart = if (port.isEmpty() || isDefaultPort) "" else ":$port"
+        if (tail.isEmpty()) tail = "/"
+        val q = tail.indexOf('?')
+        tail = if (q >= 0) {
+            normalizePercent(tail.substring(0, q), decodeUnreserved = true) +
+                "?" + normalizePercent(tail.substring(q + 1), decodeUnreserved = false)
+        } else {
+            normalizePercent(tail, decodeUnreserved = true)
+        }
+        return "$scheme://$userInfo$host$portPart$tail"
+    }
+
+    /**
      * 核心响应是否真成功：核心所有响应都是 HTTP 200，成败在 body 的
      * ok 字段里（json_response 不设状态码）。旧版只看 HTTP 层，删除
      * 不存在的任务/暂停失败都报成功（假成功）。无 ok 字段按旧核心
@@ -686,23 +842,15 @@ object CoreApi {
         )
 
     /**
-     * 单任务限速（KB/s，0=不限）。依次试核心可能的接口名，哪个返回 2xx 用哪个；
-     * 全部 404 说明当前核心还不支持，返回 false，界面要明说，不能假装生效。
+     * 单任务限速（KB/s，0=不限）。核心真路由只有 speed-limit（批A A13 核查），
+     * 不再依次试 limit/set-limit/speed_limit 三个必然 ok:false 的假动作名。
+     * 核心没回 ok:true 返回 false，界面要明说，不能假装生效。
      */
     fun setTaskSpeedLimit(id: Long, kbps: Long): Boolean {
-        val body = JSONObject()
-            .put("speed_limit_kbps", kbps)
-            .put("limit_kbps", kbps)
-            .put("kbps", kbps)
-        for (action in listOf("limit", "speed-limit", "set-limit", "speed_limit")) {
-            val r = requestRaw("POST", "/api/task/$id/$action", body) ?: return false
-            if (r.first in 200..299) {
-                // 核心若回 ok:false 也算没生效
-                val ok = try { JSONObject(r.second).optBoolean("ok", true) } catch (e: Exception) { true }
-                if (ok) return true
-            }
-        }
-        return false
+        val body = JSONObject().put("speed_limit_kbps", kbps)
+        val r = requestRaw("POST", "/api/task/$id/speed-limit", body) ?: return false
+        if (r.first !in 200..299) return false
+        return try { JSONObject(r.second).optBoolean("ok", false) } catch (e: Exception) { false }
     }
 
     /**
@@ -745,13 +893,25 @@ object CoreApi {
         return ok
     }
 
+    /**
+     * 备注/标签路由（批A A5）：核心真路由是 note-tags，旧安卓发的 note
+     * 核心不认、保存必失败。先发 note-tags；核心回 ok:false/404 时再试旧名
+     * note 兼容可能只认旧名的核心，两端任一认即可。
+     */
+    fun noteTagsPaths(id: Long): List<String> =
+        listOf("/api/task/$id/note-tags", "/api/task/$id/note")
+
     /** 备注/标签（批7 P1-44）：核心存，界面编辑；核心没回 ok 返回 false 不假装存了。 */
     fun setNoteTags(id: Long, note: String, tags: List<String>): Boolean {
         val body = JSONObject().put("note", note)
             .put("tags", org.json.JSONArray(tags))
-        val r = requestRaw("POST", "/api/task/$id/note", body) ?: return false
-        if (r.first !in 200..299) return false
-        return try { JSONObject(r.second).optBoolean("ok", false) } catch (e: Exception) { false }
+        for (path in noteTagsPaths(id)) {
+            val r = requestRaw("POST", path, body) ?: return false
+            if (r.first in 200..299 &&
+                try { JSONObject(r.second).optBoolean("ok", false) } catch (e: Exception) { false }
+            ) return true
+        }
+        return false
     }
 
     /** 换链接（批4 P1-47）：核心 replace-url 优先，旧链接失效时保进度换新。 */
@@ -776,38 +936,111 @@ object CoreApi {
         return try { JSONObject(r.second).optBoolean("ok", false) } catch (e: Exception) { false }
     }
 
-    /** 测代理（批7 P1-3）：核心真实走代理探目标，界面只报脱敏结果。 */
+    /**
+     * 测代理请求字段（批A A10）：proxy_url 永远带上输入框当前值——哪怕是空串
+     * （空串 = 测直连），核心据此测输入值而不是已保存设置；字段缺失才表示
+     * 测已保存值。纯函数便于单测锁契约。
+     */
+    fun proxyTestFields(inputProxyUrl: String): Map<String, String> =
+        mapOf("proxy_url" to inputProxyUrl.trim())
+
+    /**
+     * 解析测代理响应（批A A10）：耗时字段核心回 ms，旧安卓读 elapsed_ms
+     * 永远读不到；两名都认、ms 优先。纯字符串解析不依赖 org.json，单测可覆盖。
+     */
+    fun parseProxyTestResponse(text: String, inputProxyUrl: String): String {
+        val ok = Regex(""""ok"\s*:\s*true""").containsMatchIn(text)
+        if (!ok) {
+            val err = jsonStringField(text, "error")
+            return "代理不通：${err?.takeIf { it.isNotEmpty() } ?: "核心没给出原因"}"
+        }
+        val input = inputProxyUrl.trim()
+        if (input.isEmpty()) {
+            return jsonStringField(text, "message")?.takeIf { it.isNotEmpty() }
+                ?: "当前直连（没设代理），输入框是空的，测的是直连。"
+        }
+        val ms = Regex(""""ms"\s*:\s*(\d+)""").find(text)?.groupValues?.get(1)?.toLongOrNull()
+            ?: Regex(""""elapsed_ms"\s*:\s*(\d+)""").find(text)?.groupValues?.get(1)?.toLongOrNull()
+        return "代理通了${if (ms != null) "（${ms} 毫秒）" else ""}：${SecretVault.redactProxy(input)}"
+    }
+
+    /** 从 JSON 文本抠一个字符串字段（容忍转义）；抠不到返回 null。 */
+    fun jsonStringField(text: String, name: String): String? {
+        val m = Regex(""""${Regex.escape(name)}"\s*:\s*"((?:\\.|[^"\\])*)"""").find(text)
+            ?: return null
+        val raw = m.groupValues[1]
+        if (!raw.contains('\\')) return raw
+        val out = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val c = raw[i]
+            if (c == '\\' && i + 1 < raw.length) {
+                when (val n = raw[i + 1]) {
+                    'n' -> { out.append('\n'); i += 2 }
+                    't' -> { out.append('\t'); i += 2 }
+                    'r' -> { out.append('\r'); i += 2 }
+                    'u' -> {
+                        val hex = raw.substring(i + 2, minOf(i + 6, raw.length))
+                        val code = hex.toIntOrNull(16)
+                        if (code != null && hex.length == 4) {
+                            out.append(code.toChar()); i += 6
+                        } else { out.append(n); i += 2 }
+                    }
+                    else -> { out.append(n); i += 2 }
+                }
+            } else {
+                out.append(c); i++
+            }
+        }
+        return out.toString()
+    }
+
+    /**
+     * 测代理（批7 P1-3，批A A10 修）：测的是输入框当前值（proxy_url 随请求
+     * 发给核心一次性探活、不落盘），不是已保存设置；改了没保存也能测。
+     */
     fun testProxy(proxyUrl: String): String {
-        val body = JSONObject().put("proxy_url", proxyUrl)
+        val body = JSONObject()
+        for ((k, v) in proxyTestFields(proxyUrl)) body.put(k, v)
         val r = requestRaw("POST", "/api/proxy/test", body)
             ?: return "下载核心没响应，没法测代理。"
         if (r.first !in 200..299) {
             return "核心测代理接口还没落地（HTTP ${r.first}）。先保存代理，再新建一个小文件任务试下。"
         }
-        return try {
-            val o = JSONObject(r.second)
-            if (o.optBoolean("ok", false)) {
-                val ms = o.optLong("elapsed_ms", -1)
-                "代理通了${if (ms >= 0) "（${ms} 毫秒）" else ""}：${SecretVault.redactProxy(proxyUrl)}"
-            } else {
-                "代理不通：${o.optString("error").ifEmpty { "核心没给出原因" }}"
-            }
-        } catch (e: Exception) {
-            "测代理结果没读懂。"
+        return parseProxyTestResponse(r.second, proxyUrl)
+    }
+
+    /** 备份预览响应拼摘要（纯函数）：核心回 tasks/duplicates/has_settings 等计数。 */
+    fun backupPreviewSummary(text: String): String? {
+        if (!Regex(""""ok"\s*:\s*true""").containsMatchIn(text)) return null
+        fun num(name: String): Long? =
+            Regex(""""$name"\s*:\s*(\d+)""").find(text)?.groupValues?.get(1)?.toLongOrNull()
+        val tasks = num("tasks") ?: return null
+        val dup = num("duplicates") ?: 0
+        val bad = num("bad_tasks") ?: 0
+        val hasSettings = Regex(""""has_settings"\s*:\s*true""").containsMatchIn(text)
+        return buildString {
+            append("备份里有 $tasks 个任务")
+            if (dup > 0) append("，其中 $dup 个和现有任务重复")
+            if (bad > 0) append("，$bad 个任务记录已损坏会跳过")
+            append(if (hasSettings) "，含设置。" else "，不含设置。")
         }
     }
 
-    /** 核心备份预览/导入（批2 P0-30 canonical 通道）；核心未落地返回 null，界面走 legacy 通道。 */
+    /**
+     * 核心备份预览（批A A13 修路由）：核心没有 /api/backup/preview，
+     * 真路由是 POST /api/backup/import 带 preview:true，备份对象本身作
+     * 请求体。解析不了/核心没回 ok 返回 null，界面走 legacy 通道。
+     */
     fun coreBackupPreview(jsonText: String): String? {
-        val body = JSONObject().put("backup", jsonText)
-        val r = requestRaw("POST", "/api/backup/preview", body) ?: return null
-        if (r.first !in 200..299) return null
-        return try {
-            val o = JSONObject(r.second)
-            if (o.optBoolean("ok", false)) o.optString("summary").takeIf { it.isNotEmpty() } else null
+        val body = try {
+            JSONObject(jsonText).put("preview", true)
         } catch (e: Exception) {
-            null
+            return null
         }
+        val r = requestRaw("POST", "/api/backup/import", body) ?: return null
+        if (r.first !in 200..299) return null
+        return backupPreviewSummary(r.second)
     }
 
     /** 核心累计统计（批7 P1-43）；没回 ok 返回 null，界面只标现存记录口径。 */
@@ -823,15 +1056,11 @@ object CoreApi {
 
     /** 任务重命名（核心接口）；不支持返回 false。界面不再本地改文件名（批7 P1-31）。 */
     fun renameTask(id: Long, newName: String): Boolean {
-        val body = JSONObject().put("name", newName).put("new_name", newName).put("filename", newName)
-        for (action in listOf("rename", "set-name")) {
-            val r = requestRaw("POST", "/api/task/$id/$action", body) ?: return false
-            if (r.first in 200..299) {
-                val ok = try { JSONObject(r.second).optBoolean("ok", true) } catch (e: Exception) { true }
-                if (ok) return true
-            }
-        }
-        return false
+        // 核心真路由只有 rename、只读 name/new_name（批A A13 核查），不试假动作名
+        val body = JSONObject().put("name", newName)
+        val r = requestRaw("POST", "/api/task/$id/rename", body) ?: return false
+        if (r.first !in 200..299) return false
+        return try { JSONObject(r.second).optBoolean("ok", false) } catch (e: Exception) { false }
     }
 
     /** 清理已完成记录（文件保留）；includeError 连失败记录一起清。返回清掉条数，失败 -1。 */
@@ -1043,11 +1272,21 @@ object CoreApi {
             .put("auto_install_apk", s.autoInstallApk)
             .put("network_auto_retry", s.networkAutoRetry)
         val text = request("POST", "/api/settings", body)
-            ?: return "下载核心没响应，设置可能没保存。"
-        return try {
-            val o = JSONObject(text)
-            if (o.optBoolean("ok")) null else o.optNullableString("error") ?: "设置保存失败。"
-        } catch (e: Exception) { null }
+        return saveSettingsResult(text)
+    }
+
+    /**
+     * 保存设置响应判定（批A A8）：只有明确 ok:true 算成功。核心回非 JSON
+     * （代理拦截页/核心半死）、缺 ok、ok:false 一律算失败并给文案，
+     * 界面据此回滚报错——旧版解析异常返回 null（=成功）是假成功。
+     * 纯字符串判定不依赖 org.json，单测可覆盖。
+     */
+    fun saveSettingsResult(text: String?): String? = when {
+        text == null -> "下载核心没响应，设置可能没保存。"
+        Regex(""""ok"\s*:\s*true""").containsMatchIn(text) -> null
+        Regex(""""ok"\s*:\s*false""").containsMatchIn(text) ->
+            jsonStringField(text, "error")?.takeIf { it.isNotEmpty() } ?: "设置保存失败。"
+        else -> "设置没确认保存：核心回的内容读不懂，改动已回滚，稍后再试。"
     }
 
     /**

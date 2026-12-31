@@ -107,6 +107,52 @@ fun appVersionCode(context: Context): Long = try {
     0L
 }
 
+/**
+ * A6：设置保存只回写 tracker 手填层，绝不把合并有效列表整表发回。
+ * settings.btTrackers 是核心镜像的订阅层+手填层合并列表；任何一页拨开关都会
+ * 把整个 Settings 发回保存，若原样带上合并列表，订阅条目会被核心写进手填层，
+ * 之后一键更新订阅也删不掉。本机已知手填层时，这里统一替换成手填层再上交；
+ * 未知时原样上交（不拿空串冒充手填层、免得清掉核心里以前手填的），
+ * 等用户在种子页明确保存一次手填层后即进入已知状态。
+ */
+private fun guardedSettingsChange(
+    context: Context,
+    onSettingsChange: (CoreApi.Settings) -> Unit,
+): (CoreApi.Settings) -> Unit = { next ->
+    val manual = UiPrefs.trackerManual(context)
+    onSettingsChange(
+        if (manual != null && next.btTrackers != manual) next.copy(btTrackers = manual)
+        else next,
+    )
+}
+
+/**
+ * A8：本地偏好保存失败要回滚界面并报错，不假成功。
+ * 先改状态再同步落盘；落盘失败执行 rollback 把状态改回去并弹提示。
+ */
+private fun saveUiPrefsOrRollback(context: Context, rollback: () -> Unit) {
+    if (!UiPrefs.save(context)) {
+        rollback()
+        Toast.makeText(context, "设置没保存上（本机存储写入失败），已恢复原样", Toast.LENGTH_LONG).show()
+    }
+}
+
+/**
+ * C5：Android 16 高级保护是否开启（反射查，低版本/查不到一律当未开启）。
+ * 只用于给侧载更新加针对性提示，不引导绕过、不申请重权限。
+ */
+private fun advancedProtectionEnabled(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT < 36) return false
+    return try {
+        val cls = Class.forName("android.security.advancedprotection.AdvancedProtectionManager")
+        val mgr = context.getSystemService(cls) ?: return false
+        val m = cls.getMethod("isAdvancedProtectionEnabled")
+        m.invoke(mgr) as? Boolean ?: false
+    } catch (e: Throwable) {
+        false
+    }
+}
+
 @Composable
 fun SettingsScreen(
     pal: Pal,
@@ -331,6 +377,8 @@ fun SettingsSubPage(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // A6：所有子页的设置变更先过手填层守卫，合并有效列表不许整表回写
+    val guardedChange = guardedSettingsChange(context, onSettingsChange)
     val title = when (page) {
         "appearance" -> "外观"
         "clipboard" -> "剪贴板识别"
@@ -362,14 +410,14 @@ fun SettingsSubPage(
             Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 when (page) {
                     "appearance" -> AppearancePage(pal, themeMode, accent, onThemeModeChange, onAccentChange)
-                    "clipboard" -> ClipboardPage(pal, settings, onSettingsChange)
-                    "download" -> DownloadSettingsPage(pal, settings, onSettingsChange)
-                    "classify" -> ClassifyPage(pal, settings, onSettingsChange)
-                    "storage" -> StoragePage(pal, settings, onSettingsChange)
-                    "network" -> NetworkPage(pal, settings, onSettingsChange)
-                    "torrent" -> TorrentPage(pal, settings, onSettingsChange)
-                    "system" -> SystemPage(pal, settings, hasActiveTasks, onSettingsChange)
-                    "backup" -> BackupPage(pal, tasks, settings, onSettingsChange, onRefresh)
+                    "clipboard" -> ClipboardPage(pal, settings, guardedChange)
+                    "download" -> DownloadSettingsPage(pal, settings, guardedChange)
+                    "classify" -> ClassifyPage(pal, settings, guardedChange)
+                    "storage" -> StoragePage(pal, settings, guardedChange)
+                    "network" -> NetworkPage(pal, settings, guardedChange)
+                    "torrent" -> TorrentPage(pal, settings, guardedChange)
+                    "system" -> SystemPage(pal, settings, hasActiveTasks, guardedChange)
+                    "backup" -> BackupPage(pal, tasks, settings, guardedChange, onRefresh)
                     "privacy" -> PrivacyPage(pal)
                     "tools" -> ToolsPage(pal, tasks, settings, onRefresh)
                     else -> AboutPage(pal)
@@ -554,7 +602,9 @@ private fun AppearancePage(
                         shape = RoundedCornerShape(16.dp),
                         color = if (selected) pal.primary.copy(alpha = 0.14f) else pal.chipBg,
                         modifier = Modifier.weight(1f).clickable {
-                            UiPrefs.themePack = idx; UiPrefs.save(context)
+                            val prevPack = UiPrefs.themePack
+                            UiPrefs.themePack = idx
+                            saveUiPrefsOrRollback(context) { UiPrefs.themePack = prevPack }
                         },
                     ) {
                         Column(
@@ -609,25 +659,48 @@ private fun AppearancePage(
         else "1000 进制，如 1.57 MB（打开用 1024 进制的 MiB）",
         UiPrefs.sizeUnitBinary,
     ) {
-        UiPrefs.sizeUnitBinary = it; UiPrefs.save(context)
+        val prev = UiPrefs.sizeUnitBinary
+        UiPrefs.sizeUnitBinary = it
+        saveUiPrefsOrRollback(context) { UiPrefs.sizeUnitBinary = prev }
     }
+    // 滑杆拖动只改状态、松手才落盘（旧版每帧全量写 16 个键）；落盘失败回滚到上次保存值
+    var savedFontScale by remember { mutableStateOf(UiPrefs.fontScale) }
     Text("字体大小：${(UiPrefs.fontScale * 100).toInt()}%", color = pal.text, fontWeight = FontWeight.SemiBold)
-    NiceSlider(pal, 
+    NiceSlider(pal,
         value = UiPrefs.fontScale,
-        onValueChange = { UiPrefs.fontScale = it; UiPrefs.save(context) },
+        onValueChange = { UiPrefs.fontScale = it },
+        onValueChangeFinished = {
+            if (UiPrefs.save(context)) savedFontScale = UiPrefs.fontScale
+            else {
+                UiPrefs.fontScale = savedFontScale
+                Toast.makeText(context, "字体大小没保存上，已恢复原样", Toast.LENGTH_LONG).show()
+            }
+        },
         valueRange = 0.85f..1.3f, steps = 8,
     )
+    var savedUiScale by remember { mutableStateOf(UiPrefs.uiScale) }
     Text("界面缩放：${(UiPrefs.uiScale * 100).toInt()}%（间距和图标一起变）", color = pal.text, fontWeight = FontWeight.SemiBold)
-    NiceSlider(pal, 
+    NiceSlider(pal,
         value = UiPrefs.uiScale,
-        onValueChange = { UiPrefs.uiScale = it; UiPrefs.save(context) },
+        onValueChange = { UiPrefs.uiScale = it },
+        onValueChangeFinished = {
+            if (UiPrefs.save(context)) savedUiScale = UiPrefs.uiScale
+            else {
+                UiPrefs.uiScale = savedUiScale
+                Toast.makeText(context, "界面缩放没保存上，已恢复原样", Toast.LENGTH_LONG).show()
+            }
+        },
         valueRange = 0.85f..1.2f, steps = 6,
     )
     SwitchRow(pal, "紧凑列表", "打开后任务卡片更矮、一屏看更多；关掉是舒适密度，字大一点。", UiPrefs.compactList) {
-        UiPrefs.compactList = it; UiPrefs.save(context)
+        val prev = UiPrefs.compactList
+        UiPrefs.compactList = it
+        saveUiPrefsOrRollback(context) { UiPrefs.compactList = prev }
     }
     SwitchRow(pal, "隐藏任务来源", "打开后列表不显示 HTTP/BT、详情不显示来源地址，截图分享时不泄漏链接。", UiPrefs.hideSource) {
-        UiPrefs.hideSource = it; UiPrefs.save(context)
+        val prev = UiPrefs.hideSource
+        UiPrefs.hideSource = it
+        saveUiPrefsOrRollback(context) { UiPrefs.hideSource = prev }
     }
     Text("动画", color = pal.text, fontWeight = FontWeight.SemiBold)
     val motion = UiPrefs.motionSettingState
@@ -1267,8 +1340,27 @@ private fun TorrentPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
     SwitchRow(pal, "DHT 找源", "打开后不用 tracker 也能找到 peer，冷门种子更容易下；代价是多一点网络开销，改完重启应用生效。", settings.btDht) {
         onSettingsChange(settings.copy(btDht = it))
     }
-    var trackers by remember(settings.btTrackers) { mutableStateOf(settings.btTrackers) }
-    Text("额外 Tracker（每行一个）", color = pal.text, fontWeight = FontWeight.SemiBold)
+    // A6：手填层与订阅层分开。编辑框只装手填层，保存只回写手填层；
+    // settings.btTrackers 是订阅+手填合并的有效列表，只读展示，绝不整表发回，
+    // 否则订阅条目会被复制进手填层、一键更新后也删不掉旧的。
+    var manualKnown by remember { mutableStateOf(UiPrefs.trackerManual(context) != null) }
+    var trackers by remember {
+        mutableStateOf(UiPrefs.trackerManual(context) ?: "")
+    }
+    Text("我手填的 Tracker（每行一个）", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        "手填的和一键更新拉来的订阅列表是两层：一键更新只换订阅层，不会冲掉手填的；" +
+            "保存这里也只改手填层。私有种子只用自带 Tracker，不外加这两层。",
+        color = pal.sub, fontSize = 13.sp,
+    )
+    if (!manualKnown) {
+        Text(
+            "还没在本机保存过手填层：以前手填的（如有）混在下面生效列表里分不出来。" +
+                "点「保存手填 Tracker」后以框里内容为准，所以保存前先把要保留的手填条目填进来；" +
+                "只想用订阅列表就保持空框保存。订阅层不受这里影响。",
+            color = pal.sub, fontSize = 13.sp,
+        )
+    }
     OutlinedTextField(
         value = trackers,
         onValueChange = { trackers = it },
@@ -1283,18 +1375,37 @@ private fun TorrentPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
         Button(
             onClick = {
                 val report = ImportPreviewLogic.validateTrackers(trackers)
+                if (report.badLines.isNotEmpty()) {
+                    // A8：有坏行就不提交、不报成功，原文留在框里改
+                    Toast.makeText(
+                        context,
+                        "没保存：第 ${report.badLines.joinToString("、")} 行格式不对，改好再保存",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return@Button
+                }
                 val (capped, over) = ImportPreviewLogic.capTrackers(report.valid)
-                onSettingsChange(settings.copy(btTrackers = capped.joinToString("\n")))
+                val manualText = capped.joinToString("\n")
+                if (!UiPrefs.saveTrackerManual(context, manualText)) {
+                    Toast.makeText(
+                        context, "手填 Tracker 没保存上（本机存储写入失败），没提交给下载核心",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return@Button
+                }
+                manualKnown = true
+                trackers = manualText
+                onSettingsChange(settings.copy(btTrackers = manualText))
                 Toast.makeText(
                     context,
-                    "Tracker 保存回报：${report.summary()}" +
+                    "手填 Tracker 已提交保存（${report.summary()}" +
                         if (over > 0) "，超 64 条截断 $over 条" else "" +
-                        "。重启应用后新会话生效",
+                        "）。核心没确认保存时会提示并回滚；重启应用后新会话生效",
                     Toast.LENGTH_LONG,
                 ).show()
             },
             shape = RoundedCornerShape(14.dp),
-        ) { Text("保存 Tracker") }
+        ) { Text("保存手填 Tracker") }
         Button(
             onClick = {
                 if (updatingTrackers) return@Button
@@ -1302,19 +1413,38 @@ private fun TorrentPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: 
                 scope.launch {
                     val (msg, fresh) = withContext(Dispatchers.IO) { CoreApi.updateTrackers() }
                     updatingTrackers = false
-                    if (fresh != null) {
-                        trackers = fresh
-                        onSettingsChange(settings.copy(btTrackers = fresh))
-                    }
-                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    // A6：一键更新只换核心的订阅层。fresh 是合并有效列表，
+                    // 绝不写进编辑框、绝不 onSettingsChange 整表发回（那会污染手填层）。
+                    Toast.makeText(
+                        context,
+                        msg + if (fresh != null) " 手填层没动，生效列表重新打开本页刷新。" else "",
+                        Toast.LENGTH_LONG,
+                    ).show()
                 }
             },
             shape = RoundedCornerShape(14.dp),
-        ) { Text(if (updatingTrackers) "更新中…" else "一键更新 Tracker") }
+        ) { Text(if (updatingTrackers) "更新中…" else "一键更新订阅 Tracker") }
+    }
+    val effectiveLines = settings.btTrackers.lines().filter { it.isNotBlank() }
+    var showEffective by remember { mutableStateOf(false) }
+    // 刚保存过设置时本地 btTrackers 暂时是手填层（守卫只回写手填层），
+    // 合并列表要等核心下次下发才刷新；订阅层仍在核心里，没被删，别误报条数。
+    val effectiveStale = manualKnown && settings.btTrackers == trackers
+    Text(
+        if (effectiveStale) "生效列表待核心刷新（订阅层+手填层合并，只读；订阅层没被删）"
+        else "当前生效 ${effectiveLines.size} 条（订阅层+手填层合并，只读）",
+        color = pal.text, fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.clickable { showEffective = !showEffective },
+    )
+    if (showEffective) {
+        Text(
+            effectiveLines.joinToString("\n").ifEmpty { "（空：新种子只靠 DHT 和自带 Tracker）" },
+            color = pal.sub, fontSize = 12.sp,
+        )
     }
     Text(
-        "已内置一批公开 Tracker，一键更新会联网拉最新列表替换；手动填的保存后重启应用（新会话）生效。" +
-            "安卓版走 DHT 和 HTTP tracker，HTTPS tracker 保留但不生效。私有种子只用自带 Tracker，不外加公开列表。",
+        "已内置一批公开 Tracker，一键更新会联网拉最新列表替换订阅层；手动填的保存后重启应用（新会话）生效。" +
+            "安卓版走 DHT 和 HTTP tracker，HTTPS tracker 保留但不生效。",
         color = pal.sub, fontSize = 13.sp,
     )
 }
@@ -1388,6 +1518,11 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, hasActiveTasks: Boo
 
     // v0.2.13 通知开关并入系统与后台（通知单独一页已删）
     Text("通知与自动打开", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        "权限都推迟到用到时才问：通知在第一次下载时问，安装未知应用在打开自动安装时问，" +
+            "电池放行只在这里引导。拒绝也能正常下载，只是通知栏看不到进度和完成提醒。",
+        color = pal.sub, fontSize = 13.sp,
+    )
     val notifyGranted = remember(tick) {
         Build.VERSION.SDK_INT < 33 ||
             context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
@@ -1406,10 +1541,18 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, hasActiveTasks: Boo
             )
         }
         if (!notifyGranted) {
+            // C5：权限不在首启硬弹，只在用到时情境申请；问过且被永久拒绝
+            // （不再显示说明）时系统框点了也没反应，直接去系统设置。
+            val act = context as? android.app.Activity
+            val permanentlyDenied = act != null && Build.VERSION.SDK_INT >= 33 &&
+                UiPrefs.notifyAsked(context) &&
+                !act.shouldShowRequestPermissionRationale(
+                    android.Manifest.permission.POST_NOTIFICATIONS,
+                )
             Button(
                 onClick = {
-                    val act = context as? android.app.Activity
-                    if (act != null && Build.VERSION.SDK_INT >= 33) {
+                    if (act != null && Build.VERSION.SDK_INT >= 33 && !permanentlyDenied) {
+                        UiPrefs.markNotifyAsked(context)
                         act.requestPermissions(
                             arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1,
                         )
@@ -1418,7 +1561,7 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, hasActiveTasks: Boo
                     }
                 },
                 shape = RoundedCornerShape(14.dp),
-            ) { Text("允许通知") }
+            ) { Text(if (permanentlyDenied) "去系统设置允许" else "允许通知") }
         }
     }
     // 功课第 2 件（2026-12-29）通知自检行：权限给了但通知栏还是没有，多半是
@@ -1498,18 +1641,36 @@ private fun SystemPage(pal: Pal, settings: CoreApi.Settings, hasActiveTasks: Boo
             } catch (e: Exception) { openAppDetails(context) }
         }
     }
+    if (advancedProtectionEnabled(context)) {
+        Text(
+            "检测到系统高级保护已开启：它会拦侧载安装和更新，APK 下完也可能装不上，" +
+                "已装的 BlankDown 不受影响。要装新版，先在系统设置里暂停高级保护再安装，" +
+                "装完记得恢复；不要为装应用去关 Play Protect。",
+            color = pal.sub, fontSize = 13.sp,
+        )
+    }
     SwitchRow(pal, "下载失败通知", "任务失败时发一条系统通知并带失败原因，方便及时重试；关掉失败了也不提醒。", settings.notifyOnError) {
         onSettingsChange(settings.copy(notifyOnError = it))
     }
     SwitchRow(pal, "提示音", "完成/失败通知响一声（常驻进度不响）；关掉只弹通知不响。", UiPrefs.notifySound) {
-        UiPrefs.notifySound = it; UiPrefs.save(context)
+        val prev = UiPrefs.notifySound
+        UiPrefs.notifySound = it
+        saveUiPrefsOrRollback(context) { UiPrefs.notifySound = prev }
     }
     SwitchRow(pal, "震动", "完成/失败通知震一下；关掉不震。", UiPrefs.notifyVibrate) {
-        UiPrefs.notifyVibrate = it; UiPrefs.save(context)
+        val prev = UiPrefs.notifyVibrate
+        UiPrefs.notifyVibrate = it
+        saveUiPrefsOrRollback(context) { UiPrefs.notifyVibrate = prev }
     }
     SwitchRow(pal, "远程日志", "默认开（同意后）：每次下载的关键事件脱敏后上传改进下载。链接只记域名；关掉立刻停止并删本地队列。同意状态和隐私政策在「隐私」页。", UiPrefs.remoteLogEnabled) {
-        UiPrefs.remoteLogEnabled = it; UiPrefs.save(context)
-        if (it) RemoteLog.maybeFlush(context) else RemoteLog.clearQueue(context)
+        val prev = UiPrefs.remoteLogEnabled
+        UiPrefs.remoteLogEnabled = it
+        if (UiPrefs.save(context)) {
+            if (it) RemoteLog.maybeFlush(context) else RemoteLog.clearQueue(context)
+        } else {
+            UiPrefs.remoteLogEnabled = prev
+            Toast.makeText(context, "远程日志开关没保存上，已恢复原样", Toast.LENGTH_LONG).show()
+        }
     }
 
 }
@@ -1740,7 +1901,17 @@ private fun BackupPage(
                 val sanitized = BackupLogic.sanitizeRestoredDirs(
                     settings, restoredSettings,
                 ) { dir -> File(dir).let { it.isDirectory && it.canWrite() } }
-                val effective = BackupLogic.applyStrategy(settings, sanitized, strategy)
+                val merged = BackupLogic.applyStrategy(settings, sanitized, strategy)
+                // A6：备份文件里只有合并列表、分不清层。本机已知手填层就保留本机手填层
+                // 不被备份的合并列表污染；本机未知（多半换机恢复）才把备份列表明确
+                // 记为手填层保住条目，订阅层另行一键更新。之后保存只回写手填层。
+                val localManual = UiPrefs.trackerManual(context)
+                val effective = if (localManual != null) {
+                    merged.copy(btTrackers = localManual)
+                } else {
+                    UiPrefs.saveTrackerManual(context, merged.btTrackers)
+                    merged
+                }
                 settingsErr = withContext(Dispatchers.IO) { CoreApi.saveSettings(effective) }
                 if (settingsErr != null) {
                     Toast.makeText(
@@ -1937,7 +2108,11 @@ private fun BackupPage(
                 var deleted = 0
                 var settingsErr: String? = null
                 withContext(Dispatchers.IO) {
-                    settingsErr = snapshot.settings?.let { CoreApi.saveSettings(it) }
+                    // A6：快照里的 btTrackers 是合并有效列表，已知手填层时只回写手填层
+                    val undoSettings = snapshot.settings?.let { snap ->
+                        UiPrefs.trackerManual(context)?.let { snap.copy(btTrackers = it) } ?: snap
+                    }
+                    settingsErr = undoSettings?.let { CoreApi.saveSettings(it) }
                     if (settingsErr == null) {
                         tasks.filter { it.url in toDeleteUrls }.forEach {
                             if (CoreApi.deleteTask(it.id, false)) deleted++
@@ -2111,6 +2286,16 @@ private fun AboutPage(pal: Pal) {
     }
     if (showPolicy) PrivacyPolicyDialog(pal) { showPolicy = false }
     Text("检查更新跳到 GitHub 发布页看最新版；导出日志把安卓层运行记录分享出去，排查后台被杀等问题时用。", color = pal.sub, fontSize = 13.sp)
+    Text(
+        if (advancedProtectionEnabled(context)) {
+            "检测到系统高级保护已开启：新版 APK 下载没问题，但侧载安装/更新会被它拦下，" +
+                "已装版本照常能用。要更新，先在系统设置里暂停高级保护再安装，装完恢复。"
+        } else {
+            "安卓 16 高级保护开启时，侧载安装/更新会被系统拦下（已装版本不受影响）；" +
+                "装不上新版时先查它，在系统设置里暂停后再装，装完恢复。"
+        },
+        color = pal.sub, fontSize = 13.sp,
+    )
     if (confirmShareLog) {
         AlertDialog(
             onDismissRequest = { confirmShareLog = false },
@@ -2149,6 +2334,7 @@ fun NiceSlider(
     valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
     steps: Int = 0,
     modifier: Modifier = Modifier,
+    onValueChangeFinished: (() -> Unit)? = null,
 ) {
     var dragging by remember { mutableStateOf(false) }
     // 动画档位真生效（批A）：减少动画时拇指缩放直接到位，不跑弹簧
@@ -2176,8 +2362,8 @@ fun NiceSlider(
                         dragging = true
                         onValueChange(snap(valueRange.start + span * (offset.x / size.width).coerceIn(0f, 1f)))
                     },
-                    onDragEnd = { dragging = false },
-                    onDragCancel = { dragging = false },
+                    onDragEnd = { dragging = false; onValueChangeFinished?.invoke() },
+                    onDragCancel = { dragging = false; onValueChangeFinished?.invoke() },
                 ) { change, _ ->
                     change.consume()
                     onValueChange(snap(valueRange.start + span * (change.position.x / size.width).coerceIn(0f, 1f)))
@@ -2186,6 +2372,7 @@ fun NiceSlider(
             .pointerInput(valueRange, steps) {
                 detectTapGestures { offset ->
                     onValueChange(snap(valueRange.start + span * (offset.x / size.width).coerceIn(0f, 1f)))
+                    onValueChangeFinished?.invoke()
                 }
             },
         contentAlignment = Alignment.CenterStart,
@@ -2236,7 +2423,7 @@ fun SwitchRow(pal: Pal, title: String, subtitle: String, checked: Boolean, onCha
 @Composable
 private fun CustomColorPicker(pal: Pal) {
     val context = LocalContext.current
-    val initial = remember { Color(UiPrefs.customColor) }
+    var savedColor by remember { mutableStateOf(UiPrefs.customColor) }
     var hue by remember {
         mutableStateOf(
             run {
@@ -2267,7 +2454,15 @@ private fun CustomColorPicker(pal: Pal) {
     fun apply(h: Float, s: Float, v: Float) {
         hue = h; sat = s; value = v
         UiPrefs.customColor = Color.hsv(h, s, v).toArgb()
-        UiPrefs.save(context)
+        // 拖动中不落盘，松手由 onValueChangeFinished 保存（旧版每帧全量写）
+    }
+    fun saveColorOrRollback() {
+        if (UiPrefs.save(context)) {
+            savedColor = UiPrefs.customColor
+        } else {
+            UiPrefs.customColor = savedColor
+            Toast.makeText(context, "自定义颜色没保存上，已恢复原样", Toast.LENGTH_LONG).show()
+        }
     }
     val current = Color(UiPrefs.customColor)
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2296,11 +2491,11 @@ private fun CustomColorPicker(pal: Pal) {
                 ),
             ),
     )
-    NiceSlider(pal, value = hue, onValueChange = { apply(it, sat, value) }, valueRange = 0f..360f)
+    NiceSlider(pal, value = hue, onValueChange = { apply(it, sat, value) }, valueRange = 0f..360f, onValueChangeFinished = { saveColorOrRollback() })
     Text("鲜艳程度", color = pal.sub, fontSize = 12.sp)
-    NiceSlider(pal, value = sat, onValueChange = { apply(hue, it, value) }, valueRange = 0.1f..1f)
+    NiceSlider(pal, value = sat, onValueChange = { apply(hue, it, value) }, valueRange = 0.1f..1f, onValueChangeFinished = { saveColorOrRollback() })
     Text("明暗", color = pal.sub, fontSize = 12.sp)
-    NiceSlider(pal, value = value, onValueChange = { apply(hue, sat, it) }, valueRange = 0.2f..1f)
+    NiceSlider(pal, value = value, onValueChange = { apply(hue, sat, it) }, valueRange = 0.2f..1f, onValueChangeFinished = { saveColorOrRollback() })
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         listOf(
             0xFF2563EB, 0xFF7C3AED, 0xFF059669, 0xFFEA580C,
@@ -2313,7 +2508,7 @@ private fun CustomColorPicker(pal: Pal) {
                         val hsv = FloatArray(3)
                         android.graphics.Color.colorToHSV(argb.toInt(), hsv)
                         hue = hsv[0]; sat = hsv[1]; value = hsv[2]
-                        UiPrefs.save(context)
+                        saveColorOrRollback()
                     },
             )
         }
@@ -2344,7 +2539,7 @@ private fun CustomColorPicker(pal: Pal) {
                     val hsv = FloatArray(3)
                     android.graphics.Color.colorToHSV(parsed, hsv)
                     hue = hsv[0]; sat = hsv[1].coerceIn(0.1f, 1f); value = hsv[2].coerceIn(0.2f, 1f)
-                    UiPrefs.save(context)
+                    saveColorOrRollback()
                 }
             },
             shape = RoundedCornerShape(14.dp),
@@ -2359,6 +2554,8 @@ private fun BackgroundPicker(pal: Pal) {
     val scope = rememberCoroutineScope()
 
     fun saveBackground(uri: Uri, type: Int) {
+        val prevType = UiPrefs.bgType
+        val prevPath = UiPrefs.bgPath
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
                 try {
@@ -2378,13 +2575,16 @@ private fun BackgroundPicker(pal: Pal) {
                     false
                 }
             }
-            if (ok) {
-                UiPrefs.save(context)
+            if (ok && UiPrefs.save(context)) {
                 Toast.makeText(
                     context,
                     if (type == 1) "背景图片已设置" else "背景视频已设置（静音循环）",
                     Toast.LENGTH_SHORT,
                 ).show()
+            } else if (ok) {
+                UiPrefs.bgType = prevType
+                UiPrefs.bgPath = prevPath
+                Toast.makeText(context, "背景没保存上，已恢复原样", Toast.LENGTH_LONG).show()
             } else {
                 Toast.makeText(context, "这个文件读不进来，换一个试试", Toast.LENGTH_LONG).show()
             }
@@ -2412,8 +2612,9 @@ private fun BackgroundPicker(pal: Pal) {
             shape = RoundedCornerShape(16.dp),
             color = if (UiPrefs.bgType == 0) pal.primary else pal.chipBg,
             modifier = Modifier.clickable {
+                val prev = UiPrefs.bgType
                 UiPrefs.bgType = 0
-                UiPrefs.save(context)
+                saveUiPrefsOrRollback(context) { UiPrefs.bgType = prev }
             },
         ) {
             Text(

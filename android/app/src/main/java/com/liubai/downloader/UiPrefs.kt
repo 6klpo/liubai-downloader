@@ -56,8 +56,27 @@ object UiPrefs {
     fun load(context: Context) {
         if (loaded) return
         loaded = true
-        // 旧数据损坏/类型对不上不能让启动闪退：读失败就用默认值进界面
-        try { loadUnsafe(context) } catch (e: Throwable) { }
+        // 旧数据损坏/类型对不上不能让启动闪退：读失败先把 prefs 文件备份一份
+        // （不然下一次 save 会把默认值覆盖写回，旧数据彻底没），再用默认值进界面。
+        try {
+            loadUnsafe(context)
+        } catch (e: Throwable) {
+            try {
+                val src = java.io.File(context.dataDir, "shared_prefs/$PREFS.xml")
+                if (src.isFile) {
+                    val bak = java.io.File(
+                        src.parentFile,
+                        "$PREFS.xml.bak-${System.currentTimeMillis()}",
+                    )
+                    src.copyTo(bak, overwrite = false)
+                    logLine(context, "界面偏好读取失败，已备份旧文件 ${bak.name} 后用默认值")
+                } else {
+                    logLine(context, "界面偏好读取失败（无旧文件），用默认值")
+                }
+            } catch (ignored: Throwable) {
+                // 备份也失败不拦启动，默认值照常进界面
+            }
+        }
     }
 
     private fun loadUnsafe(context: Context) {
@@ -74,13 +93,30 @@ object UiPrefs {
         remoteLogNoticeShown = p.getBoolean("remoteLogNoticeShown", false)
         sortMode = p.getString("sortMode", "time") ?: "time"
         sortDesc = p.getBoolean("sortDesc", true)
+        // 旧第二套排序键（task_sort_mode/task_sort_desc）已删：界面只认上面这套。
+        // 若旧键写过而新键没写过，先迁移一次再删旧键，两套并存迟早有人接错。
+        if (p.contains(KEY_SORT_MODE) || p.contains(KEY_SORT_DESC)) {
+            if (!p.contains("sortMode")) {
+                sortMode = p.getString(KEY_SORT_MODE, "time") ?: "time"
+            }
+            if (!p.contains("sortDesc")) {
+                sortDesc = p.getBoolean(KEY_SORT_DESC, true)
+            }
+            p.edit().remove(KEY_SORT_MODE).remove(KEY_SORT_DESC)
+                .putString("sortMode", sortMode).putBoolean("sortDesc", sortDesc).apply()
+        }
         customColor = p.getInt("customColor", 0xFF2563EB.toInt())
         bgType = p.getInt("bgType", 0)
         bgPath = p.getString("bgPath", "") ?: ""
         motionSettingState = p.getString(KEY_MOTION, "full") ?: "full"
     }
 
-    fun save(context: Context) {
+    /**
+     * 同步落盘并返回成败（A8）：旧版 apply() 异步、失败无人知道，界面假成功。
+     * 偏好文件很小且只在拨开关/滑杆松手时写，commit 的代价可接受；
+     * 返回 false 时调用方必须回滚界面状态并报错，不许装作保存了。
+     */
+    fun save(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putInt("themePack", themePack)
             .putBoolean("sizeUnitBinary", sizeUnitBinary)
@@ -97,8 +133,8 @@ object UiPrefs {
             .putInt("customColor", customColor)
             .putInt("bgType", bgType)
             .putString("bgPath", bgPath)
-            .apply()
-    }
+            .commit()
+
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -155,14 +191,6 @@ object UiPrefs {
 
     fun saveSearchQuery(context: Context, query: String) {
         prefs(context).edit().putString(KEY_SEARCH_QUERY, query).apply()
-    }
-
-    fun sortMode(context: Context): Pair<String, Boolean> =
-        (prefs(context).getString(KEY_SORT_MODE, "time") ?: "time") to
-            prefs(context).getBoolean(KEY_SORT_DESC, true)
-
-    fun saveSortMode(context: Context, mode: String, desc: Boolean) {
-        prefs(context).edit().putString(KEY_SORT_MODE, mode).putBoolean(KEY_SORT_DESC, desc).apply()
     }
 
     fun queueOrder(context: Context): List<Long> =
@@ -298,6 +326,44 @@ object UiPrefs {
 
     fun saveUpdateLastCheckAt(context: Context, at: Long) {
         prefs(context).edit().putLong(KEY_UPDATE_LAST_CHECK, at).apply()
+    }
+
+    // ---- Tracker 手填层（A6）----
+    // 核心 settings.bt_trackers 是订阅层+手填层合并后的有效列表镜像，界面若把
+    // 有效列表整表发回，核心会把订阅条目复制进手填层，之后订阅更新删不掉旧的。
+    // 安卓模型（CoreApi.Settings）目前只带合并字段、拿不到手填层原文，所以界面
+    // 自己记一份「用户在本机明确保存过的手填层」：已知时所有设置保存只回写这一层；
+    // 未知（还没在本机保存过手填层）返回 null，调用方不许拿空串冒充、更不许拿
+    // 合并列表冒充。等 CoreApi 补 bt_user_trackers 字段后可改以核心为准。
+    private const val KEY_TRACKER_MANUAL = "bt_tracker_manual"
+    private const val KEY_TRACKER_MANUAL_KNOWN = "bt_tracker_manual_known"
+
+    // 滑杆拖动时守卫每帧都会查手填层，缓存一份免得每帧读 prefs
+    @Volatile private var trackerManualCache: String? = null
+    @Volatile private var trackerManualCacheLoaded = false
+
+    /** 本机已知的手填层原文；null = 还没明确保存过（未知，不等于空）。 */
+    fun trackerManual(context: Context): String? {
+        if (trackerManualCacheLoaded) return trackerManualCache
+        val p = prefs(context)
+        val v = if (!p.getBoolean(KEY_TRACKER_MANUAL_KNOWN, false)) null
+        else p.getString(KEY_TRACKER_MANUAL, "") ?: ""
+        trackerManualCache = v
+        trackerManualCacheLoaded = true
+        return v
+    }
+
+    /** 记录用户明确保存的手填层；返回是否落盘成功，失败调用方要报错不假成功。 */
+    fun saveTrackerManual(context: Context, text: String): Boolean {
+        val ok = prefs(context).edit()
+            .putString(KEY_TRACKER_MANUAL, text)
+            .putBoolean(KEY_TRACKER_MANUAL_KNOWN, true)
+            .commit()
+        if (ok) {
+            trackerManualCache = text
+            trackerManualCacheLoaded = true
+        }
+        return ok
     }
 
     /** 统计起始点（现存记录口径标注用，批7 P1-43）。 */

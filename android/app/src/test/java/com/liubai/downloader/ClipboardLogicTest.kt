@@ -124,4 +124,36 @@ class ClipboardLogicTest {
         // dat 被扩展名过滤、c 已下过、重复去重、磁力放行
         assertEquals(listOf("https://example.com/a.apk", links[4]), out)
     }
+
+    @Test
+    fun alreadyUsedByDedupeKeyNotRawString() {
+        // 任务里存 hex 磁力，剪贴板是 base32 写法：同一条，不重复弹
+        val known = setOf("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+        assertEquals(
+            ClipboardLogic.Decision.ALREADY_USED,
+            ClipboardLogic.decide(
+                "magnet:?xt=urn:btih:AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH",
+                "", false, false, true, known,
+            ),
+        )
+        // host 大小写/尾点/默认端口差异同样算已下过
+        assertEquals(
+            ClipboardLogic.Decision.ALREADY_USED,
+            ClipboardLogic.decide(
+                "https://EXAMPLE.com./app.apk", "", false, false, true,
+                setOf("https://example.com:443/app.apk"),
+            ),
+        )
+        // 批量：同一链接两种写法只留一条
+        val out = ClipboardLogic.filterBatch(
+            listOf(
+                "https://example.com/a.apk",
+                "https://EXAMPLE.com:443/a.apk",
+            ),
+            listOf("apk"), extsSet = true,
+            knownTaskUrls = emptySet(),
+            isSelfCopied = { false }, isIgnored = { false },
+        )
+        assertEquals(listOf("https://example.com/a.apk"), out)
+    }
 }

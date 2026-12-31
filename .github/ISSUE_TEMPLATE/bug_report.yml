@@ -11,8 +11,8 @@ body:
     id: version
     attributes:
       label: 应用版本
-      description: 设置 → 关于 BlankDown 里能看到，如 v0.2.16-beta
-      placeholder: v0.2.16-beta
+      description: 设置 → 关于 BlankDown 里能看到，如 v0.2.19-beta
+      placeholder: v0.2.19-beta
     validations:
       required: true
   - type: input

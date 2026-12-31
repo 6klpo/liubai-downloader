@@ -97,10 +97,7 @@ object SecretVault {
 
     /** 去掉密码：http://user:pass@host -> http://user@host；没密码原样返回。 */
     fun stripProxyPassword(proxyUrl: String): String {
-        val schemeEnd = proxyUrl.indexOf("://")
-        if (schemeEnd < 0) return proxyUrl
-        val at = proxyUrl.lastIndexOf('@')
-        if (at <= schemeEnd + 3) return proxyUrl
+        val (schemeEnd, at) = userInfoRange(proxyUrl) ?: return proxyUrl
         val userInfo = proxyUrl.substring(schemeEnd + 3, at)
         val colon = userInfo.indexOf(':')
         if (colon < 0) return proxyUrl
@@ -111,29 +108,37 @@ object SecretVault {
     /** 把密码拼回脱敏后的 proxy_url：http://user@host + pass -> http://user:pass@host。 */
     fun withProxyPassword(strippedProxyUrl: String, password: String): String {
         if (password.isEmpty() || proxyPassword(strippedProxyUrl) != null) return strippedProxyUrl
-        val schemeEnd = strippedProxyUrl.indexOf("://")
-        if (schemeEnd < 0) return strippedProxyUrl
-        val at = strippedProxyUrl.lastIndexOf('@')
-        if (at <= schemeEnd + 3) return strippedProxyUrl
+        val (_, at) = userInfoRange(strippedProxyUrl) ?: return strippedProxyUrl
         return strippedProxyUrl.substring(0, at) + ":" + password + strippedProxyUrl.substring(at)
     }
 
     /** 展示/导出用脱敏：http://user:pass@host -> http://user:***@host。 */
     fun redactProxy(proxyUrl: String): String {
         val pass = proxyPassword(proxyUrl) ?: return proxyUrl
-        val schemeEnd = proxyUrl.indexOf("://")
-        val at = proxyUrl.lastIndexOf('@')
+        val (schemeEnd, at) = userInfoRange(proxyUrl) ?: return proxyUrl
         val userInfo = proxyUrl.substring(schemeEnd + 3, at)
         val user = userInfo.substringBefore(':')
         return proxyUrl.substring(0, schemeEnd + 3) + user + ":***" + proxyUrl.substring(at)
             .also { check(pass.isNotEmpty()) }
     }
 
-    private fun userInfoOf(proxyUrl: String): String? {
+    /**
+     * userinfo 在串里的范围 (schemeEnd, atIndex)：只在 authority 段里找 @。
+     * 旧版全串找最后一个 @，路径/查询里带 @（如 http://host/a@b?x=1:2）
+     * 会被误认成带密码的 userinfo，脱敏/剥除把路径砍坏。
+     */
+    private fun userInfoRange(proxyUrl: String): Pair<Int, Int>? {
         val schemeEnd = proxyUrl.indexOf("://")
         if (schemeEnd < 0) return null
-        val at = proxyUrl.lastIndexOf('@')
-        if (at <= schemeEnd + 3) return null
+        val rest = proxyUrl.substring(schemeEnd + 3)
+        val authority = rest.substringBefore('/').substringBefore('?').substringBefore('#')
+        val atInAuthority = authority.lastIndexOf('@')
+        if (atInAuthority <= 0) return null
+        return schemeEnd to (schemeEnd + 3 + atInAuthority)
+    }
+
+    private fun userInfoOf(proxyUrl: String): String? {
+        val (schemeEnd, at) = userInfoRange(proxyUrl) ?: return null
         return proxyUrl.substring(schemeEnd + 3, at)
     }
 

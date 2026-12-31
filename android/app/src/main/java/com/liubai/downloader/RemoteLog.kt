@@ -12,6 +12,8 @@ import java.security.MessageDigest
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlin.random.Random
 
@@ -32,6 +34,11 @@ import kotlin.random.Random
  * 上传节奏（2026-12-30 审查清单全修）：攒满 50 条立即发、没满 2 分钟发；
  * 失败按状态码分开退避并持久化；坏行/毒丸批次丢弃不堵队列；批次带
  * 内容哈希头 X-Batch-Id 供服务端去重；关开关删队列。
+ *
+ * 关停（A9）：关开关/撤回同意走 [clearQueue]，先同步递增代次再同步删队列；
+ * flushLoop 每批发送前和每批响应后都复查代次+同意/开关，旧代次或已关停
+ * 立即停发剩余批次（已经发出的那一批不追回）。入队字段走白名单
+ * [RemoteLogLogic.sanitizeFields]，调用方漏脱敏也带不出完整链接/文件名/令牌。
  */
 object RemoteLog {
     /** Cloudflare 中转上传地址（只收日志的 POST 端点）。空 = 未开通，只入队。 */
@@ -54,13 +61,23 @@ object RemoteLog {
     @Volatile private var cachedAppVersion: String? = null
     @Volatile private var appContextRef: Context? = null
 
+    /**
+     * 队列代次：[clearQueue]（关开关/撤回同意）同步递增。在途 flushLoop 和
+     * 已投递未落盘的入队任务都带着旧代次，复查发现代次变了就停发/丢弃，
+     * 不许关停前攒的日志在关停后补传或把已删队列写回来。
+     */
+    private val generation = AtomicLong(0L)
+
+    /** writer 刷屏丢弃计数：合并进下一条真正落盘的日志（dropped=N），不无声丢。 */
+    private val droppedWriterCount = AtomicInteger(0)
+
     // 入队写盘走单线程 executor 串行化，调用方（可能主线程）只投递；
-    // 队列设上限，刷屏时丢新日志也不堆积内存。
+    // 队列设上限，刷屏时丢新日志也不堆积内存，丢弃数计数上报（见上）。
     private val writer = ThreadPoolExecutor(
         1, 1, 0L, TimeUnit.MILLISECONDS,
         ArrayBlockingQueue(256),
         { r -> Thread(r, "remote-log-writer").apply { isDaemon = true } },
-        ThreadPoolExecutor.DiscardPolicy(),
+        { _, _ -> droppedWriterCount.incrementAndGet() },
     )
 
     private val handler = Handler(Looper.getMainLooper())
@@ -143,26 +160,39 @@ object RemoteLog {
         return v
     }
 
-    /** 入队一条事件（已脱敏的字段）。开关关着直接丢弃。写盘异步串行。 */
+    /**
+     * 入队一条事件。开关/同意关着直接丢弃；字段先过白名单脱敏
+     * （[RemoteLogLogic.sanitizeFields]：只放行已知键，error/notice/msg
+     * 强制 sanitize，host 只留域名，其余键整键丢弃）。写盘异步串行，
+     * 落盘前再复查代次+开关：投递后用户关停的，这条不许写回已删队列。
+     */
     fun enqueue(context: Context, event: String, fields: Map<String, Any?> = emptyMap()) {
         if (!enabled(context)) return
         val appContext = context.applicationContext
         appContextRef = appContext
-        val obj = JSONObject()
-        obj.put("ts", System.currentTimeMillis())
-        obj.put("event", event)
-        obj.put("app", appVersion(appContext))
-        obj.put("android", Build.VERSION.RELEASE ?: "")
-        obj.put("sdk", Build.VERSION.SDK_INT)
-        obj.put("brand", (Build.BRAND ?: "").lowercase())
-        for ((k, v) in fields) if (v != null) obj.put(k, v)
-        val lineText = obj.toString()
+        val gen = generation.get()
+        val safeEvent = RemoteLogLogic.safeEvent(event)
+        val safeFields = RemoteLogLogic.sanitizeFields(fields)
         writer.execute {
+            var droppedTaken = 0
             try {
+                // 关停复查：代次变了（已清队列）或开关/同意已关，丢弃不落盘
+                if (gen != generation.get() || !enabled(appContext)) return@execute
                 ensureState(appContext)
                 synchronized(lock) {
+                    if (gen != generation.get()) return@execute
+                    droppedTaken = droppedWriterCount.getAndSet(0)
+                    val obj = JSONObject()
+                    obj.put("ts", System.currentTimeMillis())
+                    obj.put("event", safeEvent)
+                    obj.put("app", appVersion(appContext))
+                    obj.put("android", Build.VERSION.RELEASE ?: "")
+                    obj.put("sdk", Build.VERSION.SDK_INT)
+                    obj.put("brand", (Build.BRAND ?: "").lowercase())
+                    for ((k, v) in safeFields) obj.put(k, v)
+                    if (droppedTaken > 0) obj.put("dropped", droppedTaken)
                     val f = queueFile(appContext)
-                    f.appendText(lineText + "\n")
+                    f.appendText(obj.toString() + "\n")
                     if (queueCount >= 0) queueCount++
                     if (f.length() > MAX_QUEUE_BYTES) {
                         // 封顶滚动：只留最近一半，宁丢旧日志不撑爆存储（原子重写）
@@ -172,7 +202,8 @@ object RemoteLog {
                 }
                 maybeFlush(appContext)
             } catch (e: Exception) {
-                // 日志入队失败绝不影响下载
+                // 日志入队失败绝不影响下载；已取走的丢弃计数放回去等下一条
+                if (droppedTaken > 0) droppedWriterCount.addAndGet(droppedTaken)
             }
         }
     }
@@ -211,6 +242,8 @@ object RemoteLog {
      *  v0.2.15 真机段数不涨就是靠截图才发现。字段与 task_state 相同、同样脱敏。 */
     fun progressHeartbeat(context: Context, tasks: List<CoreApi.Task>) {
         val now = System.currentTimeMillis()
+        // 任务消失就清心跳记录，映射不随历史任务无限长
+        synchronized(lock) { lastHeartbeatAt.keys.retainAll(tasks.mapTo(HashSet()) { it.id }) }
         for (task in tasks) {
             if (task.state != "downloading") continue
             synchronized(lock) {
@@ -290,21 +323,45 @@ object RemoteLog {
         enqueue(ctx, "app_log", mapOf("msg" to text))
     }
 
-    /** 关开关时删残留队列：文案承诺「关掉立刻停止记录和上传」，旧日志不许日后补传。 */
+    /**
+     * 关开关/撤回同意时立刻停传并删残留队列：文案承诺「关掉立刻停止记录
+     * 和上传」，旧日志不许日后补传。先同步递增代次（在途 flushLoop 下一批
+     * 发送前/响应后复查即停，已投递未落盘的入队直接丢弃），再同步删队列
+     * 文件——不走 writer 异步队列，刷屏时删除任务被丢弃、队列残留补传的
+     * 路堵死。已经发出的那一批不追回。
+     */
     fun clearQueue(context: Context) {
         val appContext = context.applicationContext
+        generation.incrementAndGet()
         handler.removeCallbacks(scheduledFlush)
         flushScheduled = false
         handler.removeCallbacks(mergeFlush)
-        synchronized(lock) { mergeMsg = null; mergeCount = 0 }
-        writer.execute {
-            synchronized(lock) {
-                queueFile(appContext).delete()
-                File(appContext.filesDir, "$QUEUE_FILE.tmp").delete()
-                queueCount = 0
-            }
+        droppedWriterCount.set(0)
+        synchronized(lock) {
+            mergeMsg = null; mergeCount = 0
+            lastHeartbeatAt.clear()
+            queueFile(appContext).delete()
+            File(appContext.filesDir, "$QUEUE_FILE.tmp").delete()
+            queueCount = 0
         }
     }
+
+    /**
+     * flushLoop 关停门：每批发送前、每批响应后都过一遍。
+     * 代次变了 = [clearQueue] 已清队列，只停发、不再碰队列文件
+     * （文件里可能已是重新开启后新攒的日志）；代次没变但开关/同意已关
+     * （如政策版本升级后旧同意失效、没走关开关入口）= 当场清队列再停发。
+     * 返回 true 才许继续发下一批/排退避。
+     */
+    private fun flushGate(context: Context, gen: Long): Boolean =
+        when (RemoteLogLogic.flushDecision(gen, generation.get(), enabled(context))) {
+            RemoteLogLogic.FlushDecision.SEND -> true
+            RemoteLogLogic.FlushDecision.STOP_STALE_GENERATION -> false
+            RemoteLogLogic.FlushDecision.STOP_DISABLED_CLEAR_QUEUE -> {
+                clearQueue(context)
+                false
+            }
+        }
 
     private fun scheduleFlush(context: Context, delayMs: Long) {
         appContextRef = context.applicationContext
@@ -320,7 +377,14 @@ object RemoteLog {
      * 其余按状态码退避（持久化，进程重启不清零）。
      */
     fun maybeFlush(context: Context) {
-        if (ENDPOINT.isEmpty() || flushing || !enabled(context)) return
+        if (ENDPOINT.isEmpty()) return
+        // 关停状态下被叫到（延时任务迟到/政策版本升级旧同意失效）：
+        // 残留队列当场清掉，不许留到下次同意时补传旧日志
+        if (!enabled(context)) {
+            clearQueue(context)
+            return
+        }
+        if (flushing) return
         val appContext = context.applicationContext
         appContextRef = appContext
         ensureState(appContext)
@@ -336,12 +400,17 @@ object RemoteLog {
             scheduleFlush(appContext, lastFlushAt + FLUSH_INTERVAL_MS - now)
             return
         }
-        flushing = true
+        // 原子抢占：两个线程同时 maybeFlush 只许一个 flushLoop 在跑
+        synchronized(lock) {
+            if (flushing) return
+            flushing = true
+        }
         lastFlushAt = now
         persistState(appContext)
+        val gen = generation.get()
         thread(name = "remote-log-flush", isDaemon = true) {
             try {
-                flushLoop(appContext)
+                flushLoop(appContext, gen)
             } catch (e: Exception) {
                 // 上传失败绝不影响下载；退避已在 flushLoop 内处理
             } finally {
@@ -350,12 +419,16 @@ object RemoteLog {
         }
     }
 
-    private fun flushLoop(context: Context) {
+    private fun flushLoop(context: Context, gen: Long) {
         var batchSize = MAX_BATCH
         while (true) {
+            // 每批发送前复查同意+开关+代次：关停后剩余批次一条不发
+            if (!flushGate(context, gen)) return
             // 取一批：逐行校验，坏行（进程被杀写半行等）直接从队列剔除，不堵队头
             val batch: List<String>
             synchronized(lock) {
+                // 读队列期间被关停：不许把旧代次队列重写回文件
+                if (gen != generation.get()) return
                 val f = queueFile(context)
                 if (!f.exists()) { queueCount = 0; return }
                 val all = f.readLines().filter { it.isNotBlank() }
@@ -365,6 +438,8 @@ object RemoteLog {
                 if (valid.isEmpty()) return
                 batch = valid.take(batchSize)
             }
+            // 真正发网络请求前再复查一遍（读队列的工夫里也可能被关停）
+            if (!flushGate(context, gen)) return
             val body = batch.joinToString("\n")
             val code: Int
             var retryAfter: String? = null
@@ -383,12 +458,17 @@ object RemoteLog {
                 retryAfter = conn.getHeaderField("Retry-After")
                 conn.disconnect()
             } catch (e: Exception) {
+                // 请求在途时被关停：不排退避、不续发，队列已由 clearQueue 清掉
+                if (!flushGate(context, gen)) return
                 applyBackoff(context, RemoteLogLogic.backoffFor(-1, failCount + 1, null))
                 return
             }
+            // 响应回来先复查：这一批已发出不追回，但关停后剩余批次停发、
+            // 队列清掉（旧代次只停发不碰文件，防误删重新开启后的新日志）
+            if (!flushGate(context, gen)) return
             when {
                 code in 200..299 -> {
-                    dropBatchPrefix(context, batch)
+                    dropBatchPrefix(context, batch, gen)
                     if (failCount != 0) { failCount = 0; persistState(context) }
                     val remaining = synchronized(lock) { countLocked(context) }
                     when {
@@ -402,13 +482,13 @@ object RemoteLog {
                 }
                 code == 400 -> {
                     // 毒丸批次：服务端判定整批坏，丢弃防永久堵队列
-                    dropBatchPrefix(context, batch)
+                    dropBatchPrefix(context, batch, gen)
                     scheduleFlush(context, FLUSH_INTERVAL_MS)
                     return
                 }
                 code == 413 -> {
                     if (batch.size <= 1) {
-                        dropBatchPrefix(context, batch)
+                        dropBatchPrefix(context, batch, gen)
                         scheduleFlush(context, FLUSH_INTERVAL_MS)
                         return
                     }
@@ -423,9 +503,11 @@ object RemoteLog {
         }
     }
 
-    /** 按内容删：只删与 batch 前缀逐行相等的部分，上传期间滚动截断也不会误删新日志。 */
-    private fun dropBatchPrefix(context: Context, batch: List<String>) {
+    /** 按内容删：只删与 batch 前缀逐行相等的部分，上传期间滚动截断也不会误删新日志。
+     *  代次已变（关停/重新开启）直接不碰文件，队列归新代次管。 */
+    private fun dropBatchPrefix(context: Context, batch: List<String>, gen: Long) {
         synchronized(lock) {
+            if (gen != generation.get()) return
             val f = queueFile(context)
             if (!f.exists()) { queueCount = 0; return }
             val all = f.readLines().filter { it.isNotBlank() }
@@ -443,11 +525,11 @@ object RemoteLog {
     }
 }
 
-/** 纯逻辑（单测覆盖）：域名提取、文本脱敏、退避计算、批次号、坏行判定。 */
+/** 纯逻辑（单测覆盖）：域名提取、文本脱敏、字段白名单、关停判定、退避、批次号、坏行。 */
 object RemoteLogLogic {
     // 三个 scheme 正则开 IGNORECASE：大写 MAGNET:/HTTPS:/CONTENT: 不能绕过脱敏
     private val urlRegex = Regex("""https?://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
-    private val magnetRegex = Regex("""magnet:\?[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+    private val magnetRegex = Regex("""magnet:[^\s"'<>]+""", RegexOption.IGNORE_CASE)
 
     // 非 http scheme 的 URL（socks5/socks5h/ftp 等）只留 scheme + 主机:端口，账号密码整段丢。
     // 替换结果故意不写 //，否则后面的 pathRegex 会把 //主机 再抹一遍。
@@ -466,10 +548,21 @@ object RemoteLogLogic {
         """\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+""", RegexOption.IGNORE_CASE,
     )
 
-    // key=value / key: value 形态的秘密（token/passkey/password 等）
+    // key=value / key: value 形态的秘密（token/passkey/password/cookie/session 等）。
+    // 复合键必须写全：access_token 里的 token 前面是下划线、没有词边界，只写
+    // token 匹配不到。键值都允许带引号，兜 JSON 形态 "token":"..."。
+    // 组尾 \b 防 author= 这类正常词被 auth 误吃。
     private val kvSecretRegex = Regex(
-        """\b(token|password|passwd|pwd|passkey|secret|api[_-]?key|authorization|auth|sign|signature)\s*[:=]\s*(?!(?:Bearer|Basic)\b)[^\s,;，；]+""",
+        """["']?\b(access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|api[_-]?token|token|password|passwd|pwd|passkey|secret[_-]?key|client[_-]?secret|secret|api[_-]?key|private[_-]?key|authorization|auth|sign|signature|set[_-]?cookie|cookie|session[_-]?id|sessionid|session|user[_-]?id|uid)\b["']?\s*[:=]\s*(?!(?:Bearer|Basic)\b)["']?[^\s,;，；"']+""",
         RegexOption.IGNORE_CASE,
+    )
+
+    // 裸 JWT（eyJ 开头三段式）：没带 Bearer 前缀时 bearerRegex 够不着
+    private val jwtRegex = Regex("""\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+""")
+
+    // UUID 形态的设备/会话标识（bareHash 的整段 hex 够不着带连字符的）
+    private val uuidRegex = Regex(
+        """\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"""
     )
 
     // 大陆手机号，含 +86 与 3-4-4 分隔写法；前后数字守卫防误伤时间戳/字节数。
@@ -487,7 +580,7 @@ object RemoteLogLogic {
     // 允许空格分隔的多截标题（最多 6 截）：带空格文件名不能只抹最后一截。
     // 代价是可能多吃前面的上下文词（宁可多抹一句，不漏标题）。
     private val fileNameRegex = Regex(
-        """[^\s"'<>/\\，。：；、！？]+(?:[ \u3000]+[^\s"'<>/\\，。：；、！？]+){0,5}?\.(?:apk|zip|rar|7z|tar|gz|xz|iso|img|bin|exe|msi|dmg|mp4|mkv|avi|mov|mp3|flac|wav|pdf|epub|torrent|txt|part|crdownload|001)(?![a-zA-Z0-9])""",
+        """[^\s"'<>/\\，。：；、！？]+(?:[ \u3000]+[^\s"'<>/\\，。：；、！？]+){0,5}?\.(?:apk|xapk|apks|aab|zip|rar|7z|tar|gz|xz|bz2|tgz|iso|img|bin|exe|msi|dmg|jar|deb|rpm|mp4|mkv|avi|mov|webm|ts|m3u8|mp3|flac|wav|m4a|opus|pdf|epub|docx|xlsx|pptx|srt|ass|jpg|jpeg|png|gif|webp|heic|svg|json|xml|csv|md|log|db|sqlite|dat|tmp|torrent|txt|part|crdownload|aria2|download|001)(?![a-zA-Z0-9])""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -498,6 +591,8 @@ object RemoteLogLogic {
         """\b(?:[0-9a-fA-F]{128}|[0-9a-fA-F]{64}|[0-9a-fA-F]{40}|[0-9a-fA-F]{32}|[A-Z2-7]{32})\b"""
     )
     private val windowsPathRegex = Regex("""[A-Za-z]:\\[^\s"'<>]*""")
+    private val uncPathRegex = Regex("""\\\\[^\s"'<>]+""")
+    private val fileUriRegex = Regex("""file://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
     private val contentUriRegex = Regex("""content://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
 
     /**
@@ -507,8 +602,9 @@ object RemoteLogLogic {
      */
     fun hostOf(url: String): String {
         if (url.startsWith("magnet:", ignoreCase = true)) return "magnet"
-        val host = hostRegex.find(url)?.groupValues?.get(1)?.lowercase()
-            ?.takeIf { it.isNotBlank() } ?: return "unknown"
+        val host = hostRegex.find(url)?.groupValues?.get(1)?.lowercase()?.trimEnd('.')
+            ?.takeIf { it.isNotBlank() && it.all { c -> c.isLetterOrDigit() && c.code < 128 || c == '.' || c == '-' } }
+            ?: return "unknown"
         val labels = host.split('.')
         if (labels.size <= 2) return host
         return labels.mapIndexed { i, label ->
@@ -531,10 +627,14 @@ object RemoteLogLogic {
         .replace(magnetRegex, "[magnet]")
         .replace(contentUriRegex, "[content-uri]")
         .replace(windowsPathRegex, "[路径已隐藏]")
+        .replace(uncPathRegex, "[路径已隐藏]")
+        .replace(fileUriRegex, "[路径已隐藏]")
         .replace(otherSchemeUrlRegex, "$1 $2")
         .replace(bareCredentialRegex, "[账号已隐藏]@")
         .replace(bearerRegex, "$1 [已隐藏]")
         .replace(kvSecretRegex, "$1=[已隐藏]")
+        .replace(jwtRegex, "[令牌已隐藏]")
+        .replace(uuidRegex, "[id已隐藏]")
         .replace(emailRegex, "[邮箱已隐藏]")
         .replace(bareHashRegex, "[hash已隐藏]")
         .replace(phoneRegex, "[手机号已隐藏]")
@@ -542,6 +642,72 @@ object RemoteLogLogic {
         .replace(pathRegex, "[路径已隐藏]")
         .replace(fileNameRegex, "[文件已隐藏]")
         .take(maxLength)
+
+    /** flushLoop 关停判定（A9）：见 [RemoteLog.flushGate] 的三路处理。 */
+    enum class FlushDecision { SEND, STOP_STALE_GENERATION, STOP_DISABLED_CLEAR_QUEUE }
+
+    /**
+     * 每批发送前/响应后复查：代次变了说明 clearQueue 已清队列，只停发、
+     * 不再碰文件（可能已是重新开启后的新日志）；代次没变但已关停，
+     * 当场清队列再停发；两者都正常才许发。已发出的批次不追回。
+     */
+    fun flushDecision(
+        batchGeneration: Long,
+        currentGeneration: Long,
+        enabled: Boolean,
+    ): FlushDecision = when {
+        batchGeneration != currentGeneration -> FlushDecision.STOP_STALE_GENERATION
+        !enabled -> FlushDecision.STOP_DISABLED_CLEAR_QUEUE
+        else -> FlushDecision.SEND
+    }
+
+    /** 事件名只放行小写蛇形标识，带链接/文件名形态的事件名降级 app_log。 */
+    fun safeEvent(event: String): String {
+        val e = event.trim().lowercase()
+        return if (e.matches(Regex("[a-z][a-z0-9_]{0,31}"))) e else "app_log"
+    }
+
+    // 字段白名单：数值键只收 Number（字符串形态的数值丢弃，防把令牌塞进数值键）
+    private val numericFieldKeys = setOf(
+        "total", "downloaded", "speed_bps", "segments", "active_conn",
+        "allowed", "conn_cap", "http_403", "http_429", "http_503",
+        "elapsed_sec", "dropped",
+    )
+    // 短枚举字符串键：sanitize 后截 64
+    private val enumFieldKeys = setOf("kind", "from", "to", "cap_source")
+    // 自由文本键：强制 sanitize
+    private val textFieldKeys = setOf("error", "notice", "msg")
+
+    /**
+     * 入队字段白名单（简报「直接用」）：只放行已知键，未来调用方漏脱敏也
+     * 带不出完整链接/文件名/账号/passkey/token——url/filename/name/token/
+     * cookie/path 等未知键整键丢弃；host 无论传完整链接还是裸域名+路径，
+     * 一律只留域名；error/notice/msg 强制 [sanitize]。
+     */
+    fun sanitizeFields(fields: Map<String, Any?>): Map<String, Any> {
+        val out = LinkedHashMap<String, Any>()
+        for ((k, v) in fields) {
+            if (v == null) continue
+            when (k) {
+                "host" -> out[k] = hostField(v.toString())
+                in numericFieldKeys -> if (v is Number) out[k] = v
+                in enumFieldKeys -> out[k] = sanitize(v.toString(), maxLength = 64)
+                in textFieldKeys -> out[k] = sanitize(v.toString())
+                else -> Unit // 未知键整键丢弃
+            }
+        }
+        return out
+    }
+
+    /** host 字段归一：完整链接/磁力走 [hostOf]；裸域名（可能带路径/参数/账号）补 scheme 后同样只留域名。 */
+    private fun hostField(raw: String): String {
+        val s = raw.trim()
+        return if (s.contains("://") || s.startsWith("magnet:", ignoreCase = true)) {
+            hostOf(s)
+        } else {
+            hostOf("https://$s")
+        }
+    }
 
     /** 队列行是否像完整 JSON 对象（防进程被杀写半行的毒丸）。不依赖 org.json，单测可跑。 */
     fun isValidJsonLine(line: String): Boolean {

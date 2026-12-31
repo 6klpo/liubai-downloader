@@ -14,6 +14,7 @@ import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
@@ -28,6 +29,113 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+/** 常驻通知上该挂哪个批量动作（A14）：有活跃/做种挂暂停，只有可继续的挂继续。 */
+enum class ProgressNotifAction { NONE, PAUSE_ALL, RESUME_ALL }
+
+/**
+ * 通知纯逻辑（A14/C1，可单测，不碰安卓 API）：
+ * - requestCode 用「任务 id + 动作名」哈希散开到独立区间，不再用
+ *   notifId+7/+11/+13（A 的 +7 可能撞上 B 的本体，FLAG_UPDATE_CURRENT
+ *   会把别人的 PendingIntent 覆盖成自己的，点 B 的目录打开 A 的文件）；
+ *   同时每个动作 intent 带唯一 data URI，PendingIntent 判等看
+ *   action/data/component 不看 extras，requestCode 真撞了也不串。
+ * - 常驻通知更新节流：同一条通知（固定 NOTIF_PROGRESS 原地更新）
+ *   1 秒内只发一次，期间的新内容合并成待发，间隔到点补发最新一份，
+ *   不丢最后一帧；内容没变直接跳过。
+ * - 完成/失败通知同任务同内容 1 秒内重复触发合并成一条（哈希不一致
+ *   这类内容变了的更新签名不同，不会被合并吞掉）。
+ * - 锁屏公开版文案不带文件名/失败原因；隐私显示开时主通知也不带
+ *   原始失败原因（error 里可能嵌文件名/路径）。
+ */
+object NotificationLogic {
+    const val MIN_UPDATE_INTERVAL_MS = 1000L
+
+    fun progressAction(hasActiveOrSeeding: Boolean, hasResumable: Boolean): ProgressNotifAction = when {
+        hasActiveOrSeeding -> ProgressNotifAction.PAUSE_ALL
+        hasResumable -> ProgressNotifAction.RESUME_ALL
+        else -> ProgressNotifAction.NONE
+    }
+
+    /** requestCode：任务 id 与动作名一起哈希，落在 100 万起的独立区间。 */
+    fun requestCodeFor(taskId: Long, action: String): Int {
+        var h = taskId xor (taskId ushr 32)
+        h = h * 31 + action.hashCode().toLong()
+        h = h xor (h ushr 16)
+        h *= 0x45d9f3bL
+        h = h xor (h ushr 16)
+        return 1_000_000 + (h and 0x3FFFFFFF).toInt()
+    }
+
+    /** 动作 intent 的唯一 data URI（判等用，不指向真实资源）。 */
+    fun dataUriFor(taskId: Long, action: String): String = "blankdown://notif/$taskId/$action"
+
+    /** 锁屏公开版正文：只报状态和百分比，绝不带文件名。 */
+    fun publicProgressText(action: ProgressNotifAction, percent: Int): String = when (action) {
+        ProgressNotifAction.PAUSE_ALL ->
+            if (percent in 0..100) "下载中 · $percent%" else "下载中"
+        ProgressNotifAction.RESUME_ALL -> "已暂停，解锁后可继续"
+        ProgressNotifAction.NONE -> "打开应用查看"
+    }
+
+    /** 失败原因展示口径：隐私显示开时不露原文（可能嵌文件名/路径）。 */
+    fun shownError(error: String?, privacy: Boolean): String? =
+        if (privacy) null else error?.takeIf { it.isNotEmpty() }
+
+    /** 单条通知的更新节流（常驻进度用）：1 秒内合并，待发内容到点补发。 */
+    class Throttle(private val minIntervalMs: Long = MIN_UPDATE_INTERVAL_MS) {
+        enum class Decision { EMIT, SKIP_UNCHANGED, DEFER }
+
+        private var lastEmitAtMs: Long? = null
+        private var lastKey: String? = null
+        private var pendingKey: String? = null
+
+        @Synchronized
+        fun decide(key: String, nowMs: Long, force: Boolean = false): Decision {
+            if (!force && key == lastKey) {
+                pendingKey = null
+                return Decision.SKIP_UNCHANGED
+            }
+            val last = lastEmitAtMs
+            val elapsed = if (last == null) Long.MAX_VALUE else nowMs - last
+            // 时钟回拨（elapsed<0）不卡死，直接发
+            if (!force && elapsed in 0 until minIntervalMs) {
+                pendingKey = key
+                return Decision.DEFER
+            }
+            lastEmitAtMs = nowMs
+            lastKey = key
+            pendingKey = null
+            return Decision.EMIT
+        }
+
+        /** 有待发内容时还要等多久（毫秒）；没有待发返回 null。 */
+        @Synchronized
+        fun pendingDelayMs(nowMs: Long): Long? {
+            if (pendingKey == null) return null
+            val last = lastEmitAtMs ?: return 0L
+            return (minIntervalMs - (nowMs - last)).coerceIn(0L, minIntervalMs)
+        }
+    }
+
+    /** 同键重复窗口：窗口内同键第二次起算重复（完成/失败通知合并用）。 */
+    class DuplicateWindow(private val windowMs: Long = MIN_UPDATE_INTERVAL_MS) {
+        private val seenAt = mutableMapOf<String, Long>()
+
+        @Synchronized
+        fun isDuplicate(key: String, nowMs: Long): Boolean {
+            // 顺手清过期键，表不无限涨
+            val it = seenAt.entries.iterator()
+            while (it.hasNext()) {
+                if (nowMs - it.next().value >= windowMs) it.remove()
+            }
+            val prev = seenAt[key]
+            if (prev != null && nowMs - prev in 0 until windowMs) return true
+            seenAt[key] = nowMs
+            return false
+        }
+    }
+}
 
 /**
  * 下载前台服务（dataSync 类型）：
@@ -83,6 +191,11 @@ class DownloadService : Service() {
     // stopForeground/stopSelf 会把刚拉起的新服务一起停掉，通知/保活闪断。
     private val loopGen = java.util.concurrent.atomic.AtomicInteger(0)
 
+    // 通知动作（暂停/继续/重试）执行中计数：动作走后台线程调核心，
+    // 完成前轮询不许因「暂时没活跃任务」把服务停掉（重试拉起服务时
+    // 任务还没从 error 变 downloading，停了就白重试）。
+    private val notifActionsInFlight = java.util.concurrent.atomic.AtomicInteger(0)
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -120,7 +233,94 @@ class DownloadService : Service() {
             logLine(this, "前台服务已启动，常驻通知已挂")
             worker = Thread { loop(gen, startId) }.apply { isDaemon = true; start() }
         }
+        // 通知按钮动作（A14）：暂停/继续/重试走服务 action，不拉界面；
+        // 核心调用是网络 IO，放后台线程，别堵主线程的 onStartCommand。
+        handleNotificationAction(intent)
         return START_STICKY
+    }
+
+    /**
+     * 通知动作执行（A14）：全部暂停/继续走核心批量端点（与界面按钮
+     * 同一条路，批量端点没响应退回逐个 taskAction）；失败重试走
+     * taskAction(id,"resume")（与界面对 error 任务的「继续」同义）。
+     * 手动操作先摘守护名单（manualTouch），守护不覆盖用户刚点的动作；
+     * 继续/重试记 override，计费网络下也不会被守护立刻再暂停。
+     */
+    private fun handleNotificationAction(intent: Intent?) {
+        val action = intent?.action ?: return
+        if (action != ACTION_PAUSE_ALL && action != ACTION_RESUME_ALL &&
+            action != ACTION_RETRY_TASK
+        ) return
+        val taskId = intent.getLongExtra(EXTRA_NOTIF_TASK_ID, -1L)
+        notifActionsInFlight.incrementAndGet()
+        Thread {
+            try {
+                CoreApi.init(this)
+                when (action) {
+                    ACTION_PAUSE_ALL -> {
+                        val ids = CoreApi.fetchTasks(light = true)
+                            ?.filter { it.active || it.seeding || it.state == "scheduled" }
+                            ?.map { it.id } ?: emptyList()
+                        ids.forEach { GuardStore.manualTouch(this, it, resumed = false) }
+                        var count = CoreApi.pauseAll()
+                        if (count < 0 && ids.isNotEmpty()) {
+                            count = ids.count { CoreApi.taskAction(it, "pause") }
+                        }
+                        logLine(this, "通知全部暂停：实际停了 $count 个")
+                        toast(
+                            when {
+                                count > 0 -> "已暂停 $count 个任务"
+                                count == 0 -> "没有正在下载的任务"
+                                else -> "全部暂停没成功，核心可能没响应"
+                            },
+                        )
+                    }
+                    ACTION_RESUME_ALL -> {
+                        val ids = CoreApi.fetchTasks(light = true)
+                            ?.filter { it.state == "paused" || it.state == "error" }
+                            ?.map { it.id } ?: emptyList()
+                        ids.forEach { GuardStore.manualTouch(this, it, resumed = true) }
+                        var count = CoreApi.resumeAll()
+                        if (count < 0 && ids.isNotEmpty()) {
+                            count = ids.count { CoreApi.taskAction(it, "resume") }
+                        }
+                        logLine(this, "通知全部继续：实际继续了 $count 个")
+                        toast(
+                            when {
+                                count > 0 -> "已继续 $count 个任务"
+                                count == 0 -> "没有可继续的任务"
+                                else -> "全部继续没成功，核心可能没响应"
+                            },
+                        )
+                    }
+                    ACTION_RETRY_TASK -> {
+                        if (taskId > 0) {
+                            GuardStore.manualTouch(this, taskId, resumed = true)
+                            val ok = CoreApi.taskAction(taskId, "resume")
+                            if (ok) {
+                                // 重试已开始，失败通知撤掉，免得用户对着旧通知再点
+                                try {
+                                    getSystemService(NotificationManager::class.java)
+                                        ?.cancel(notificationIdFor(taskId, done = false))
+                                } catch (e: Exception) { }
+                                logLine(this, "通知重试任务 $taskId：已继续", remoteMsg = "通知重试：已继续")
+                                toast("已重新开始下载")
+                            } else {
+                                logLine(this, "通知重试任务 $taskId：核心没响应", remoteMsg = "通知重试：核心没响应")
+                                toast("重试没成功，核心可能没响应")
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                logLine(this, "通知动作执行失败：${e.javaClass.simpleName}")
+                toast("操作没成功，核心可能没响应")
+            } finally {
+                notifActionsInFlight.decrementAndGet()
+                forceNotifRefresh = true // 按钮文案（暂停↔继续）立刻翻面
+                wakeLoop()
+            }
+        }.apply { isDaemon = true; start() }
     }
 
     override fun onDestroy() {
@@ -239,10 +439,11 @@ class DownloadService : Service() {
         // 锁对象留着复用（setReferenceCounted(false)，释放后可再次 acquire）
     }
 
-    // 常驻通知上次发的内容（标题|正文|百分比|是否显示进度）：内容没变不重复
-    // notify。下载中速度/百分比每秒都变照常更新；守护暂停/定时等待时内容
-    // 静止，旧版每秒重建通知+走一遍系统通知服务，纯浪费还可能被系统限流。
-    private var lastNotifKey: String? = null
+    // 常驻通知更新节流（C1）：固定 NOTIF_PROGRESS 一条原地更新，
+    // 内容没变不重复 notify，1 秒内多次变化合并、到点补发最新一份
+    // （切网唤醒轮询可能远快于 1 秒一轮，旧版每轮都重建通知走系统
+    // 通知服务，浪费还可能被系统限流）。下载中正常 1 秒一轮不受影响。
+    private val progressNotifThrottle = NotificationLogic.Throttle()
     // 批5：网络恢复防抖 + 低电量迟滞 + 字节增长唤醒锁判定
     private val netDebounce = GuardNetworkLogic.GuardDebounce()
     private val batteryGuard = GuardNetworkLogic.LowBatteryGuard()
@@ -437,7 +638,7 @@ class DownloadService : Service() {
                 val keepAlive = GuardNetworkLogic.keepAlive(
                     active.isNotEmpty(), seeding.isNotEmpty(), guardWaiting,
                     scheduledSoon || due.isNotEmpty(),
-                )
+                ) || notifActionsInFlight.get() > 0
                 // 关常驻进度只影响通知长相，不停服务：完成/失败通知与守护还要靠服务轮询
                 if (keepAlive) {
                     idleRounds = 0
@@ -447,14 +648,30 @@ class DownloadService : Service() {
                     } else {
                         Triple("BlankDown", "下载中（常驻进度已关，系统保活通知）", -1)
                     }
-                    val key = "$title|$text|$percent|$showProgress"
-                    if (forceNotifRefresh || key != lastNotifKey) {
-                        forceNotifRefresh = false
-                        lastNotifKey = key
-                        getSystemService(NotificationManager::class.java)?.notify(
-                            NOTIF_PROGRESS,
-                            buildProgressNotification(this, title, text, percent),
-                        )
+                    // 按钮随状态翻面（A14）：有活跃/做种挂「全部暂停」，
+                    // 只剩已暂停/失败/守护等待挂「全部继续」
+                    val notifAction = NotificationLogic.progressAction(
+                        hasActiveOrSeeding = active.isNotEmpty() || seeding.isNotEmpty(),
+                        hasResumable = guardWaiting ||
+                            tasks.any { it.state == "paused" || it.state == "error" },
+                    )
+                    val key = "$title|$text|$percent|$showProgress|$notifAction"
+                    val nowMs = System.currentTimeMillis()
+                    when (progressNotifThrottle.decide(key, nowMs, forceNotifRefresh)) {
+                        NotificationLogic.Throttle.Decision.EMIT -> {
+                            forceNotifRefresh = false
+                            getSystemService(NotificationManager::class.java)?.notify(
+                                NOTIF_PROGRESS,
+                                buildProgressNotification(this, title, text, percent, notifAction),
+                            )
+                        }
+                        NotificationLogic.Throttle.Decision.DEFER -> {
+                            // 1 秒窗口内合并：这一轮先不发，睡到窗口结束
+                            // 立刻补发最新内容，不等满下一轮轮询
+                            val delay = progressNotifThrottle.pendingDelayMs(nowMs) ?: 0L
+                            if (delay > 0) sleepMs = minOf(sleepMs, maxOf(delay, 50L))
+                        }
+                        NotificationLogic.Throttle.Decision.SKIP_UNCHANGED -> Unit
                     }
                 } else {
                     idleRounds++
@@ -462,7 +679,11 @@ class DownloadService : Service() {
                 }
                 // 没活跃任务时轮询放慢到 2 秒（守护恢复/定时临近晚 1 秒无感），
                 // 心跳阈值界面那边是 6 秒，不会误判服务死了。下载中保持 1 秒。
-                if (active.isEmpty() && seeding.isEmpty() && due.isEmpty()) sleepMs = 2000L
+                // 节流待发已把 sleepMs 压到 1 秒内时不许这里再拉长，
+                // 否则合并的最新进度要多等一轮才补发
+                if (active.isEmpty() && seeding.isEmpty() && due.isEmpty() && sleepMs >= 1000L) {
+                    sleepMs = 2000L
+                }
             } catch (e: Exception) {
                 // 单轮失败不退出，下一轮再看
             }
@@ -536,6 +757,33 @@ class DownloadService : Service() {
 
     companion object {
         const val NOTIF_PROGRESS = 1001
+
+        // 通知按钮动作（A14）：PendingIntent.getForegroundService 指向本服务，
+        // onStartCommand 按 action 分发；不新增权限（前台服务权限已有，
+        // 按钮点击本身是系统给的拉起豁免，服务停着也能把重试拉起来）。
+        const val ACTION_PAUSE_ALL = "com.liubai.downloader.NOTIF_PAUSE_ALL"
+        const val ACTION_RESUME_ALL = "com.liubai.downloader.NOTIF_RESUME_ALL"
+        const val ACTION_RETRY_TASK = "com.liubai.downloader.NOTIF_RETRY_TASK"
+        const val EXTRA_NOTIF_TASK_ID = "notif_task_id"
+
+        /** 通知动作 PendingIntent：requestCode 哈希 + 唯一 data URI 双防撞。 */
+        fun serviceActionPendingIntent(
+            context: Context,
+            action: String,
+            taskId: Long = 0L,
+        ): PendingIntent {
+            val intent = Intent(context, DownloadService::class.java).apply {
+                this.action = action
+                data = Uri.parse(NotificationLogic.dataUriFor(taskId, action))
+                if (taskId > 0) putExtra(EXTRA_NOTIF_TASK_ID, taskId)
+            }
+            return PendingIntent.getForegroundService(
+                context,
+                NotificationLogic.requestCodeFor(taskId, action),
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
         // v0.2.13 换新渠道 ID：旧渠道 IMPORTANCE_LOW 在部分系统/容器里被折叠进
         // 静默区甚至通知栏看不见，且渠道重要性创建后改不了，只能换 ID 重建。
         const val CHANNEL_PROGRESS = "download_progress_v2"
@@ -577,14 +825,34 @@ class DownloadService : Service() {
             channelsEnsured = true
         }
 
-        fun buildProgressNotification(context: Context, title: String, text: String, percent: Int): Notification {
+        fun buildProgressNotification(
+            context: Context,
+            title: String,
+            text: String,
+            percent: Int,
+            action: ProgressNotifAction = ProgressNotifAction.NONE,
+        ): Notification {
             ensureChannels(context)
             val launch = Intent(context, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .setData(Uri.parse(NotificationLogic.dataUriFor(0L, "progress-content")))
             val pending = PendingIntent.getActivity(
-                context, 0, launch,
+                context,
+                NotificationLogic.requestCodeFor(0L, "progress-content"),
+                launch,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
+            // 锁屏公开版（A14 复查）：VISIBILITY_PRIVATE + 不带文件名的
+            // publicVersion，锁屏只看到状态/百分比；标题里的文件名、
+            // 暂停/继续按钮只在解锁后的通知栏出现。
+            val publicVersion = NotificationCompat.Builder(context, CHANNEL_PROGRESS)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle("BlankDown")
+                .setContentText(NotificationLogic.publicProgressText(action, percent))
+                .setContentIntent(pending)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .build()
             val builder = NotificationCompat.Builder(context, CHANNEL_PROGRESS)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setContentTitle(title)
@@ -594,7 +862,20 @@ class DownloadService : Service() {
                 .setOnlyAlertOnce(true)
                 .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                 .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicVersion)
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            when (action) {
+                ProgressNotifAction.PAUSE_ALL -> builder.addAction(
+                    android.R.drawable.ic_media_pause, "全部暂停",
+                    serviceActionPendingIntent(context, ACTION_PAUSE_ALL),
+                )
+                ProgressNotifAction.RESUME_ALL -> builder.addAction(
+                    android.R.drawable.ic_media_play, "全部继续",
+                    serviceActionPendingIntent(context, ACTION_RESUME_ALL),
+                )
+                ProgressNotifAction.NONE -> Unit
+            }
             if (percent in 0..100) builder.setProgress(100, percent, false)
             else builder.setProgress(0, 0, true)
             return builder.build()
@@ -1052,6 +1333,14 @@ fun toastOnMain(context: Context, msg: String) {
 
 fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
     UiPrefs.load(context)
+    val privacy = UiPrefs.privacyDisplay(context)
+    val shownName = if (privacy) "一个任务" else task.name
+    // 隐私显示开时失败原因不露原文：error 里可能嵌文件名/路径（A14 复查）
+    val shownError = NotificationLogic.shownError(task.error, privacy)
+    // 同任务同内容 1 秒内重复触发合并成一条（C1）；内容变了（哈希
+    // 不一致补发等）签名不同照常发，不会被合并吞掉
+    val dupKey = "${task.id}|$done|${task.hashOk}|$shownName|${shownError ?: ""}"
+    if (eventNotifDuplicateWindow.isDuplicate(dupKey, System.currentTimeMillis())) return
     val sound = UiPrefs.notifySound
     val vibrate = UiPrefs.notifyVibrate
     // 连响抑制（批5 P1-1）：5 秒内同类完成只响第一次，失败独立；被抑制的降为静默渠道
@@ -1080,19 +1369,36 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            toastOnMain(context, if (done) "下载完成：${task.name}" else "下载失败：${task.name}")
+            toastOnMain(context, if (done) "下载完成：$shownName" else "下载失败：$shownName")
             return
         }
-        // 点通知本体直达任务详情（批5 P1-1）：带任务 id，MainActivity 消费
+        // 点通知本体直达任务详情（批5 P1-1）：带任务 id，MainActivity 消费。
+        // requestCode 用任务 id 哈希 + 唯一 data URI（A14）：旧版直接用
+        // notifId 当 requestCode、extras 不参与判等，哈希撞车时点 A 的
+        // 通知会打开 B 的任务详情。
+        val contentAction = if (done) "content-done" else "content-error"
         val launch = Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .setData(Uri.parse(NotificationLogic.dataUriFor(task.id, contentAction)))
             .putExtra(EXTRA_OPEN_TASK_ID, task.id)
         val notifId = notificationIdFor(task.id, done)
-        val shownName = if (UiPrefs.privacyDisplay(context)) "一个任务" else task.name
         val pending = PendingIntent.getActivity(
-            context, notifId, launch,
+            context,
+            NotificationLogic.requestCodeFor(task.id, contentAction),
+            launch,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        // 锁屏公开版：只报完成/失败，不带文件名和失败原因（A14 复查）
+        val publicVersion = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(
+                if (done) android.R.drawable.stat_sys_download_done
+                else android.R.drawable.stat_notify_error,
+            )
+            .setContentTitle(if (done) "下载完成" else "下载失败")
+            .setContentText("打开应用查看")
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .build()
         val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(
                 if (done) android.R.drawable.stat_sys_download_done
@@ -1108,15 +1414,17 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
             .setContentText(
                 if (done && task.hashOk == false) "$shownName：SHA-256 与期望对不上，建议重新下载"
                 else if (done) shownName
-                else "$shownName${task.error?.let { "：$it" } ?: ""}",
+                else "$shownName${shownError?.let { "：$it" } ?: if (privacy) "，打开应用查看原因" else ""}",
             )
             .setStyle(NotificationCompat.BigTextStyle().bigText(
                 if (done && task.hashOk == false) "$shownName\nSHA-256 与期望对不上，建议重新下载"
                 else if (done) shownName
-                else "$shownName\n${task.error ?: ""}",
+                else "$shownName\n${shownError ?: if (privacy) "打开应用查看失败原因" else ""}",
             ))
             .setContentIntent(pending)
             .setAutoCancel(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
         // 完成通知动作：普通文件「打开」、APK「安装」（无权限「去开启安装权限」），
         // PendingIntent 直达目标界面，绕开后台拉界面限制
         if (done) {
@@ -1140,6 +1448,16 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
                     builder.addAction(android.R.drawable.ic_menu_share, "分享", pi)
                 }
             }
+        } else {
+            // 失败通知「重试」（A14）：走服务 action 带任务 id 调
+            // taskAction(id,"resume")，不拉界面；与完成动作矩阵分开，
+            // 哈希不一致的 done 通知不走这里。
+            builder.addAction(
+                android.R.drawable.ic_menu_rotate, "重试",
+                DownloadService.serviceActionPendingIntent(
+                    context, DownloadService.ACTION_RETRY_TASK, task.id,
+                ),
+            )
         }
         if (Build.VERSION.SDK_INT < 26) {
             if (effSound) builder.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION))
@@ -1147,7 +1465,7 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
         }
         nm.notify(notifId, builder.build())
     } catch (e: Exception) {
-        toastOnMain(context, if (done) "下载完成：${task.name}" else "下载失败：${task.name}")
+        toastOnMain(context, if (done) "下载完成：$shownName" else "下载失败：$shownName")
     }
     logLine(context, if (done) "下载完成 ${task.name}" else "下载失败 ${task.name} ${task.error ?: ""}", remoteMsg = if (done) "下载完成" else "下载失败 ${task.error ?: ""}")
 }
@@ -1174,8 +1492,12 @@ fun buildOpenPendingIntent(context: Context, task: CoreApi.Task, notifId: Int): 
                 android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 android.net.Uri.parse("package:${context.packageName}"),
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            // requestCode 用任务 id 哈希（A14）：data 是 package: 对所有
+            // 任务都一样，旧版 notifId+7 撞车会串到别的任务的动作上
             return "去开启安装权限" to PendingIntent.getActivity(
-                context, notifId + 7, intent,
+                context,
+                NotificationLogic.requestCodeFor(task.id, "install-permission"),
+                intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
         }
@@ -1190,8 +1512,12 @@ fun buildOpenPendingIntent(context: Context, task: CoreApi.Task, notifId: Int): 
             clipData = android.content.ClipData.newUri(context.contentResolver, file.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+        // data 是文件 URI 本身已按文件区分，requestCode 再用任务 id
+        // 哈希散开（A14），不再 notifId+7 与别的任务本体/动作撞车
         (if (isApk) "安装" else "打开") to PendingIntent.getActivity(
-            context, notifId + 7, intent,
+            context,
+            NotificationLogic.requestCodeFor(task.id, "open"),
+            intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     } catch (e: Exception) {
@@ -1220,10 +1546,21 @@ fun notifyPausedByTimeout(context: Context) {
         }
         val launch = Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .setData(Uri.parse(NotificationLogic.dataUriFor(0L, "timeout-content")))
         val pending = PendingIntent.getActivity(
-            context, 1002, launch,
+            context,
+            NotificationLogic.requestCodeFor(0L, "timeout-content"),
+            launch,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        // 本来就不带文件名；锁屏公开版再收一层，只报已暂停（A14 复查）
+        val publicVersion = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("下载已暂停")
+            .setContentText("打开应用继续")
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .build()
         val notif = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle("下载已暂停")
@@ -1234,6 +1571,8 @@ fun notifyPausedByTimeout(context: Context) {
             )
             .setContentIntent(pending)
             .setAutoCancel(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
             .build()
         nm.notify(1002, notif)
     } catch (e: Exception) {
@@ -1267,6 +1606,9 @@ const val EXTRA_OPEN_TASK_ID = "open_task_id"
 
 private val soundSuppressor = GuardNetworkLogic.SoundSuppressor()
 
+/** 完成/失败通知同任务同内容 1 秒合并窗口（C1，见 notifyTaskEvent）。 */
+private val eventNotifDuplicateWindow = NotificationLogic.DuplicateWindow()
+
 /** 完成通知「目录」动作：直达文件夹，失败回应用。 */
 fun buildFolderPendingIntent(context: Context, task: CoreApi.Task, notifId: Int): PendingIntent? {
     return try {
@@ -1292,7 +1634,9 @@ fun buildFolderPendingIntent(context: Context, task: CoreApi.Task, notifId: Int)
             }
         }
         PendingIntent.getActivity(
-            context, notifId + 11, intent,
+            context,
+            NotificationLogic.requestCodeFor(task.id, "folder"),
+            intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     } catch (e: Exception) {
@@ -1318,10 +1662,16 @@ fun buildSharePendingIntent(context: Context, task: CoreApi.Task, notifId: Int):
             clipData = android.content.ClipData.newUri(context.contentResolver, file.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
+        // chooser 外层 intent 带唯一 data URI 参与 PendingIntent 判等
+        // （真载荷在 EXTRA_INTENT 里，不受影响），requestCode 用任务
+        // id 哈希（A14），旧版 notifId+13 撞车会分享成别的文件
         val chooser = Intent.createChooser(send, "分享文件")
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            .setData(Uri.parse(NotificationLogic.dataUriFor(task.id, "share")))
         PendingIntent.getActivity(
-            context, notifId + 13, chooser,
+            context,
+            NotificationLogic.requestCodeFor(task.id, "share"),
+            chooser,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     } catch (e: Exception) {
