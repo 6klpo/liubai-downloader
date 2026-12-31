@@ -202,6 +202,88 @@ class NotificationLogicTest {
         )
     }
 
+    // ---- v0.2.20 真机：锁屏露文件名 / 折叠态看不见按钮 ----
+
+    @Test
+    fun progressTitleNeverCarriesFilename() {
+        // 锁屏默认显示主通知原文，标题只能是状态文案（单任务旧版=文件名）
+        assertEquals("BlankDown", NotificationLogic.progressTitle(0))
+        assertEquals("BlankDown 下载中", NotificationLogic.progressTitle(1))
+        assertEquals("3 个任务下载中", NotificationLogic.progressTitle(3))
+    }
+
+    @Test
+    fun progressActionHintOnlyWhenButtonExists() {
+        assertEquals(
+            "展开可全部暂停",
+            NotificationLogic.progressActionHint(ProgressNotifAction.PAUSE_ALL),
+        )
+        assertEquals(
+            "展开可全部继续",
+            NotificationLogic.progressActionHint(ProgressNotifAction.RESUME_ALL),
+        )
+        assertNull(NotificationLogic.progressActionHint(ProgressNotifAction.NONE))
+    }
+
+    // ---- v0.2.20 安装按钮验包旁路 ----
+
+    @Test
+    fun ownPackageApkWithoutVerificationGoesBackToApp() {
+        // 本应用更新包没真验过：不直达安装器，回应用验包
+        assertEquals(
+            NotifOpenRoute.OPEN_APP,
+            NotificationLogic.notifOpenRoute(
+                isApk = true, isOwnPackage = true,
+                hasExpectedHash = false, hashOk = null, ownPackageVerified = false,
+            ),
+        )
+        // 真验通过才许直达安装
+        assertEquals(
+            NotifOpenRoute.DIRECT_INSTALL,
+            NotificationLogic.notifOpenRoute(
+                isApk = true, isOwnPackage = true,
+                hasExpectedHash = true, hashOk = true, ownPackageVerified = true,
+            ),
+        )
+    }
+
+    @Test
+    fun thirdPartyApkAndPlainFileOpenDirectly() {
+        assertEquals(
+            NotifOpenRoute.DIRECT_INSTALL,
+            NotificationLogic.notifOpenRoute(
+                isApk = true, isOwnPackage = false,
+                hasExpectedHash = false, hashOk = null, ownPackageVerified = false,
+            ),
+        )
+        assertEquals(
+            NotifOpenRoute.DIRECT_OPEN,
+            NotificationLogic.notifOpenRoute(
+                isApk = false, isOwnPackage = false,
+                hasExpectedHash = true, hashOk = true, ownPackageVerified = false,
+            ),
+        )
+    }
+
+    @Test
+    fun hashPendingGoesBackToApp() {
+        // 给了期望哈希还没算完：第三方 APK/普通文件都不直达，回应用等结果
+        assertEquals(
+            NotifOpenRoute.OPEN_APP,
+            NotificationLogic.notifOpenRoute(
+                isApk = true, isOwnPackage = false,
+                hasExpectedHash = true, hashOk = null, ownPackageVerified = false,
+            ),
+        )
+        assertEquals(
+            NotifOpenRoute.OPEN_APP,
+            NotificationLogic.notifOpenRoute(
+                isApk = false, isOwnPackage = false,
+                hasExpectedHash = true, hashOk = null, ownPackageVerified = false,
+            ),
+        )
+    }
+
     @Test
     fun privacyModeHidesRawError() {
         // error 里嵌了文件名/路径，隐私模式一律不露原文

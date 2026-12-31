@@ -1493,6 +1493,17 @@ fn ewma_update(old: u64, sample: u64) -> u64 {
 /// 观察满 8 秒（过慢启动）、剩余还够拖 10 秒以上 = 被单连接限速。
 /// 只做相对判定不设绝对阈值：弱网/用户限速下全员都慢时中位数同样低，
 /// 不会把所有连接一起砍掉。处置与慢连接剔除相同（还段换连接，已下不丢）。
+/// 假死剔除（v0.2.20）：本连接长时间零数据、但同任务其他连接还在收
+/// （中位数>0）= 这条连接假死，还段换连接，不等 10 秒空闲超时整段重试。
+/// 全员零数据（断网/魔法线路全塌）不剔——剔了换新连接也一样，靠空闲
+/// 超时+退避。观察满 6 秒防启动抖动，同段最多剔 2 次。
+fn should_evict_stalled(rate: u64, median: u64, remaining: u64,
+                        secs_since_data: f64, evict_count: usize) -> bool {
+    rate == 0 && median > 0
+        && remaining >= 512 * 1024
+        && secs_since_data >= 6.0
+        && evict_count < 2
+}
 fn should_slow_drip(ewma: u64, median_ewma: u64, remaining: u64,
                     observed_secs: f64, evict_count: usize) -> bool {
     ewma > 0 && median_ewma > 0
@@ -2214,9 +2225,21 @@ fn atomic_write(path: &Path, text: &str) -> std::io::Result<()> {
         // 旧文件直接改名成 .bak（不再整份复制一遍）：周期落盘每几秒一次，
         // 复制等于双倍写闪存。改名与换新之间崩溃时主文件暂缺，
         // read_with_bak/parse_with_bak 会回落 .bak，恢复语义不变。
-        let mut bak_os = path.as_os_str().to_owned();
-        bak_os.push(".bak");
-        let _ = std::fs::rename(path, PathBuf::from(bak_os));
+        // 例外（v0.2.20 批A）：旧主文件已损坏（.json 解析不了）时绝不拿它
+        // 覆盖 .bak——从 .bak 恢复后首次保存正是这个场景，覆盖掉唯一好
+        // 备份、崩溃窗口内整表丢失。坏主文件改名隔离留证，.bak 原样保留。
+        let old_corrupt = path.extension().map(|e| e == "json").unwrap_or(false)
+            && std::fs::read_to_string(path)
+                .map(|t| !t.trim().is_empty()
+                    && serde_json::from_str::<serde_json::Value>(&t).is_err())
+                .unwrap_or(false);
+        if old_corrupt {
+            quarantine_file(path);
+        } else {
+            let mut bak_os = path.as_os_str().to_owned();
+            bak_os.push(".bak");
+            let _ = std::fs::rename(path, PathBuf::from(bak_os));
+        }
     }
     match std::fs::rename(&tmp, path) {
         Ok(()) => {
@@ -4085,7 +4108,11 @@ fn smart_worker_should_exit(index: usize, allowed: usize) -> bool {
 /// 连续重试报错可临时降到保底以下，错误一消失（哪怕只是平台期）立刻托回保底。
 /// v0.2.9 智能选择线程时的连接上限天花板：自动模式 64，手动按用户设的。
 fn effective_cap(settings: &Settings) -> usize {
-    if settings.threads_auto { 16 } else { settings.threads.clamp(1, 128) }
+    // v0.2.20 智能探测天花板 16→32：smart 从保底 8 逐步加连接探站点
+    // 并发上限（看速度增益），探到增益消失停、撞 429/503 立刻减半并按
+    // 域名记住上限冷却 24 小时，不反复试探惹毛站点（见 smart_next_allowed
+    // 与 429 处理）。手动线程仍按用户设的。
+    if settings.threads_auto { 32 } else { settings.threads.clamp(1, 128) }
 }
 fn smart_next_allowed(allowed: usize, floor: usize, cap_eff: usize, retrying: bool, speed: f64, speed_ema: Option<f64>) -> usize {
     let cap = cap_eff.max(1);
@@ -4093,10 +4120,13 @@ fn smart_next_allowed(allowed: usize, floor: usize, cap_eff: usize, retrying: bo
     if retrying {
         return allowed.saturating_sub(1).max(1).min(cap);
     }
+    // 温和探测（v0.2.20）：有增益才逐步加（每轮 +1/4，防探太狠触发
+    // 站点限流把速度打到超级慢）；增益消失（平台期）停在当前档不再试探；
+    // 掉速明显回退一档（-1/4）留余量。429/503 另有立刻减半+域名记忆冷却。
     let next = if speed > 0.0 && speed_ema.map(|p| speed > p * 1.02).unwrap_or(true) {
-        allowed + (allowed / 2).max(1)
+        allowed + (allowed / 4).max(1)
     } else if speed_ema.map(|p| speed < p * 0.85).unwrap_or(false) && allowed > floor {
-        allowed - 1
+        allowed - (allowed / 4).max(1)
     } else {
         allowed
     };
@@ -4110,9 +4140,11 @@ fn initial_segments(total: u64, threads: usize, mode: &str, fixed_segments: usiz
         "max" => threads.min((total / MIN_SPLIT_MAX).max(1) as usize),
         "fixed" => fixed_segments.clamp(1, 128).min(total.max(1) as usize),
         _ => {
-            // v0.2.7 去封顶：旧档位把 13.5MB 封死 8 段、连接被段数封顶涨不上去。
-            // 初始段数 = min(线程上限, 大小/256KB)，连接放行仍由爬坡控制，不盲目开满。
-            threads.min((total / (256 * 1024)).max(1) as usize)
+            // v0.2.20 段数与线程解绑：段数按最大分（线程上限的 2 倍、封顶
+            // 64、且不超过大小/256KB），连接数由温和探测逐步放行到站点
+            // 能承受的最高档——段先切够，连接探到哪用哪，不被段数卡住，
+            // 也不一上来开满连接惹限流。
+            (threads * 2).min(64).min((total / (256 * 1024)).max(1) as usize)
         }
     };
     n.max(1)
@@ -5133,8 +5165,13 @@ fn run_http(task: &Arc<HttpTask>) {
         .all(|s| s.remaining() == 0);
     // 未知总大小时只有干净收尾（段 end 被设为已下量）才算完成，中断不误判；
     // 已知总长也要所有段真下完才算完成，防计数误差留洞就改名交付
+    // 完成判定核实际数据（v0.2.20 批A）：账本说下完还不够，.part 实际
+    // 长度必须够总长（断电零填充/截断时账本会撒谎）；不够就不交付、
+    // 保留 .part 点继续续传补洞。
+    let part_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let part_ok = total == 0 || part_len >= total;
     let complete = !task.failed.load(Ordering::SeqCst) && all_segments_done
-        && (total == 0 || downloaded >= total);
+        && (total == 0 || downloaded >= total) && part_ok;
     if complete {
         let settings_now = current_settings();
         let mut final_path = path.clone();
@@ -5182,6 +5219,11 @@ fn run_http(task: &Arc<HttpTask>) {
             maybe_hash_check(task, &existing);
             return;
             }
+        }
+        // 交付前把 .part 数据刷盘（v0.2.20 批A）：账本 fsync 而数据不刷，
+        // 断电后零填充洞会被当已下字节。sync_data 只刷数据不刷元数据。
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&part) {
+            let _ = f.sync_data();
         }
         // 哈希门禁：先验 .part，对上才交付；对不上保留 .part+sidecar 报错
         match hash_gate(task, &part) {
@@ -5947,8 +5989,8 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
             eprintln!("[BlankDown] 任务 {} 本次续传无校验器（服务器没给强 ETag/Last-Modified），靠总长校验", task.id);
         }
         seg.reset_rate_window(); // 新连接单独测速，慢连接剔除只看这条连接
-        // HostGate：同域名跨任务总量（域名记忆上限优先，否则 16）
-        let gate_limit = host_conn_cap(&settings, &task.url).unwrap_or(16);
+        // HostGate：同域名跨任务总量（域名记忆上限优先，否则智能探测天花板）
+        let gate_limit = host_conn_cap(&settings, &task.url).unwrap_or_else(|| effective_cap(&settings));
         let _host_guard = match host_gate_acquire(task, gate_limit) {
             Some(g) => g,
             None => return true,
@@ -6454,7 +6496,10 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                     let drip = ewmas.len() >= 2 && should_slow_drip(
                         seg.ewma_bps.load(Ordering::SeqCst), median_u64(ewmas),
                         seg.remaining(), span, seg.evict_count.load(Ordering::SeqCst));
-                    if drip || should_evict(rate, median, seg.remaining(), span,
+                    let stalled = should_evict_stalled(rate, median, seg.remaining(),
+                        last_data.elapsed().as_secs_f64(),
+                        seg.evict_count.load(Ordering::SeqCst));
+                    if stalled || drip || should_evict(rate, median, seg.remaining(), span,
                                     seg.evict_count.load(Ordering::SeqCst)) {
                         seg.evict_count.fetch_add(1, Ordering::SeqCst);
                         task.slow_evictions.fetch_add(1, Ordering::SeqCst);
@@ -6906,12 +6951,35 @@ fn private_gate(private: bool, metadata_known: bool) -> PrivateGate {
 /// 磁力 tr= 带 passkey/authkey 等凭据 = 私有站嫌疑：元数据确认前就按
 /// private 处置（进私有会话、关 DHT/全局 tracker），免得磁力阶段先把
 /// infohash 泄给 DHT/公开 tracker，确认 private 时已经晚了。
+/// 已知公共 tracker 主机（公开种子常用）：磁力 tr= 全是这些才按公开处置。
+const PUBLIC_TRACKER_HOSTS: &[&str] = &[
+    "tracker.opentrackr.org", "open.stealth.si", "exodus.desync.com",
+    "tracker.torrent.eu.org", "open.demonii.com", "tracker.openbittorrent.com",
+    "tracker.publicbt.com", "tracker.coppersurfer.tk", "tracker.zer0day.to",
+    "tracker.leechers-paradise.org", "tracker.internetwarriors.net",
+    "torrent.ubuntu.com", "tracker.moeking.me", "tracker.skynetcloud.site",
+    "tracker.tamersunion.org", "open.tracker.cl", "tracker.qu.ax",
+];
 fn magnet_looks_private(magnet: &str) -> bool {
+    // v0.2.20 批A：不只看 passkey——IP 白名单型私有站的 tr= 不带凭据，
+    // 旧判定会让它先进带 DHT+公共 tracker 的公共会话泄 infohash，事后
+    // 确认 private 也迁不回来。改：tr= 带凭据，或 tr= 主机不在已知公共
+    // tracker 名单（私有站自家 tracker），一律按 private 嫌疑进私有会话；
+    // 无 tr= 的纯 DHT 磁力按公开（私有种子几乎必带自家 tracker）。
+    // 代价：带冷门公共 tracker 的公开磁力会进私有会话（关 DHT、只用
+    // 自带 tracker），可能慢一些但不泄漏，安全优先。
     magnet.split('&').any(|kv| {
         let kv = kv.strip_prefix("magnet:?").unwrap_or(kv);
-        kv.strip_prefix("tr=")
-            .map(|v| url_has_secrets(&percent_decode(v)))
-            .unwrap_or(false)
+        kv.strip_prefix("tr=").map(|v| {
+            let decoded = percent_decode(v);
+            if url_has_secrets(&decoded) {
+                return true;
+            }
+            match host_of(&decoded) {
+                Some(h) => !PUBLIC_TRACKER_HOSTS.contains(&h.to_lowercase().as_str()),
+                None => true,
+            }
+        }).unwrap_or(false)
     })
 }
 fn torrent_session_for(task: &TorrentTask) -> Option<Arc<librqbit::Session>> {
@@ -11974,9 +12042,9 @@ mod tests {
         // 平台期停在保底不掉；掉速回收也不低于保底
         assert_eq!(smart_next_allowed(8, 8, 32, false, 100.0, Some(100.0)), 8);
         assert_eq!(smart_next_allowed(8, 8, 32, false, 50.0, Some(100.0)), 8);
-        assert_eq!(smart_next_allowed(20, 8, 32, false, 50.0, Some(100.0)), 19);
+        assert_eq!(smart_next_allowed(20, 8, 32, false, 50.0, Some(100.0)), 15); // 掉速回退一档
         // 涨速照常往上限爬、封顶 32
-        assert_eq!(smart_next_allowed(8, 8, 32, false, 200.0, Some(100.0)), 12);
+        assert_eq!(smart_next_allowed(8, 8, 32, false, 200.0, Some(100.0)), 10); // 温和探测 +1/4
         assert_eq!(smart_next_allowed(28, 8, 32, false, 200.0, Some(100.0)), 32);
         // 重试报错可临时降到保底以下；错误消失后平台期也立刻托回保底
         assert_eq!(smart_next_allowed(8, 8, 32, true, 0.0, Some(100.0)), 7);
@@ -12036,11 +12104,11 @@ mod tests {
         let mb = 1024 * 1024;
         // smart：中等文件也能多段，小文件单段
         assert_eq!(initial_segments(100 * 1024, 8, "smart", 32), 1);
-        assert_eq!(initial_segments(4 * mb, 8, "smart", 32), 8);
-        assert_eq!(initial_segments(64 * mb, 8, "smart", 32), 8);
-        // v0.2.7 去封顶：13.5MB 设 32 线程初始就切 32 段（旧档位封死 8）
-        assert_eq!(initial_segments(13_520_412, 32, "smart", 32), 32);
-        assert_eq!(initial_segments(64 * mb, 128, "smart", 32), 128);
+        assert_eq!(initial_segments(4 * mb, 8, "smart", 32), 16);
+        assert_eq!(initial_segments(64 * mb, 8, "smart", 32), 16);
+        // v0.2.20 段数解绑：段数=线程上限2倍封顶64，连接探测放行
+        assert_eq!(initial_segments(13_520_412, 32, "smart", 32), 51);
+        assert_eq!(initial_segments(64 * mb, 128, "smart", 32), 64);
         // max：铺满 min(线程, 大小/96KB)
         assert_eq!(initial_segments(4 * mb, 128, "max", 32), (4 * mb / MIN_SPLIT_MAX) as usize);
         assert_eq!(initial_segments(1024 * mb, 16, "max", 32), 16);
@@ -12574,7 +12642,13 @@ mod tests {
         assert!(!should_evict(300_000, 1_000_000, 4 * 1024 * 1024, 10.0, 0)); // 没慢到 1/4
         assert!(!should_evict(100_000, 1_000_000, 256 * 1024, 10.0, 0));       // 剩余不大
         assert!(!should_evict(100_000, 1_000_000, 4 * 1024 * 1024, 2.0, 0));   // 观察太短
-        assert!(!should_evict(0, 1_000_000, 4 * 1024 * 1024, 10.0, 0));        // 停滞走空闲超时
+        assert!(!should_evict(0, 1_000_000, 4 * 1024 * 1024, 10.0, 0));        // 停滞走假死剔除
+        // 假死剔除：零数据+别人还在收+满6秒才剔；全员零数据不剔
+        assert!(should_evict_stalled(0, 1_000_000, 4 * 1024 * 1024, 7.0, 0));
+        assert!(!should_evict_stalled(0, 0, 4 * 1024 * 1024, 30.0, 0));
+        assert!(!should_evict_stalled(0, 1_000_000, 4 * 1024 * 1024, 3.0, 0));
+        assert!(!should_evict_stalled(100, 1_000_000, 4 * 1024 * 1024, 30.0, 0));
+        assert!(!should_evict_stalled(0, 1_000_000, 4 * 1024 * 1024, 30.0, 2));
         assert!(!should_evict(100_000, 0, 4 * 1024 * 1024, 10.0, 0));
         // 尾部抢占：最后 2%、剩余分段≤空闲连接、最慢段剩余够大
         assert!(should_tail_steal(990, 1000, 1, 3, 512 * 1024, false, 0));
@@ -13480,8 +13554,14 @@ mod tests {
         // 磁力 tr 带 passkey = 私有嫌疑，元数据前就按 private
         assert!(magnet_looks_private(
             "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=http%3A%2F%2Ftr.example%2Fannounce%3Fpasskey%3DSECRET"));
-        assert!(!magnet_looks_private(
+        // v0.2.20：未知 tracker 主机（IP白名单型私有站无 passkey）也按嫌疑
+        assert!(magnet_looks_private(
             "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp%3A%2F%2Ftracker.example%3A6969%2Fannounce"));
+        // 已知公共 tracker / 无 tr= 纯 DHT 才按公开
+        assert!(!magnet_looks_private(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"));
+        assert!(!magnet_looks_private(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"));
         // scrape 私有只问自带（回归）
         let own = vec!["https://own/announce?passkey=x".to_string()];
         let global = vec!["udp://g:6969/announce".to_string()];

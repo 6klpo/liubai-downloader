@@ -915,8 +915,23 @@ fun fmtSize(bytes: Long): String = fmtSizeText(bytes)
 
 fun fmtSpeed(bps: Double): String = fmtSpeedText(bps)
 
-fun fmtEta(sec: Long): String {
+/** 预计剩余上限（秒）：超过 7 天多半是速度趋近 0 时核心算出的天文数字，不再原样显示。 */
+const val ETA_MAX_SEC = 7L * 24 * 3600 // 604800
+
+/** 速度低于此值（B/s）时预计剩余没参考价值，显示「计算中」。 */
+const val ETA_MIN_SPEED_BPS = 1024.0
+
+/**
+ * 预计剩余格式化。真机曾显示「10414016113304小时54分」：速度趋近 0 时
+ * 核心 eta = 剩余量 / 趋零速度，成了天文数字。低速未完成直接「计算中」，
+ * 超过 7 天封顶「>7天」；正常值格式不变。
+ * [speedBps] 为 null 表示调用处拿不到速度（如「用时」），只做上限封顶。
+ */
+fun fmtEta(sec: Long, speedBps: Double? = null, finished: Boolean = false): String {
+    // 低速（含 0、负数、NaN）且未完成：eta 不可信，哪怕核心给 0 也显示「计算中」
+    if (!finished && speedBps != null && !(speedBps >= ETA_MIN_SPEED_BPS)) return "计算中"
     if (sec <= 0) return "—"
+    if (sec > ETA_MAX_SEC) return ">7天"
     val h = sec / 3600
     val m = (sec % 3600) / 60
     val s = sec % 60
@@ -2039,8 +2054,13 @@ fun DetailScreen(
                                     val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
                                     InfoLine(pal, "定时开始", fmt.format(Date(task.scheduledAtMillis)))
                                 }
-                                if (task.eta > 0 && task.active) {
-                                    InfoLine(pal, "预计剩余", fmtEta(task.eta))
+                                if (task.active) {
+                                    // 传速度：低速时 eta 是天文数字，fmtEta 显示「计算中」；
+                                    // eta 为 0 且低速也照样显示这一行，不再整行消失
+                                    InfoLine(
+                                        pal, "预计剩余",
+                                        fmtEta(task.eta, speedBps = task.speed, finished = task.state == "done"),
+                                    )
                                 }
                                 if (task.total > task.downloaded && task.total > 0) {
                                     InfoLine(pal, "还剩", fmtSize(task.total - task.downloaded))

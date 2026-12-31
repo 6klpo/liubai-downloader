@@ -1,6 +1,8 @@
 package com.liubai.downloader
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -12,6 +14,7 @@ import java.security.MessageDigest
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
@@ -31,14 +34,28 @@ import kotlin.random.Random
  * 同意门（批2 P0-5）：未同意/暂不开启时一条都不记录、不入队、不上传；
  * 同意后默认开（用户拍板），设置里可关，关掉删本地队列。
  *
- * 上传节奏（2026-12-30 审查清单全修）：攒满 50 条立即发、没满 2 分钟发；
- * 失败按状态码分开退避并持久化；坏行/毒丸批次丢弃不堵队列；批次带
- * 内容哈希头 X-Batch-Id 供服务端去重；关开关删队列。
+ * 上传节奏（实时化，批A 追加）：下载中心跳同任务只留最新一条快照待发，
+ * 默认每 20 秒把所有任务心跳合并成一批发（下到 10% 后台就能看到，
+ * 跨 10% 里程碑还即发不等间隔）；状态跃迁等关键事件入队即发；
+ * 其余日志攒满 50 条或 20 秒间隔发。额度账：Cloudflare KV 免费每天
+ * 写 1000 次、一批一键，本机按日计数已发批数分档降级拉长间隔
+ * （<400 批 20 秒、<650 批 45 秒、<850 批 2 分钟、<950 批 10 分钟、
+ * 之后 30 分钟，见 [RemoteLogLogic.heartbeatIntervalMs]），连续下载
+ * 8 小时约发 730 批、24 小时约 920 批，不爆额度。失败按状态码分开
+ * 退避并持久化；坏行/毒丸批次丢弃不堵队列；批次带内容哈希头
+ * X-Batch-Id 供服务端去重；关开关删队列。
  *
  * 关停（A9）：关开关/撤回同意走 [clearQueue]，先同步递增代次再同步删队列；
  * flushLoop 每批发送前和每批响应后都复查代次+同意/开关，旧代次或已关停
  * 立即停发剩余批次（已经发出的那一批不追回）。入队字段走白名单
  * [RemoteLogLogic.sanitizeFields]，调用方漏脱敏也带不出完整链接/文件名/令牌。
+ *
+ * 冷启动残留（批A）：进程被杀时队列里没发完的批次，旧版要等下一次入队/
+ * 开开关才有人 flush，没新日志就无限期躺着。本进程首次调用
+ * （[init]/[enqueue]/[line]/[progressHeartbeat] 任一）触发一次
+ * [coldStartFlush]：绕过发送间隔立刻上报残留（退避期仍尊重、到期
+ * 排延时任务）；开关/同意关着则走 [maybeFlush] 的关停路当场删队列，
+ * 不许关停前残留留到下次开启时补传。
  */
 object RemoteLog {
     /** Cloudflare 中转上传地址（只收日志的 POST 端点）。空 = 未开通，只入队。 */
@@ -47,7 +64,6 @@ object RemoteLog {
     private const val QUEUE_FILE = "remote-log-queue.jsonl"
     private const val MAX_QUEUE_BYTES = 512_000L
     private const val MAX_BATCH = 50
-    private const val FLUSH_INTERVAL_MS = 2 * 60_000L
     private const val MERGE_WINDOW_MS = 60_000L
     private const val PREFS = "remote_log_state"
 
@@ -58,8 +74,15 @@ object RemoteLog {
     @Volatile private var flushing = false
     @Volatile private var stateLoaded = false
     @Volatile private var queueCount = -1
+
+    /** 当日已成功发送批数（= KV 写次数估算），按本地日期持久化分档降级用。 */
+    @Volatile private var sendsToday = 0
+    @Volatile private var sendsDayKey = 0L
     @Volatile private var cachedAppVersion: String? = null
     @Volatile private var appContextRef: Context? = null
+
+    /** 本进程冷启动残留 flush 是否已触发（每进程只触发一次，见 [coldStartFlush]）。 */
+    @Volatile private var coldStartFlushTriggered = false
 
     /**
      * 队列代次：[clearQueue]（关开关/撤回同意）同步递增。在途 flushLoop 和
@@ -87,11 +110,40 @@ object RemoteLog {
         appContextRef?.let { maybeFlush(it) }
     }
 
-    // app_log 合并状态：相同 msg 60 秒窗口内只记次数，窗口外/不同 msg 时入队合并条
+    // app_log 合并状态：相同 msg 60 秒窗口内只记次数，窗口外/不同 msg 时入队合并条。
+    // mergeGeneration 记合并条所属代次：关停后又快速重新开启时，关停前攒的
+    // 合并条不许借新代次入队补传（writer 入队带代次复查，合并路也要带）。
     private var mergeMsg: String? = null
     private var mergeCount = 0
     private var mergeFirstAt = 0L
+    private var mergeGeneration = 0L
     private val mergeFlush = Runnable { flushMerged() }
+
+    /**
+     * 冷启动入口（批A）：应用/服务启动时可显式调用触发残留批次上报；
+     * 没人调用也没关系，[enqueue]/[line]/[progressHeartbeat] 首次调用
+     * 同样触发，每进程只触发一次。
+     */
+    fun init(context: Context) {
+        appContextRef = context.applicationContext
+        coldStartFlush(context)
+    }
+
+    /**
+     * 本进程首次调用时上报上个进程残留的队列：绕过发送间隔
+     * （残留按定义已是旧日志，再等间隔只会让短命进程永远发不出去），
+     * 失败退避仍尊重（[maybeFlushInternal] 内排延时任务到期再发）。
+     * 开关/同意关着时 [maybeFlushInternal] 当场删残留队列（关=删队列停发）。
+     * 先抢占标记再调用，防 maybeFlush→…→enqueue 递归重入。
+     */
+    private fun coldStartFlush(context: Context) {
+        if (coldStartFlushTriggered) return
+        synchronized(lock) {
+            if (coldStartFlushTriggered) return
+            coldStartFlushTriggered = true
+        }
+        maybeFlushInternal(context.applicationContext, bypassInterval = true)
+    }
 
     fun enabled(context: Context): Boolean {
         UiPrefs.load(context)
@@ -109,6 +161,8 @@ object RemoteLog {
             lastFlushAt = p.getLong("last_flush_at", 0L)
             nextRetryAt = p.getLong("next_retry_at", 0L)
             failCount = p.getInt("fail_count", 0)
+            sendsDayKey = p.getLong("sends_day_key", 0L)
+            sendsToday = p.getInt("sends_today", 0)
             stateLoaded = true
         }
     }
@@ -118,8 +172,48 @@ object RemoteLog {
             .putLong("last_flush_at", lastFlushAt)
             .putLong("next_retry_at", nextRetryAt)
             .putInt("fail_count", failCount)
+            .putLong("sends_day_key", sendsDayKey)
+            .putInt("sends_today", sendsToday)
             .apply()
     }
+
+    /** 本地日期键（天序号）：KV 额度按天重置，降级计数跟着本地午夜清零。 */
+    private fun dayKey(now: Long): Long =
+        (now + TimeZone.getDefault().getOffset(now)) / 86_400_000L
+
+    /** 当日已发批数；跨天自动清零。调用前不要求 ensureState。 */
+    private fun sendsToday(context: Context): Int {
+        ensureState(context)
+        val today = dayKey(System.currentTimeMillis())
+        if (sendsDayKey != today) {
+            synchronized(lock) {
+                if (sendsDayKey != today) {
+                    sendsDayKey = today
+                    sendsToday = 0
+                    persistState(context)
+                }
+            }
+        }
+        return sendsToday
+    }
+
+    /** 一批成功送达（服务端 2xx = 一次 KV 写）后记账。 */
+    private fun recordSend(context: Context) {
+        ensureState(context)
+        synchronized(lock) {
+            val today = dayKey(System.currentTimeMillis())
+            if (sendsDayKey != today) {
+                sendsDayKey = today
+                sendsToday = 0
+            }
+            sendsToday++
+            persistState(context)
+        }
+    }
+
+    /** 当前节奏间隔：基础 20 秒，当日发送量大了分档拉长（额度降级）。 */
+    private fun currentIntervalMs(context: Context): Long =
+        RemoteLogLogic.heartbeatIntervalMs(sendsToday(context))
 
     private fun queueFile(context: Context) = File(context.filesDir, QUEUE_FILE)
 
@@ -166,11 +260,33 @@ object RemoteLog {
      * 强制 sanitize，host 只留域名，其余键整键丢弃）。写盘异步串行，
      * 落盘前再复查代次+开关：投递后用户关停的，这条不许写回已删队列。
      */
-    fun enqueue(context: Context, event: String, fields: Map<String, Any?> = emptyMap()) {
+    fun enqueue(context: Context, event: String, fields: Map<String, Any?> = emptyMap()) =
+        enqueueInternal(context, event, fields, expectedGeneration = null)
+
+    /**
+     * [expectedGeneration] 非空时这条日志只许在该代次入队（app_log 合并条用）：
+     * 关停递增代次后，哪怕开关又被快速重新打开，关停前攒的合并条也整条丢弃，
+     * 不借新代次补传。
+     */
+    private fun enqueueInternal(
+        context: Context,
+        event: String,
+        fields: Map<String, Any?>,
+        expectedGeneration: Long?,
+        // 关键事件（状态跃迁）落盘即发，不等间隔；当日发送量超降级线后
+        // 退回间隔发送守额度（见 RemoteLogLogic.keyEventImmediate）
+        immediateFlush: Boolean = false,
+        // 心跳批量入队时先不刷，等整批落盘后统一 flush 合成一批 KV 写
+        flushAfterAppend: Boolean = true,
+    ) {
+        // 冷启动残留先上报（每进程一次）；本条新日志随后正常入队，
+        // writer 落盘后还会再 maybeFlush 一次，不会漏发。
+        coldStartFlush(context)
+        if (expectedGeneration != null && expectedGeneration != generation.get()) return
         if (!enabled(context)) return
         val appContext = context.applicationContext
         appContextRef = appContext
-        val gen = generation.get()
+        val gen = expectedGeneration ?: generation.get()
         val safeEvent = RemoteLogLogic.safeEvent(event)
         val safeFields = RemoteLogLogic.sanitizeFields(fields)
         writer.execute {
@@ -200,7 +316,13 @@ object RemoteLog {
                         writeQueueAtomicLocked(appContext, lines.takeLast(lines.size / 2))
                     }
                 }
-                maybeFlush(appContext)
+                if (flushAfterAppend) {
+                    maybeFlushInternal(
+                        appContext,
+                        bypassInterval = immediateFlush &&
+                            RemoteLogLogic.keyEventImmediate(sendsToday(appContext)),
+                    )
+                }
             } catch (e: Exception) {
                 // 日志入队失败绝不影响下载；已取走的丢弃计数放回去等下一条
                 if (droppedTaken > 0) droppedWriterCount.addAndGet(droppedTaken)
@@ -208,9 +330,32 @@ object RemoteLog {
         }
     }
 
-    /** 任务状态跃迁事件：探测/下载/暂停/完成/失败都记，含分段与速度。不合并、不限速。 */
+
+    /** 网络环境标记（v0.2.20）：只记类别不记 IP——wifi/cellular/ethernet/
+     *  other/none + VPN 是否开启。真机日志此前看不出开魔法慢、关魔法快
+     *  的切换点，加了这个速度变化能对上网络切换。 */
+    private fun netMark(context: Context): Pair<String, Boolean> = try {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        if (caps == null) {
+            "none" to false
+        } else {
+            val kind = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                else -> "other"
+            }
+            kind to caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }
+    } catch (e: Exception) {
+        "unknown" to false
+    }
+
+    /** 任务状态跃迁事件：探测/下载/暂停/完成/失败都记，含分段与速度。
+     *  关键事件不合并、落盘即发（实时化），后台立刻能看到状态变化。 */
     fun taskTransition(context: Context, task: CoreApi.Task, before: String?) {
-        enqueue(
+        enqueueInternal(
             context, "task_state",
             mapOf(
                 "kind" to task.kind,
@@ -232,47 +377,112 @@ object RemoteLog {
                 "elapsed_sec" to task.elapsedSec,
                 "error" to task.error?.let { RemoteLogLogic.sanitize(it) },
                 "notice" to task.notice?.let { RemoteLogLogic.sanitize(it) },
+                "net" to netMark(context).first,
+                "vpn" to netMark(context).second,
             ),
+            expectedGeneration = null,
+            immediateFlush = true,
         )
     }
 
-    private val lastHeartbeatAt = HashMap<Long, Long>()
+    // 下载中心跳合并状态（实时化）：同任务只留最新一条快照待发，周期到点
+    // 所有任务快照一起入队合成一批发，不按任务各发一批烧 KV 写额度。
+    private val pendingHeartbeats = LinkedHashMap<Long, Map<String, Any?>>()
+    private val pendingHeartbeatBuckets = HashMap<Long, Int>()
+    private val lastEmittedBuckets = HashMap<Long, Int>()
+    @Volatile private var lastHeartbeatEmitAt = 0L
+    @Volatile private var lastHeartbeatSnapshotAt = 0L
+    @Volatile private var heartbeatMilestoneDue = false
 
-    /** 下载中周期心跳（每任务 60 秒一条）：只有状态跃迁时后台看不到速度/段数变化，
-     *  v0.2.15 真机段数不涨就是靠截图才发现。字段与 task_state 相同、同样脱敏。 */
+    /**
+     * 下载中实时心跳（实时化）：调用方每秒/每 350ms 喂任务列表，这里
+     * 同任务只留最新一条快照（[pendingHeartbeats] 覆盖写），到点
+     * （默认 20 秒，当日发送量大了按额度分档拉长）把所有任务快照
+     * 合成一批入队即发——下到 10% 后台就能看到，不用等攒批；
+     * 跨 10% 里程碑（[RemoteLogLogic.progressBucket] 变大）不等间隔即发。
+     * 字段与 task_state 相同、同样脱敏（只留域名）。
+     */
     fun progressHeartbeat(context: Context, tasks: List<CoreApi.Task>) {
-        val now = System.currentTimeMillis()
-        // 任务消失就清心跳记录，映射不随历史任务无限长
-        synchronized(lock) { lastHeartbeatAt.keys.retainAll(tasks.mapTo(HashSet()) { it.id }) }
-        for (task in tasks) {
-            if (task.state != "downloading") continue
+        // 服务冷启动后周期调用：哪怕当前没有下载中任务（不会走 enqueue），
+        // 也借首次调用把上个进程残留队列上报掉。
+        coldStartFlush(context)
+        if (!enabled(context)) {
+            // 关停状态连待发心跳一起丢：重新开启后不许把关停前进度补传
             synchronized(lock) {
-                val last = lastHeartbeatAt[task.id] ?: 0L
-                if (now - last < 60_000L) continue
-                lastHeartbeatAt[task.id] = now
+                pendingHeartbeats.clear()
+                pendingHeartbeatBuckets.clear()
+                heartbeatMilestoneDue = false
             }
-            enqueue(
-                context, "task_progress",
-                mapOf(
-                    "kind" to task.kind,
-                    "host" to RemoteLogLogic.hostOf(task.url),
-                    "to" to task.state,
-                    "total" to task.total,
-                    "downloaded" to task.downloaded,
-                    "speed_bps" to task.speed.toLong(),
-                    "segments" to task.totalSegments,
-                    "active_conn" to task.activeConnections,
-                    "allowed" to task.allowed,
-                    "conn_cap" to task.connCap,
-                    "cap_source" to task.capSource.takeIf { it.isNotEmpty() },
-                    "http_403" to task.http403,
-                    "http_429" to task.http429,
-                    "http_503" to task.http503,
-                    "elapsed_sec" to task.elapsedSec,
-                    "error" to task.error?.let { RemoteLogLogic.sanitize(it) },
-                ),
+            return
+        }
+        val now = System.currentTimeMillis()
+        val downloading = tasks.filter { it.state == "downloading" }
+        // 快照最多 1 秒更新一次：调用方 350ms 一喂，字段组装/脱敏不用那么密，
+        // 1 秒粒度对 20 秒一批的实时感知没有影响。
+        if (now - lastHeartbeatSnapshotAt >= 1_000L) {
+            lastHeartbeatSnapshotAt = now
+            synchronized(lock) {
+                val aliveIds = downloading.mapTo(HashSet()) { it.id }
+                pendingHeartbeats.keys.retainAll(aliveIds)
+                pendingHeartbeatBuckets.keys.retainAll(aliveIds)
+                lastEmittedBuckets.keys.retainAll(tasks.mapTo(HashSet()) { it.id })
+                for (task in downloading) {
+                    val bucket = RemoteLogLogic.progressBucket(task.downloaded, task.total)
+                    pendingHeartbeatBuckets[task.id] = bucket
+                    if (bucket > (lastEmittedBuckets[task.id] ?: -1)) {
+                        heartbeatMilestoneDue = true
+                    }
+                    pendingHeartbeats[task.id] = mapOf(
+                        "kind" to task.kind,
+                        "host" to RemoteLogLogic.hostOf(task.url),
+                        "to" to task.state,
+                        "total" to task.total,
+                        "downloaded" to task.downloaded,
+                        "speed_bps" to task.speed.toLong(),
+                        "segments" to task.totalSegments,
+                        "active_conn" to task.activeConnections,
+                        "allowed" to task.allowed,
+                        "conn_cap" to task.connCap,
+                        "cap_source" to task.capSource.takeIf { it.isNotEmpty() },
+                        "http_403" to task.http403,
+                        "http_429" to task.http429,
+                        "http_503" to task.http503,
+                        "elapsed_sec" to task.elapsedSec,
+                        "error" to task.error?.let { RemoteLogLogic.sanitize(it) },
+                        "net" to netMark(context).first,
+                        "vpn" to netMark(context).second,
+                    )
+                }
+            }
+        }
+        val intervalMs = currentIntervalMs(context)
+        val milestoneImmediate = heartbeatMilestoneDue &&
+            RemoteLogLogic.keyEventImmediate(sendsToday(context))
+        if (now - lastHeartbeatEmitAt < intervalMs && !milestoneImmediate) return
+        val batch: List<Map<String, Any?>>
+        synchronized(lock) {
+            if (pendingHeartbeats.isEmpty()) return
+            batch = pendingHeartbeats.values.toList()
+            for ((id, bucket) in pendingHeartbeatBuckets) {
+                lastEmittedBuckets[id] = bucket
+            }
+            pendingHeartbeats.clear()
+            pendingHeartbeatBuckets.clear()
+            heartbeatMilestoneDue = false
+            lastHeartbeatEmitAt = now
+        }
+        // 整批先入队（各自不刷），再投一个 writer 任务统一 flush：
+        // writer 单线程串行，保证 flush 时整批已落盘，合成一次 KV 写。
+        for (fields in batch) {
+            enqueueInternal(
+                context, "task_progress", fields,
+                expectedGeneration = null, flushAfterAppend = false,
             )
         }
+        val appContext = context.applicationContext
+        writer.execute { maybeFlushInternal(appContext, bypassInterval = true) }
+        // 兜底：writer 刷屏丢弃统一 flush 时，延时任务到期再发，不躺死
+        scheduleFlush(appContext, intervalMs)
     }
 
     /**
@@ -281,6 +491,8 @@ object RemoteLog {
      * 防错误循环刷屏挤掉 task_state 重要事件。
      */
     fun line(context: Context, msg: String) {
+        // 冷启动残留先上报/关停状态先删残留（每进程一次，见 coldStartFlush）
+        coldStartFlush(context)
         // 同意门/开关关着时连合并缓存都不进：旧版先在内存攒着，
         // 用户之后点同意，同意前的日志行会被 flushMerged 补上传。
         if (!enabled(context)) return
@@ -288,23 +500,29 @@ object RemoteLog {
         appContextRef = context.applicationContext
         val now = System.currentTimeMillis()
         var toEnqueue: String? = null
+        var toEnqueueGeneration = 0L
         synchronized(lock) {
             when {
                 mergeMsg == clean && now - mergeFirstAt < MERGE_WINDOW_MS -> mergeCount++
                 mergeMsg == null -> {
                     mergeMsg = clean; mergeCount = 1; mergeFirstAt = now
+                    mergeGeneration = generation.get()
                     handler.removeCallbacks(mergeFlush)
                     handler.postDelayed(mergeFlush, MERGE_WINDOW_MS)
                 }
                 else -> {
                     toEnqueue = mergedTextLocked()
+                    toEnqueueGeneration = mergeGeneration
                     mergeMsg = clean; mergeCount = 1; mergeFirstAt = now
+                    mergeGeneration = generation.get()
                     handler.removeCallbacks(mergeFlush)
                     handler.postDelayed(mergeFlush, MERGE_WINDOW_MS)
                 }
             }
         }
-        toEnqueue?.let { enqueue(context, "app_log", mapOf("msg" to it)) }
+        toEnqueue?.let {
+            enqueueInternal(context, "app_log", mapOf("msg" to it), toEnqueueGeneration)
+        }
     }
 
     private fun mergedTextLocked(): String {
@@ -315,12 +533,21 @@ object RemoteLog {
     private fun flushMerged() {
         val ctx = appContextRef ?: return
         val text: String
+        val gen: Long
         synchronized(lock) {
             if (mergeMsg == null) return
             text = mergedTextLocked()
+            gen = mergeGeneration
             mergeMsg = null; mergeCount = 0
         }
-        enqueue(ctx, "app_log", mapOf("msg" to text))
+        // 关停判定与 flushLoop 同口径：代次变了（关停后哪怕已重新开启）
+        // 关停前攒的合并条整条丢弃；没走 clearQueue 入口就失效的当场清队列。
+        when (RemoteLogLogic.flushDecision(gen, generation.get(), enabled(ctx))) {
+            RemoteLogLogic.FlushDecision.SEND ->
+                enqueueInternal(ctx, "app_log", mapOf("msg" to text), gen)
+            RemoteLogLogic.FlushDecision.STOP_STALE_GENERATION -> Unit
+            RemoteLogLogic.FlushDecision.STOP_DISABLED_CLEAR_QUEUE -> clearQueue(ctx)
+        }
     }
 
     /**
@@ -339,7 +566,10 @@ object RemoteLog {
         droppedWriterCount.set(0)
         synchronized(lock) {
             mergeMsg = null; mergeCount = 0
-            lastHeartbeatAt.clear()
+            pendingHeartbeats.clear()
+            pendingHeartbeatBuckets.clear()
+            lastEmittedBuckets.clear()
+            heartbeatMilestoneDue = false
             queueFile(appContext).delete()
             File(appContext.filesDir, "$QUEUE_FILE.tmp").delete()
             queueCount = 0
@@ -371,34 +601,52 @@ object RemoteLog {
     }
 
     /**
-     * 尝试上传队列：攒满 [MAX_BATCH] 条立即发、没满等 2 分钟间隔；
+     * 尝试上传队列：攒满 [MAX_BATCH] 条立即发、没满等当前节奏间隔（基础 20 秒）；
      * 被间隔/退避挡下时排延时任务到期再发，最后一批不会躺死。
      * 服务端 2xx 才按内容删队列；400 整批丢弃、413 对半拆重试，
      * 其余按状态码退避（持久化，进程重启不清零）。
      */
-    fun maybeFlush(context: Context) {
+    fun maybeFlush(context: Context) = maybeFlushInternal(context, bypassInterval = false)
+
+    /**
+     * [bypassInterval] 给冷启动残留/心跳整批/关键事件用：绕过节奏间隔
+     * 立刻发，失败退避（[nextRetryAt]）照样尊重、排延时任务到期再发。
+     */
+    private fun maybeFlushInternal(context: Context, bypassInterval: Boolean) {
         if (ENDPOINT.isEmpty()) return
-        // 关停状态下被叫到（延时任务迟到/政策版本升级旧同意失效）：
-        // 残留队列当场清掉，不许留到下次同意时补传旧日志
+        // 关停状态下被叫到（延时任务迟到/政策版本升级旧同意失效/冷启动残留）：
+        // 残留队列当场清掉，不许留到下次同意时补传旧日志（关=删队列停发）
         if (!enabled(context)) {
             clearQueue(context)
             return
         }
-        if (flushing) return
         val appContext = context.applicationContext
         appContextRef = appContext
+        if (flushing) {
+            // 已有 flushLoop 在跑：排个延时兜底。旧版直接返回——关停后快速
+            // 重新开启时旧 loop 停发退出、新队列却没人再叫 flush，又躺死。
+            scheduleFlush(appContext, currentIntervalMs(appContext))
+            return
+        }
         ensureState(appContext)
         val now = System.currentTimeMillis()
         val count = synchronized(lock) { countLocked(appContext) }
-        if (count == 0) return
-        val full = count >= MAX_BATCH
-        if (now < nextRetryAt) {
-            scheduleFlush(appContext, nextRetryAt - now)
-            return
-        }
-        if (!full && now - lastFlushAt < FLUSH_INTERVAL_MS) {
-            scheduleFlush(appContext, lastFlushAt + FLUSH_INTERVAL_MS - now)
-            return
+        val (timing, waitMs) = RemoteLogLogic.flushTiming(
+            count = count,
+            now = now,
+            lastFlushAt = lastFlushAt,
+            nextRetryAt = nextRetryAt,
+            maxBatch = MAX_BATCH,
+            flushIntervalMs = currentIntervalMs(appContext),
+            bypassInterval = bypassInterval,
+        )
+        when (timing) {
+            RemoteLogLogic.FlushTiming.EMPTY -> return
+            RemoteLogLogic.FlushTiming.WAIT -> {
+                scheduleFlush(appContext, waitMs)
+                return
+            }
+            RemoteLogLogic.FlushTiming.SEND_NOW -> Unit
         }
         // 原子抢占：两个线程同时 maybeFlush 只许一个 flushLoop 在跑
         synchronized(lock) {
@@ -468,6 +716,7 @@ object RemoteLog {
             if (!flushGate(context, gen)) return
             when {
                 code in 200..299 -> {
+                    recordSend(context) // 一批 = 一次 KV 写，当日额度记账
                     dropBatchPrefix(context, batch, gen)
                     if (failCount != 0) { failCount = 0; persistState(context) }
                     val remaining = synchronized(lock) { countLocked(context) }
@@ -475,7 +724,7 @@ object RemoteLog {
                         remaining == 0 -> return
                         remaining >= MAX_BATCH -> continue // 攒满下一批，接着发
                         else -> {
-                            scheduleFlush(context, FLUSH_INTERVAL_MS)
+                            scheduleFlush(context, currentIntervalMs(context))
                             return
                         }
                     }
@@ -483,13 +732,13 @@ object RemoteLog {
                 code == 400 -> {
                     // 毒丸批次：服务端判定整批坏，丢弃防永久堵队列
                     dropBatchPrefix(context, batch, gen)
-                    scheduleFlush(context, FLUSH_INTERVAL_MS)
+                    scheduleFlush(context, currentIntervalMs(context))
                     return
                 }
                 code == 413 -> {
                     if (batch.size <= 1) {
                         dropBatchPrefix(context, batch, gen)
-                        scheduleFlush(context, FLUSH_INTERVAL_MS)
+                        scheduleFlush(context, currentIntervalMs(context))
                         return
                     }
                     batchSize = (batch.size + 1) / 2
@@ -661,6 +910,55 @@ object RemoteLogLogic {
         else -> FlushDecision.SEND
     }
 
+    /** maybeFlush 时机判定：空队列不发、退避/间隔没到等、其余立刻发。 */
+    enum class FlushTiming { EMPTY, WAIT, SEND_NOW }
+
+    /**
+     * 返回 (判定, 还要等多少毫秒)。规矩：
+     * - 队列空 → [FlushTiming.EMPTY]；
+     * - 失败退避期内一律等到退避结束，冷启动残留也不许绕（防 503/404
+     *   长退避被每次冷启动打穿、反复撞服务端）；
+     * - 攒满一批、间隔已到、或冷启动残留（[bypassInterval]）→ 立刻发；
+     * - 其余等到间隔结束，调用方排延时任务，最后一批不会躺死。
+     */
+    fun flushTiming(
+        count: Int,
+        now: Long,
+        lastFlushAt: Long,
+        nextRetryAt: Long,
+        maxBatch: Int,
+        flushIntervalMs: Long,
+        bypassInterval: Boolean,
+    ): Pair<FlushTiming, Long> = when {
+        count <= 0 -> FlushTiming.EMPTY to 0L
+        now < nextRetryAt -> FlushTiming.WAIT to (nextRetryAt - now)
+        count >= maxBatch || bypassInterval ||
+            now - lastFlushAt >= flushIntervalMs -> FlushTiming.SEND_NOW to 0L
+        else -> FlushTiming.WAIT to (lastFlushAt + flushIntervalMs - now)
+    }
+
+    /**
+     * 实时节奏与额度降级（批A 追加）：Cloudflare KV 免费每天写 1000 次、
+     * 一批一键。心跳合并一批默认 20 秒一发（180 批/小时），当日已发
+     * 批数越过分档线就拉长间隔：连续下载 2 小时约 380 批、8 小时约
+     * 730 批、24 小时约 920 批，留余量给关键事件，不爆日额度。
+     */
+    fun heartbeatIntervalMs(sendsToday: Int): Long = when {
+        sendsToday < 400 -> 20_000L
+        sendsToday < 650 -> 45_000L
+        sendsToday < 850 -> 120_000L
+        sendsToday < 950 -> 600_000L
+        else -> 1_800_000L
+    }
+
+    /** 关键事件/里程碑是否即发：当日发送量到 850 批后退回间隔发送守额度。 */
+    fun keyEventImmediate(sendsToday: Int): Boolean = sendsToday < 850
+
+    /** 进度 10% 桶（0..10）：跨桶即里程碑即发；总大小未知返回 -1 不触发。 */
+    fun progressBucket(downloaded: Long, total: Long): Int =
+        if (total <= 0L) -1
+        else (downloaded.coerceAtLeast(0L) * 10 / total).toInt().coerceIn(0, 10)
+
     /** 事件名只放行小写蛇形标识，带链接/文件名形态的事件名降级 app_log。 */
     fun safeEvent(event: String): String {
         val e = event.trim().lowercase()
@@ -674,7 +972,7 @@ object RemoteLogLogic {
         "elapsed_sec", "dropped",
     )
     // 短枚举字符串键：sanitize 后截 64
-    private val enumFieldKeys = setOf("kind", "from", "to", "cap_source")
+    private val enumFieldKeys = setOf("kind", "from", "to", "cap_source", "net", "vpn")
     // 自由文本键：强制 sanitize
     private val textFieldKeys = setOf("error", "notice", "msg")
 

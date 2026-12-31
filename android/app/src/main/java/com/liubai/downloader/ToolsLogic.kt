@@ -491,6 +491,9 @@ object ToolsLogic {
     fun selectUpdateApkAsset(assetNames: List<String>, supportedAbis: List<String>): String? {
         val apks = assetNames.filter { it.endsWith(".apk", ignoreCase = true) }
         if (apks.isEmpty()) return null
+        // 官方更新包固定名优先（闭环只认它，有它就不挑别的 APK）
+        apks.firstOrNull { it.equals("liubai-downloader.apk", ignoreCase = true) }
+            ?.let { return it }
         if (apks.size == 1) return apks[0]
         val abiTokens = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
         apks.firstOrNull { name ->
@@ -540,6 +543,124 @@ object ToolsLogic {
         !versionHigher -> "更新包版本不比当前新，不安装"
         !signatureMatches -> "更新包签名和已装的不一致，不安装（换签名要卸载重装）"
         else -> null
+    }
+
+    // ---- v0.2.20 更新检查闭环：发布挑选 / 查不到的人话 / 下载阶段判定 ----
+    data class ReleaseAsset(val name: String, val url: String, val digest: String?)
+
+    data class ReleaseCandidate(
+        val tag: String,
+        val prerelease: Boolean,
+        val draft: Boolean,
+        val assets: List<ReleaseAsset>,
+        val notes: String = "",
+    )
+
+    enum class UpdateBlockReason { NO_RELEASES, NO_APK_ASSET, NO_DIGEST, BAD_URL }
+
+    sealed interface UpdateSelection {
+        /** 已是最新：latestTag 是渠道内查到的最高版本（可能低于当前，如回退装旧版）。 */
+        data class UpToDate(val latestTag: String) : UpdateSelection
+
+        /** 有新版且可自动下载：digest 已验格式（裸 hex 或 sha256: 前缀均可解析）。 */
+        data class Available(
+            val tag: String,
+            val prerelease: Boolean,
+            val asset: ReleaseAsset,
+            val notes: String,
+        ) : UpdateSelection
+
+        /** 有新版（或没查到发布）但不能走闭环：tag 为 null 表示没查到任何发布。 */
+        data class Blocked(val tag: String?, val reason: UpdateBlockReason) : UpdateSelection
+    }
+
+    /**
+     * 从 GitHub releases 列表挑更新：跳草稿与解析不了的 tag；stable 渠道只认
+     * 正式版，其余渠道（含 auto）预发布与正式版都认；取版本号最高的一条
+     * （不按发布时间，防热修复旧基线后发被误当最新），同版正式版优先。
+     * 最高版不比当前新 = 已最新。最高版的 APK 优先固定名
+     * liubai-downloader.apk；没 APK / 直链不是 https / digest 缺失或格式
+     * 不对一律 Blocked——尤其 digest 为空不许下载后直达安装器（批A旁路封堵），
+     * 在下载前就拦下，也不退而求其次装低一档的版本。
+     */
+    fun selectLatestUpdate(
+        currentVersionName: String,
+        releases: List<ReleaseCandidate>,
+        wantChannel: String,
+        supportedAbis: List<String>,
+    ): UpdateSelection {
+        val usable = releases.filter {
+            !it.draft && parseVersion(it.tag) != null &&
+                (wantChannel != "stable" || !it.prerelease)
+        }
+        if (usable.isEmpty()) return UpdateSelection.Blocked(null, UpdateBlockReason.NO_RELEASES)
+        val latest = usable.maxWithOrNull { a, b ->
+            val byVersion = compareVersions(a.tag, b.tag)
+            if (byVersion != 0) byVersion
+            else b.prerelease.compareTo(a.prerelease) // 同版正式版排前
+        }!!
+        if (!isNewerVersion(latest.tag, currentVersionName)) {
+            return UpdateSelection.UpToDate(latest.tag)
+        }
+        val pickedName = selectUpdateApkAsset(latest.assets.map { it.name }, supportedAbis)
+            ?: return UpdateSelection.Blocked(latest.tag, UpdateBlockReason.NO_APK_ASSET)
+        val asset = latest.assets.first { it.name == pickedName }
+        if (!asset.url.startsWith("https://", ignoreCase = true)) {
+            return UpdateSelection.Blocked(latest.tag, UpdateBlockReason.BAD_URL)
+        }
+        if (parseDigest(asset.digest) == null) {
+            return UpdateSelection.Blocked(latest.tag, UpdateBlockReason.NO_DIGEST)
+        }
+        return UpdateSelection.Available(latest.tag, latest.prerelease, asset, latest.notes)
+    }
+
+    /**
+     * 查不到更新时的人话（网络/限流/服务端）：一律明说没法确认是不是最新、
+     * 可重试，绝不冒充「已是最新」。httpCode 与 exceptionName 二选一传入。
+     */
+    fun updateCheckErrorMessage(
+        httpCode: Int?,
+        retryAfterSec: Long?,
+        exceptionName: String?,
+    ): String {
+        val wait = retryAfterSec?.takeIf { it > 0 }?.let {
+            if (it < 120) "约 $it 秒后再试" else "约 ${(it + 59) / 60} 分钟后再试"
+        }
+        val cause = when {
+            httpCode == 403 || httpCode == 429 ->
+                "GitHub 限流了（请求太频繁）" + (wait?.let { "，$it" } ?: "，等一会儿再试")
+            httpCode == 404 -> "GitHub 上没找到发布记录（404）"
+            httpCode != null && httpCode >= 500 -> "GitHub 服务端出错（HTTP $httpCode），稍后再试"
+            httpCode != null -> "GitHub 返回 HTTP $httpCode，换网络再试"
+            exceptionName == "UnknownHostException" -> "连不上 GitHub（网络或 DNS 不通，开魔法/换网络再试）"
+            exceptionName == "SocketTimeoutException" -> "连 GitHub 超时（网络太慢，换网络再试）"
+            exceptionName?.contains("SSL") == true -> "连 GitHub 时加密连接失败（换网络再试）"
+            exceptionName == "ConnectException" -> "连不上 GitHub（网络不通，开魔法/换网络再试）"
+            else -> "检查时出错（${exceptionName ?: "未知"}），换网络再试"
+        }
+        return "检查失败：$cause。没法确认是不是最新，点「检查更新」可重试。"
+    }
+
+    /** 更新包下载任务阶段：界面轮询据此决定继续等/验包/报失败/提示继续。 */
+    enum class UpdateTaskPhase { ACTIVE, DONE, PAUSED, FAILED, MISSING }
+
+    fun updateTaskPhase(state: String?): UpdateTaskPhase = when (state) {
+        null -> UpdateTaskPhase.MISSING
+        "done" -> UpdateTaskPhase.DONE
+        "paused" -> UpdateTaskPhase.PAUSED
+        "error" -> UpdateTaskPhase.FAILED
+        else -> UpdateTaskPhase.ACTIVE // downloading/probing/queued/未知活跃态都继续等
+    }
+
+    /** 下载进度文案：总量未知只报已下字节，不编百分比。 */
+    fun updateProgressText(tag: String, downloaded: Long, total: Long): String {
+        fun mb(bytes: Long) = "%.1f MB".format(bytes / 1024.0 / 1024.0)
+        return if (total > 0) {
+            val pct = (downloaded * 100 / total).coerceIn(0L, 100L)
+            "正在用 BlankDown 下载更新包 $tag：$pct%（${mb(downloaded)} / ${mb(total)}），下完自动验包安装。"
+        } else {
+            "正在用 BlankDown 下载更新包 $tag：已下 ${mb(downloaded)}，下完自动验包安装。"
+        }
     }
 
     // ---- P1-32 日志轮转/筛选 ----

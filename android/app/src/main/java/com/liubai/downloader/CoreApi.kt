@@ -6,6 +6,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.TimeZone
 
 /**
  * 跟本机 Rust 下载核心说话：核心在 127.0.0.1:17890 起本地服务，界面只管显示和下指令。
@@ -64,6 +65,42 @@ object CoreApi {
 
     fun init(dataDirPath: String) {
         dataDir = File(dataDirPath)
+    }
+
+    /**
+     * 本机时区偏移分钟数（批A）：核心 tz_offset_mins 默认 480（东八区），
+     * 安卓层从不写入时换时区/夏令时地区日聚合与夜间限速全按东八区算。
+     * 用当前时刻的实际偏移（[TimeZone.getOffset] 含夏令时），钳到核心
+     * normalize 的 -720..840。纯函数便于单测锁夏令时口径。
+     */
+    fun tzOffsetMins(
+        nowMillis: Long = System.currentTimeMillis(),
+        zone: TimeZone = TimeZone.getDefault(),
+    ): Int = (zone.getOffset(nowMillis) / 60_000).coerceIn(-720, 840)
+
+    /** tz 同步失败节流：同一偏移值 10 分钟内只重试一次，防 fetchSettings 轮询刷 POST。 */
+    @Volatile private var lastTzSyncValue: Int? = null
+    @Volatile private var lastTzSyncAt: Long = 0L
+
+    /**
+     * 设置同步时把本机时区偏移写给核心（批A）：[fetchSettings] 发现核心
+     * 存的 tz_offset_mins 与本机不一致就部分更新（核心 POST /api/settings
+     * 只应用 body 里出现的字段，单带 tz 不动其他设置）。核心没回该字段
+     * （旧核心）不发，保存设置时 [saveSettings] 照样带上。
+     */
+    private fun syncTzOffsetIfNeeded(coreTzOffsetMins: Int?) {
+        if (coreTzOffsetMins == null) return
+        val local = tzOffsetMins()
+        if (coreTzOffsetMins == local) {
+            lastTzSyncValue = local
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (lastTzSyncValue == local && now - lastTzSyncAt < 10 * 60_000L) return
+        lastTzSyncValue = local
+        lastTzSyncAt = now
+        // 写失败不影响设置读取；下次同步（10 分钟后或偏移再变）重试
+        request("POST", "/api/settings", JSONObject().put("tz_offset_mins", local))
     }
 
     /**
@@ -1140,7 +1177,14 @@ object CoreApi {
                     else -> rawProxy
                 }
             }
-            Settings(
+            // 核心存的时区偏移（旧核心没这字段为 null）：与本机不一致时同步写入
+            val coreTzOffsetMins =
+                if (o.has("tz_offset_mins") && !o.isNull("tz_offset_mins")) {
+                    o.optInt("tz_offset_mins")
+                } else {
+                    null
+                }
+            val settings = Settings(
                 threads = o.optInt("threads", 8),
                 classify = o.optBoolean("classify", true),
                 clipboardWatch = o.optBoolean("clipboard_watch", true),
@@ -1184,6 +1228,8 @@ object CoreApi {
                 autoInstallApk = o.optBoolean("auto_install_apk", false),
                 networkAutoRetry = o.optBoolean("network_auto_retry", true),
             )
+            syncTzOffsetIfNeeded(coreTzOffsetMins)
+            settings
         } catch (e: Exception) {
             null
         }
@@ -1271,6 +1317,9 @@ object CoreApi {
             .put("auto_open_on_complete", s.autoOpenOnComplete)
             .put("auto_install_apk", s.autoInstallApk)
             .put("network_auto_retry", s.networkAutoRetry)
+            // 本机时区偏移随每次保存一起写（批A）：换时区/夏令时后核心日聚合、
+            // 夜间限速按真实本地时间算，不再永远停在默认 480
+            .put("tz_offset_mins", tzOffsetMins())
         val text = request("POST", "/api/settings", body)
         return saveSettingsResult(text)
     }

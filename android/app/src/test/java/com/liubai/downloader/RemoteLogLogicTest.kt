@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.TimeZone
 
 /** 远程日志脱敏单测（v0.2.14）：链接只留域名，路径/参数/账号/磁力 hash 不出去。 */
 class RemoteLogLogicTest {
@@ -388,5 +389,78 @@ class RemoteLogLogicTest {
         assertTrue(policy.contains("已经发出的那一批无法追回"))
         assertTrue(policy.contains("首次启动会先问你"))
         assertTrue(policy.contains("默认开"))
+    }
+
+    /**
+     * 冷启动残留 flush 时机（批A）：残留几条、刚发过不久，冷启动绕间隔
+     * 立刻发；普通调用等间隔；退避期内冷启动也不许绕；空队列不发。
+     */
+    @Test
+    fun flushTimingColdStartResidual() {
+        val now = 1_000_000L
+        fun timing(
+            count: Int,
+            lastFlushAt: Long = now - 5_000L,
+            nextRetryAt: Long = 0L,
+            bypass: Boolean = false,
+        ) = RemoteLogLogic.flushTiming(
+            count = count, now = now, lastFlushAt = lastFlushAt,
+            nextRetryAt = nextRetryAt, maxBatch = 50,
+            flushIntervalMs = 20_000L, bypassInterval = bypass,
+        )
+        // 冷启动残留 3 条：绕间隔立刻发，不再无限期躺着
+        assertEquals(
+            RemoteLogLogic.FlushTiming.SEND_NOW, timing(3, bypass = true).first,
+        )
+        // 普通入队没满间隔：等到间隔结束（还差 15 秒）
+        assertEquals(
+            RemoteLogLogic.FlushTiming.WAIT to 15_000L, timing(3),
+        )
+        // 间隔已到 / 攒满一批：立刻发
+        assertEquals(
+            RemoteLogLogic.FlushTiming.SEND_NOW,
+            timing(3, lastFlushAt = now - 20_000L).first,
+        )
+        assertEquals(RemoteLogLogic.FlushTiming.SEND_NOW, timing(50).first)
+        // 退避期内冷启动也不绕：等退避结束
+        assertEquals(
+            RemoteLogLogic.FlushTiming.WAIT to 60_000L,
+            timing(3, nextRetryAt = now + 60_000L, bypass = true),
+        )
+        // 空队列不发
+        assertEquals(RemoteLogLogic.FlushTiming.EMPTY, timing(0, bypass = true).first)
+    }
+
+    /**
+     * 实时节奏与 KV 额度降级（批A 追加）：默认 20 秒一批，当日已发
+     * 越多间隔越长；关键事件 850 批后不再即发；进度桶跨 10% 变化。
+     */
+    @Test
+    fun realtimeIntervalDegradesWithDailySends() {
+        assertEquals(20_000L, RemoteLogLogic.heartbeatIntervalMs(0))
+        assertEquals(20_000L, RemoteLogLogic.heartbeatIntervalMs(399))
+        assertEquals(45_000L, RemoteLogLogic.heartbeatIntervalMs(400))
+        assertEquals(120_000L, RemoteLogLogic.heartbeatIntervalMs(650))
+        assertEquals(600_000L, RemoteLogLogic.heartbeatIntervalMs(850))
+        assertEquals(1_800_000L, RemoteLogLogic.heartbeatIntervalMs(950))
+        assertTrue(RemoteLogLogic.keyEventImmediate(849))
+        assertFalse(RemoteLogLogic.keyEventImmediate(850))
+        // 10% 里程碑桶：9% 与 10% 不同桶，总大小未知不触发
+        assertEquals(0, RemoteLogLogic.progressBucket(90, 1000))
+        assertEquals(1, RemoteLogLogic.progressBucket(100, 1000))
+        assertEquals(10, RemoteLogLogic.progressBucket(1000, 1000))
+        assertEquals(-1, RemoteLogLogic.progressBucket(100, 0))
+    }
+
+    /** tz_offset_mins 写入值（批A）：含夏令时按当前时刻实际偏移。 */
+    @Test
+    fun tzOffsetMinsIncludesDst() {
+        val shanghai = TimeZone.getTimeZone("Asia/Shanghai")
+        assertEquals(480, CoreApi.tzOffsetMins(1_767_225_600_000L, shanghai))
+        val newYork = TimeZone.getTimeZone("America/New_York")
+        // 2026-01-15 冬令时 UTC-5；2026-07-15 夏令时 UTC-4
+        assertEquals(-300, CoreApi.tzOffsetMins(1_768_478_400_000L, newYork))
+        assertEquals(-240, CoreApi.tzOffsetMins(1_784_116_800_000L, newYork))
+        assertEquals(0, CoreApi.tzOffsetMins(0L, TimeZone.getTimeZone("UTC")))
     }
 }

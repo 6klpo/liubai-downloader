@@ -23,4 +23,4 @@ BlankDown 处理任意下载链接、种子文件和本机接口令牌，安全�
 - 本机接口带令牌鉴权，令牌只由安卓应用自身持有（浏览器扩展配对等纯电脑功能已删除，不再有扩展令牌）。
 - 远程日志脱敏后上传（只留域名等），细节见 [PRIVACY.md](PRIVACY.md)。
 - CI 中第三方 Action 固定完整提交 SHA，Release 附 SHA-256 校验和与构建证明（attestation），核对方法见 README「下载与校验」。
-- 签名证书 SHA-256 指纹以 Release 页 / Obtainium 配置为准（文档内旧指纹记录曾不一致，待用 apksigner 对官方包实测后回填统一值）；指纹对不上的包不是官方包。
+- 签名证书 SHA-256 指纹：`6e625896e01c6459fe846cd64741d05deafd4e4feb87084a6d4a9a7992bb6816`（2026-12-31 用 apksigner 对 v0.2.19 官方云端包实测，与 README 及 Obtainium 配置钉值一致）；指纹对不上的包不是官方包。

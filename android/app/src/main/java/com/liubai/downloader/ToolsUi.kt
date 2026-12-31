@@ -1134,26 +1134,42 @@ private fun FeedbackSection(pal: Pal, settings: CoreApi.Settings) {
 private fun UpdateSection(pal: Pal) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var checking by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var stage by remember { mutableStateOf<String?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
-    var downloadUrl by remember { mutableStateOf<String?>(null) }
-    // 发布页 digest 随检查结果保存、随下载传递（addWithHash 交核心），
-    // 下完点「验包并安装」再拿它与文件实算 SHA-256 真比对，不只展示。
-    var downloadDigest by remember { mutableStateOf<String?>(null) }
-    var downloadAssetName by remember { mutableStateOf<String?>(null) }
-    var downloadStarted by remember { mutableStateOf(false) }
-    var verifying by remember { mutableStateOf(false) }
-    var channel by remember { mutableStateOf(UiPrefs.updateChannel(context) ?: "auto") }
+    // 待装更新（tag/直链/digest/文件名）持久化：下载中离开本页、甚至重启应用，
+    // 回来仍能从「继续下载/验包并安装」接上，不必重新查一遍。
+    var pending by remember { mutableStateOf<PendingUpdate?>(null) }
+    var channel by remember {
+        mutableStateOf(
+            when (UiPrefs.updateChannel(context)) {
+                "stable" -> "stable"
+                else -> "auto" // 旧存的 beta 与 auto 同义：预发布与正式版都认
+            },
+        )
+    }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        val restored = loadPendingUpdate(context)
+        if (restored != null) {
+            pending = restored
+            if (result == null) {
+                result = "上次查到新版本 ${restored.tag}，更新包可能已下完。" +
+                    "点「继续下载/验包并安装」接着走：没下完继续下，下完四验" +
+                    "（校验和/包名/版本/签名）都过才拉系统安装器。"
+            }
+        }
+    }
     Text("检查更新", color = pal.text, fontWeight = FontWeight.SemiBold)
     Text(
         "当前版本 ${appVersionName(context)}（构建 ${appVersionCode(context)}）。" +
-            "只查 GitHub 发布页，不自动下载安装；从这里下载的更新包，下完回本页点" +
-            "「验包并安装」，验校验和/包名/版本/签名都过才拉系统安装器。" +
+            "点「检查更新」自动查 GitHub 最新发布（含预发布）：有新版就用 BlankDown " +
+            "自家引擎下载，下完自动验校验和/包名/版本/签名，四验都过才拉系统安装器，" +
+            "不跳浏览器。发布页没给校验和（digest）直接拦下，不下载、不安装。" +
             "在任务列表里直接打开文件不走这套验签。",
         color = pal.sub, fontSize = 13.sp,
     )
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        listOf("auto" to "自动渠道", "stable" to "正式版", "beta" to "测试版").forEach { (key, label) ->
+        listOf("auto" to "最新版（含预发布）", "stable" to "只正式版").forEach { (key, label) ->
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = if (channel == key) pal.primary else pal.chipBg,
@@ -1172,91 +1188,128 @@ private fun UpdateSection(pal: Pal) {
         }
     }
     Button(onClick = {
-        if (checking) return@Button
-        if (!ToolsLogic.updateCheckDue(UiPrefs.updateLastCheckAt(context), System.currentTimeMillis(), manual = true)) {
+        if (busy) return@Button
+        if (!ToolsLogic.updateCheckDue(
+                UiPrefs.updateLastCheckAt(context), System.currentTimeMillis(), manual = true,
+            )
+        ) {
             Toast.makeText(context, "刚查过，1 分钟后再查", Toast.LENGTH_SHORT).show()
             return@Button
         }
-        checking = true
+        busy = true
+        result = null
+        stage = "正在查 GitHub 最新发布…"
         scope.launch {
-            val check = withContext(Dispatchers.IO) { checkGithubUpdate(context, channel) }
-            checking = false
-            UiPrefs.saveUpdateLastCheckAt(context, System.currentTimeMillis())
-            result = check.message
-            downloadUrl = check.apkUrl
-            downloadDigest = check.digest
-            downloadAssetName = check.assetName
-            downloadStarted = false
+            try {
+                val check = withContext(Dispatchers.IO) { checkGithubUpdate(context, channel) }
+                // 查失败不记冷却：网络/限流恢复后立刻能重试，不被 1 分钟挡住。
+                if (check.kind != UpdateCheckKind.ERROR) {
+                    UiPrefs.saveUpdateLastCheckAt(context, System.currentTimeMillis())
+                }
+                when (check.kind) {
+                    UpdateCheckKind.AVAILABLE -> {
+                        val p = check.pending!!
+                        pending = p
+                        savePendingUpdate(context, p)
+                        result = check.message
+                        result = runPendingUpdate(context, p) { stage = it }
+                    }
+                    UpdateCheckKind.UP_TO_DATE -> {
+                        pending = null
+                        clearPendingUpdate(context)
+                        result = check.message
+                    }
+                    else -> result = check.message
+                }
+            } finally {
+                busy = false
+                stage = null
+            }
         }
     }, shape = RoundedCornerShape(14.dp)) {
-        Text(if (checking) "检查中…" else "检查更新")
+        Text(if (busy) "处理中…" else "检查更新")
     }
+    stage?.let { Text(it, color = pal.text, fontSize = 13.sp) }
     result?.let { Text(it, color = pal.sub, fontSize = 13.sp) }
-    downloadUrl?.let { url ->
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    // 保留入口并入闭环：自动流程中断（离开页面/暂停/失败/取消安装）后，
+    // 从这里继续下载并验包安装，不用重新检查。
+    pending?.let { p ->
+        if (!busy) {
             Button(onClick = {
+                busy = true
                 scope.launch {
-                    // digest 随下载传递：解析成裸 SHA-256 交核心做哈希门禁；
-                    // 解析不了传 null，安装前 verifyDownloadedUpdate 会拦下明说。
-                    val err = withContext(Dispatchers.IO) {
-                        CoreApi.addWithHash(url, ToolsLogic.parseDigest(downloadDigest))
+                    try {
+                        result = runPendingUpdate(context, p) { stage = it }
+                    } finally {
+                        busy = false
+                        stage = null
                     }
-                    Toast.makeText(
-                        context,
-                        err ?: "更新包已开始下载，下完回本页点「验包并安装」",
-                        if (err == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
-                    ).show()
-                    if (err == null) {
-                        downloadStarted = true
-                        DownloadService.ensureRunning(context)
-                    }
-                }
-            }, shape = RoundedCornerShape(14.dp)) { Text("用 BlankDown 下载更新包") }
-            TextButton(onClick = {
-                copyLinkToClipboard(context, url, sensitive = false)
-                Toast.makeText(context, "下载直链已复制", Toast.LENGTH_SHORT).show()
-            }) { Text("复制直链") }
-        }
-        if (downloadStarted) {
-            Button(onClick = {
-                if (verifying) return@Button
-                verifying = true
-                scope.launch {
-                    val msg = withContext(Dispatchers.IO) {
-                        verifyAndInstallDownloadedUpdate(
-                            context, url, downloadAssetName, downloadDigest,
-                        )
-                    }
-                    verifying = false
-                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 }
             }, shape = RoundedCornerShape(14.dp)) {
-                Text(if (verifying) "验包中…" else "验包并安装")
+                Text("继续下载/验包并安装（${p.tag}）")
             }
-            Text(
-                "点「验包并安装」会先找已下完的更新包，验校验和/包名/版本/签名，" +
-                    "有一项不对就拦下不安装并说明原因；都过才拉系统安装器。",
-                color = pal.sub, fontSize = 12.sp,
-            )
         }
     }
 }
 
-/** 更新检查结果：文案 + 选中 asset 的直链/digest/文件名，digest 随下载与验包传递。 */
+/** 待装更新：随检查结果保存、随下载与验包传递，digest 缺失根本进不了这里。 */
+private data class PendingUpdate(
+    val tag: String,
+    val url: String,
+    val digest: String,
+    val assetName: String,
+)
+
+private fun savePendingUpdate(context: Context, p: PendingUpdate) {
+    context.getSharedPreferences("blankdown_update_pending", Context.MODE_PRIVATE)
+        .edit()
+        .putString("tag", p.tag)
+        .putString("url", p.url)
+        .putString("digest", p.digest)
+        .putString("asset", p.assetName)
+        .apply()
+}
+
+private fun clearPendingUpdate(context: Context) {
+    context.getSharedPreferences("blankdown_update_pending", Context.MODE_PRIVATE)
+        .edit().clear().apply()
+}
+
+/** 恢复待装更新：字段不全/digest 解析不了/已不比当前新（已装上）一律清掉返回 null。 */
+private fun loadPendingUpdate(context: Context): PendingUpdate? {
+    val prefs = context.getSharedPreferences("blankdown_update_pending", Context.MODE_PRIVATE)
+    val tag = prefs.getString("tag", null)
+    val url = prefs.getString("url", null)
+    val digest = prefs.getString("digest", null)
+    val asset = prefs.getString("asset", null)
+    if (tag.isNullOrBlank() || url.isNullOrBlank() || asset.isNullOrBlank() ||
+        ToolsLogic.parseDigest(digest) == null ||
+        !url.startsWith("https://", ignoreCase = true) ||
+        !ToolsLogic.isNewerVersion(tag, appVersionName(context))
+    ) {
+        if (tag != null || url != null) clearPendingUpdate(context)
+        return null
+    }
+    return PendingUpdate(tag, url, digest!!, asset)
+}
+
+private enum class UpdateCheckKind { UP_TO_DATE, AVAILABLE, BLOCKED, ERROR }
+
 private data class UpdateCheckResult(
+    val kind: UpdateCheckKind,
     val message: String,
-    val apkUrl: String? = null,
-    val digest: String? = null,
-    val assetName: String? = null,
+    val pending: PendingUpdate? = null,
 )
 
 /**
- * 查 GitHub releases：版本与渠道判定走 ToolsLogic.updateAvailableByName，
- * 挑包走 ToolsLogic.selectUpdateApkAsset（按本机 ABI）；失败如实报，不编造「已是最新」。
+ * 查 GitHub releases：挑选走 ToolsLogic.selectLatestUpdate（最高版本、固定包名
+ * 优先、digest 缺失拦下）；失败走 updateCheckErrorMessage 人话报错可重试，
+ * 不编造「已是最新」。不跳浏览器。
  */
 private fun checkGithubUpdate(context: Context, channel: String): UpdateCheckResult {
+    var conn: java.net.HttpURLConnection? = null
     return try {
-        val conn = java.net.URL(
+        conn = java.net.URL(
             "https://api.github.com/repos/6klpo/liubai-downloader/releases?per_page=10",
         ).openConnection() as java.net.HttpURLConnection
         conn.connectTimeout = 10_000
@@ -1267,83 +1320,203 @@ private fun checkGithubUpdate(context: Context, channel: String): UpdateCheckRes
         conn.setRequestProperty("Accept", "application/vnd.github+json")
         val code = conn.responseCode
         if (code !in 200..299) {
-            conn.disconnect()
+            val retryAfter = ToolsLogic.retryAfterSec(
+                conn.getHeaderField("Retry-After"), System.currentTimeMillis(),
+            ) ?: conn.getHeaderField("X-RateLimit-Reset")?.toLongOrNull()?.let {
+                (it - System.currentTimeMillis() / 1000).coerceAtLeast(0)
+            }
             return UpdateCheckResult(
-                "检查失败：GitHub 返回 HTTP $code（开魔法/换网络再试），没法确认是不是最新。",
+                UpdateCheckKind.ERROR,
+                ToolsLogic.updateCheckErrorMessage(code, retryAfter, null),
             )
         }
         val text = conn.inputStream.bufferedReader().readText()
-        conn.disconnect()
         val arr = org.json.JSONArray(text)
-        val current = appVersionName(context)
-        val wantChannel = if (channel == "auto") {
-            if (current.contains("beta", ignoreCase = true)) "beta" else "stable"
-        } else channel
-        for (i in 0 until arr.length()) {
-            val rel = arr.optJSONObject(i) ?: continue
-            if (rel.optBoolean("draft", false)) continue
-            val pre = rel.optBoolean("prerelease", false)
-            val tag = rel.optString("tag_name")
-            if (!ToolsLogic.updateAvailableByName(current, tag, pre, wantChannel)) continue
-            val relChannel = if (pre) "beta" else "stable"
-            val assets = rel.optJSONArray("assets")
-            val assetList = buildList {
-                if (assets != null) {
-                    for (j in 0 until assets.length()) {
-                        assets.optJSONObject(j)?.let { add(it) }
+        val releases = buildList {
+            for (i in 0 until arr.length()) {
+                val rel = arr.optJSONObject(i) ?: continue
+                val assetsJson = rel.optJSONArray("assets")
+                val assets = buildList {
+                    if (assetsJson != null) {
+                        for (j in 0 until assetsJson.length()) {
+                            val a = assetsJson.optJSONObject(j) ?: continue
+                            add(
+                                ToolsLogic.ReleaseAsset(
+                                    name = a.optString("name"),
+                                    url = a.optString("browser_download_url"),
+                                    digest = a.optString("digest").takeIf { it.isNotBlank() },
+                                ),
+                            )
+                        }
                     }
                 }
-            }
-            val names = assetList.map { it.optString("name") }
-            val pickedName = ToolsLogic.selectUpdateApkAsset(
-                names, Build.SUPPORTED_ABIS?.toList() ?: emptyList(),
-            )
-            if (pickedName == null) {
-                val hasApk = names.any { it.endsWith(".apk", ignoreCase = true) }
-                return UpdateCheckResult(
-                    "有新版本 $tag（$relChannel 渠道），但" +
-                        if (hasApk) {
-                            "发布页的 APK 没有适合本机 ABI" +
-                                "（${Build.SUPPORTED_ABIS?.joinToString("/") ?: "未知"}）的，" +
-                                "不下错包，去发布页手动选。"
-                        } else {
-                            "发布页没附 APK，没法在这里下载，去发布页看看。"
-                        },
+                add(
+                    ToolsLogic.ReleaseCandidate(
+                        tag = rel.optString("tag_name"),
+                        prerelease = rel.optBoolean("prerelease", false),
+                        draft = rel.optBoolean("draft", false),
+                        assets = assets,
+                        notes = rel.optString("body").take(300),
+                    ),
                 )
             }
-            val picked = assetList.first { it.optString("name") == pickedName }
-            val apkUrl = picked.optString("browser_download_url").takeIf { it.isNotBlank() }
-            val digest = picked.optString("digest").takeIf { it.isNotBlank() }
-            val notes = rel.optString("body").take(300)
-            return UpdateCheckResult(
-                message = "有新版本 $tag（$relChannel 渠道），更新包 $pickedName" +
-                    (if (digest != null) {
-                        "\n校验和：$digest（下载时交给核心，下完验包再真比对）"
-                    } else {
-                        "\n发布页没给校验和（digest）：能下载，但本页验包会拦下不安装，" +
-                            "要装得去发布页核对后手动装。"
-                    }) +
-                    (if (notes.isNotEmpty()) "\n$notes" else ""),
-                apkUrl = apkUrl,
-                digest = digest,
-                assetName = pickedName,
+        }
+        val current = appVersionName(context)
+        val wantChannel = if (channel == "stable") "stable" else "beta"
+        when (val sel = ToolsLogic.selectLatestUpdate(
+            current, releases, wantChannel,
+            Build.SUPPORTED_ABIS?.toList() ?: emptyList(),
+        )) {
+            is ToolsLogic.UpdateSelection.UpToDate -> UpdateCheckResult(
+                UpdateCheckKind.UP_TO_DATE,
+                "已是最新版本：当前 $current，GitHub " +
+                    (if (channel == "stable") "正式版" else "最新发布") +
+                    " ${sel.latestTag}，不用更新。",
+            )
+            is ToolsLogic.UpdateSelection.Available -> UpdateCheckResult(
+                UpdateCheckKind.AVAILABLE,
+                message = "有新版本 ${sel.tag}" +
+                    (if (sel.prerelease) "（预发布）" else "（正式版）") +
+                    "，更新包 ${sel.asset.name}，正在用 BlankDown 下载，" +
+                    "下完自动验包安装。" +
+                    (if (sel.notes.isNotBlank()) "\n${sel.notes}" else ""),
+                pending = PendingUpdate(
+                    tag = sel.tag,
+                    url = sel.asset.url,
+                    digest = sel.asset.digest!!,
+                    assetName = sel.asset.name,
+                ),
+            )
+            is ToolsLogic.UpdateSelection.Blocked -> UpdateCheckResult(
+                UpdateCheckKind.BLOCKED,
+                when (sel.reason) {
+                    ToolsLogic.UpdateBlockReason.NO_RELEASES ->
+                        "没查到任何发布记录，没法确认是不是最新，点「检查更新」可重试。"
+                    ToolsLogic.UpdateBlockReason.NO_APK_ASSET ->
+                        "有新版本 ${sel.tag}，但发布页没附适合本机的安装包" +
+                            "（liubai-downloader.apk），不下错包。稍后再点「检查更新」重试。"
+                    ToolsLogic.UpdateBlockReason.NO_DIGEST ->
+                        "有新版本 ${sel.tag}，但发布页没给校验和（digest），没法验包，" +
+                            "已拦下：不下载、不安装。稍后再点「检查更新」重试。"
+                    ToolsLogic.UpdateBlockReason.BAD_URL ->
+                        "有新版本 ${sel.tag}，但安装包直链不是 https，已拦下不下载。" +
+                            "稍后再点「检查更新」重试。"
+                },
             )
         }
-        UpdateCheckResult(
-            "当前 $current 已是${if (wantChannel == "beta") "测试" else "正式"}渠道最新（刚查过 GitHub）。",
-        )
     } catch (e: Exception) {
         UpdateCheckResult(
-            "检查失败：${e.javaClass.simpleName} ${e.message ?: ""}。没法确认是不是最新，换网络再试。",
+            UpdateCheckKind.ERROR,
+            ToolsLogic.updateCheckErrorMessage(null, null, e.javaClass.simpleName),
         )
+    } finally {
+        conn?.disconnect()
     }
 }
 
 /**
- * 「验包并安装」接线：按直链（兜底文件名）找下载任务，没下完如实报进度；
- * 下完用 getPackageArchiveInfo 读包名/versionCode/签名摘要，与已装比对后
- * 调 ToolsLogic.verifyDownloadedUpdate，返回非 null 拦下不安装并明说原因；
- * 返回 null 才拉系统安装器。返回给界面 toast 的文案。
+ * 闭环后半段：确保更新包下载任务存在（已有同直链任务复用，暂停/失败自动
+ * 继续，下完但文件没了删记录重下）→轮询进度→下完走四验→验过拉系统安装器。
+ * 中断/失败都返回人话，pending 保留，界面「继续下载/验包并安装」可接上。
+ * digest 在这里再拦一道：解析不了绝不建任务、绝不进安装器。
+ */
+private suspend fun runPendingUpdate(
+    context: Context,
+    pending: PendingUpdate,
+    onStage: (String) -> Unit,
+): String {
+    suspend fun stage(text: String) = withContext(Dispatchers.Main) { onStage(text) }
+    val expectedSha = ToolsLogic.parseDigest(pending.digest)
+        ?: return "更新包没给可比对的校验和（digest），已拦下：不下载、不安装。" +
+            "重新点「检查更新」再试。"
+    stage("正在准备下载更新包 ${pending.tag}…")
+    val ensureError = withContext(Dispatchers.IO) {
+        val tasks = CoreApi.fetchTasks(light = true)
+            ?: return@withContext "下载核心没响应，更新包任务没建上。稍等一下点「继续下载/验包并安装」重试。"
+        var existing = tasks.firstOrNull { it.url == pending.url }
+        // 下完但文件不在了（验包删了坏包/被清理）：删记录后重新下载，
+        // 不然永远对着一条 done 记录验空气。
+        if (existing != null && existing.state == "done") {
+            val path = existing.path?.takeIf { it.isNotBlank() && it != "null" }
+            if (path == null || !File(path).isFile) {
+                if (!CoreApi.deleteTask(existing.id, deleteFile = false)) {
+                    return@withContext "旧更新包记录删不掉，没法重新下载。去任务列表删掉它再点继续。"
+                }
+                existing = null
+            }
+        }
+        when {
+            existing == null -> {
+                val err = CoreApi.addWithHash(pending.url, expectedSha)
+                if (err != null) {
+                    return@withContext "更新包没建上下载任务：$err 点「继续下载/验包并安装」可重试。"
+                }
+            }
+            ToolsLogic.updateTaskPhase(existing.state) == ToolsLogic.UpdateTaskPhase.PAUSED ||
+                ToolsLogic.updateTaskPhase(existing.state) == ToolsLogic.UpdateTaskPhase.FAILED -> {
+                if (!CoreApi.taskAction(existing.id, "resume")) {
+                    return@withContext "更新包任务${if (existing.state == "paused") "暂停" else "失败"}了，" +
+                        "自动继续没成功。点「继续下载/验包并安装」重试，或去任务列表手动继续。"
+                }
+            }
+            else -> Unit // 下载中/已下完，直接进轮询/验包
+        }
+        DownloadService.ensureRunning(context)
+        null
+    }
+    if (ensureError != null) return ensureError
+
+    val deadline = System.currentTimeMillis() + 60 * 60_000L
+    var coreFailStreak = 0
+    while (true) {
+        val tasks = withContext(Dispatchers.IO) { CoreApi.fetchTasks(light = true) }
+        if (tasks == null) {
+            if (++coreFailStreak >= 15) {
+                return "下载核心暂时没响应，更新包可能还在下。稍等一下点「继续下载/验包并安装」接着走。"
+            }
+        } else {
+            coreFailStreak = 0
+            val task = tasks.firstOrNull { it.url == pending.url }
+            when (ToolsLogic.updateTaskPhase(task?.state)) {
+                ToolsLogic.UpdateTaskPhase.DONE -> break
+                ToolsLogic.UpdateTaskPhase.MISSING ->
+                    return "更新包的下载任务不见了（可能被删）。点「继续下载/验包并安装」会重新下载。"
+                ToolsLogic.UpdateTaskPhase.FAILED ->
+                    return "更新包下载失败：${task?.displayError ?: "核心没给出原因"}。" +
+                        "点「继续下载/验包并安装」重试。"
+                ToolsLogic.UpdateTaskPhase.PAUSED ->
+                    return "更新包下载暂停了（可能切了移动数据或手动暂停）。" +
+                        "点「继续下载/验包并安装」接着下。"
+                ToolsLogic.UpdateTaskPhase.ACTIVE ->
+                    stage(
+                        ToolsLogic.updateProgressText(
+                            pending.tag, task!!.downloaded, task.total,
+                        ) + "离开本页下载照常，回来点继续即可。",
+                    )
+            }
+        }
+        if (System.currentTimeMillis() >= deadline) {
+            return "更新包下载还没完（已等 1 小时），任务在列表里继续下。" +
+                "下完回来点「继续下载/验包并安装」。"
+        }
+        kotlinx.coroutines.delay(2_000)
+    }
+    stage("更新包下完了，正在验校验和/包名/版本/签名…")
+    val msg = withContext(Dispatchers.IO) {
+        verifyAndInstallDownloadedUpdate(context, pending.url, pending.assetName, pending.digest)
+    }
+    return if (msg.contains("校验和不对")) {
+        "$msg 点「继续下载/验包并安装」会重新下载一份再验。"
+    } else {
+        msg
+    }
+}
+
+/**
+ * 四验接线（闭环自动调用，保留入口也走这里）：按直链（兜底文件名）找下载任务，
+ * 没下完如实报进度；下完用 getPackageArchiveInfo 读包名/versionCode/签名摘要，
+ * 与已装比对后调 ToolsLogic.verifyDownloadedUpdate（digest 为空在此再拦一道），
+ * 返回非 null 拦下不安装并明说原因；返回 null 才拉系统安装器。
  */
 @Suppress("DEPRECATION") // API<28 的 GET_SIGNATURES/signatures/versionCode 兜底
 private fun verifyAndInstallDownloadedUpdate(

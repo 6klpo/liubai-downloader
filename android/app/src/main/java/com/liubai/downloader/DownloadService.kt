@@ -33,6 +33,9 @@ import java.util.Locale
 /** 常驻通知上该挂哪个批量动作（A14）：有活跃/做种挂暂停，只有可继续的挂继续。 */
 enum class ProgressNotifAction { NONE, PAUSE_ALL, RESUME_ALL }
 
+/** 完成通知「打开/安装」按钮的去向（见 NotificationLogic.notifOpenRoute）。 */
+enum class NotifOpenRoute { DIRECT_OPEN, DIRECT_INSTALL, OPEN_APP }
+
 /**
  * 通知纯逻辑（A14/C1，可单测，不碰安卓 API）：
  * - requestCode 用「任务 id + 动作名」哈希散开到独立区间，不再用
@@ -81,6 +84,52 @@ object NotificationLogic {
     /** 失败原因展示口径：隐私显示开时不露原文（可能嵌文件名/路径）。 */
     fun shownError(error: String?, privacy: Boolean): String? =
         if (privacy) null else error?.takeIf { it.isNotEmpty() }
+
+    /**
+     * 常驻通知标题（v0.2.20 真机修复）：永远不带文件名。
+     * VISIBILITY_PRIVATE + publicVersion 只在用户开了锁屏「隐藏敏感内容」
+     * 时才换成公开版；系统默认允许锁屏显示私有通知原文，鸿蒙真机上
+     * 锁屏直接露主通知标题，旧版单任务标题=文件名就这么漏出去的。
+     * 想锁屏只见状态/百分比，主通知本身就不能带文件名，公开版只是第二层。
+     */
+    fun progressTitle(activeCount: Int): String = when {
+        activeCount <= 0 -> "BlankDown"
+        activeCount == 1 -> "BlankDown 下载中"
+        else -> "$activeCount 个任务下载中"
+    }
+
+    /**
+     * 折叠态小字提示（v0.2.20）：安卓/鸿蒙折叠态不渲染 action 按钮，
+     * 按钮只在展开态出现；subText 在折叠态头部可见，先告诉用户展开有按钮，
+     * 免得看着像没按钮。无动作时不挂提示。
+     */
+    fun progressActionHint(action: ProgressNotifAction): String? = when (action) {
+        ProgressNotifAction.PAUSE_ALL -> "展开可全部暂停"
+        ProgressNotifAction.RESUME_ALL -> "展开可全部继续"
+        ProgressNotifAction.NONE -> null
+    }
+
+    /**
+     * 完成通知「打开/安装」去向（v0.2.20，下午功课指出安装按钮是更新
+     * 验包旁路）：直达系统安装器只许两种情况——第三方 APK（更新验包的
+     * 包名/签名口径不适用），或本应用更新包且已真验通过
+     * （ToolsLogic.verifyDownloadedUpdate 返回 null，调用方算好传入）。
+     * 本应用更新包没验/验不过、或期望哈希还没算完（hashOk=null 且给了
+     * 期望值）一律回应用处理，不直达安装/打开。哈希明确对不上
+     * （hashOk=false）由调用方直接不挂按钮，不进这里。
+     */
+    fun notifOpenRoute(
+        isApk: Boolean,
+        isOwnPackage: Boolean,
+        hasExpectedHash: Boolean,
+        hashOk: Boolean?,
+        ownPackageVerified: Boolean,
+    ): NotifOpenRoute = when {
+        hasExpectedHash && hashOk == null -> NotifOpenRoute.OPEN_APP
+        !isApk -> NotifOpenRoute.DIRECT_OPEN
+        isOwnPackage && !ownPackageVerified -> NotifOpenRoute.OPEN_APP
+        else -> NotifOpenRoute.DIRECT_INSTALL
+    }
 
     /** 单条通知的更新节流（常驻进度用）：1 秒内合并，待发内容到点补发。 */
     class Throttle(private val minIntervalMs: Long = MIN_UPDATE_INTERVAL_MS) {
@@ -205,7 +254,12 @@ class DownloadService : Service() {
         // 恰好跟死线赛跑。占位通知不依赖核心数据，第一件事先挂上，再拉核心。
         ensureChannels(this)
         forceNotifRefresh = true // 占位通知挂过后，轮询下一轮要把真进度发上去
-        val notif = buildProgressNotification(this, "BlankDown 正在下载", "准备中…", -1)
+        // 服务已在跑时 ensureRunning 也会走到这里：复用上一条真进度通知
+        // （带全部暂停/继续按钮）挂前台，别用无按钮占位把用户正看的那条
+        // 顶掉（v0.2.20 真机「通知没按钮」的一条来源）。缓存只在服务存活
+        // 期间有效，停服即清（见 loop 收尾/onDestroy/handleTimeout）。
+        val notif = lastProgressNotification
+            ?: buildProgressNotification(this, "BlankDown 正在下载", "准备中…", -1)
         try {
             if (Build.VERSION.SDK_INT >= 34) {
                 startForeground(NOTIF_PROGRESS, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -326,6 +380,7 @@ class DownloadService : Service() {
     override fun onDestroy() {
         loopGen.incrementAndGet() // 作废旧轮询线程的收尾，别让它停掉新服务
         running = false
+        lastProgressNotification = null
         unregisterNetCallback()
         wakeLoop()
         worker?.interrupt()
@@ -371,6 +426,7 @@ class DownloadService : Service() {
     private fun handleTimeout() {
         loopGen.incrementAndGet()
         running = false
+        lastProgressNotification = null
         worker?.interrupt()
         releaseWakeLock()
         notifyPausedByTimeout(this)
@@ -660,10 +716,12 @@ class DownloadService : Service() {
                     when (progressNotifThrottle.decide(key, nowMs, forceNotifRefresh)) {
                         NotificationLogic.Throttle.Decision.EMIT -> {
                             forceNotifRefresh = false
-                            getSystemService(NotificationManager::class.java)?.notify(
-                                NOTIF_PROGRESS,
-                                buildProgressNotification(this, title, text, percent, notifAction),
+                            val built = buildProgressNotification(
+                                this, title, text, percent, notifAction,
                             )
+                            lastProgressNotification = built
+                            getSystemService(NotificationManager::class.java)
+                                ?.notify(NOTIF_PROGRESS, built)
                         }
                         NotificationLogic.Throttle.Decision.DEFER -> {
                             // 1 秒窗口内合并：这一轮先不发，睡到窗口结束
@@ -696,6 +754,7 @@ class DownloadService : Service() {
         if (gen == loopGen.get()) {
             running = false
             hasActiveTasks = false
+            lastProgressNotification = null
             releaseWakeLock()
             try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (e: Exception) { }
             stopSelf(startId)
@@ -734,12 +793,10 @@ class DownloadService : Service() {
         val doneBytes = active.sumOf { it.downloaded }
         val percent = if (totalBytes > 0) (doneBytes * 100 / totalBytes).toInt().coerceIn(0, 100) else -1
         val speed = active.sumOf { it.speed }
-        // 隐私显示开着时常驻通知也不带文件名（锁屏可见，旧版只脱敏完成通知）
-        val title = when {
-            UiPrefs.privacyDisplay(this) -> "BlankDown 下载中"
-            active.size == 1 -> active[0].name
-            else -> "${active.size} 个任务下载中"
-        }
+        // 标题永远不带文件名（v0.2.20）：锁屏默认显示主通知原文，
+        // publicVersion 挡不住，单任务旧版标题=文件名直接漏到锁屏。
+        // 文件名回应用里看，通知只报状态/百分比/速度/大小。
+        val title = NotificationLogic.progressTitle(active.size)
         val text = buildString {
             if (percent >= 0) append("$percent% · ")
             append(fmtSpeedText(speed))
@@ -794,6 +851,12 @@ class DownloadService : Service() {
         /** 最近一轮轮询看到的活跃任务状态，onTaskRemoved 据此决定拉不拉回。 */
         @Volatile var hasActiveTasks: Boolean = false
 
+        /**
+         * 上一条真进度通知（带按钮），服务存活期间 onStartCommand 复用它
+         * 挂前台，不拿无按钮占位顶掉；停服路径负责清掉防过期复用。
+         */
+        @Volatile var lastProgressNotification: Notification? = null
+
         /** 有活跃任务/守护待办/定时待办时由界面或设置页拉起；重复调用无害。 */
         fun ensureRunning(context: Context) {
             try {
@@ -825,6 +888,25 @@ class DownloadService : Service() {
             channelsEnsured = true
         }
 
+        /** 全部暂停/继续按钮：主通知与锁屏公开版共用同一挂法，随状态翻面。 */
+        private fun addProgressAction(
+            builder: NotificationCompat.Builder,
+            context: Context,
+            action: ProgressNotifAction,
+        ) {
+            when (action) {
+                ProgressNotifAction.PAUSE_ALL -> builder.addAction(
+                    android.R.drawable.ic_media_pause, "全部暂停",
+                    serviceActionPendingIntent(context, ACTION_PAUSE_ALL),
+                )
+                ProgressNotifAction.RESUME_ALL -> builder.addAction(
+                    android.R.drawable.ic_media_play, "全部继续",
+                    serviceActionPendingIntent(context, ACTION_RESUME_ALL),
+                )
+                ProgressNotifAction.NONE -> Unit
+            }
+        }
+
         fun buildProgressNotification(
             context: Context,
             title: String,
@@ -842,40 +924,48 @@ class DownloadService : Service() {
                 launch,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            // 锁屏公开版（A14 复查）：VISIBILITY_PRIVATE + 不带文件名的
-            // publicVersion，锁屏只看到状态/百分比；标题里的文件名、
-            // 暂停/继续按钮只在解锁后的通知栏出现。
-            val publicVersion = NotificationCompat.Builder(context, CHANNEL_PROGRESS)
+            // 锁屏公开版（A14 复查 + v0.2.20）：不带文件名，只报状态/百分比。
+            // 注意它只在用户开了锁屏「隐藏敏感内容」时才被系统采用，默认
+            // 锁屏显示主通知原文——所以主通知标题/正文同样不带文件名
+            // （progressContent 已保证），公开版是第二层。公开版也挂同一
+            // 个暂停/继续按钮和进度条：旧版公开版没按钮，锁屏真走公开版
+            // 时反而点不了暂停（真机「没按钮」的另一条来源）。
+            val publicText = NotificationLogic.publicProgressText(action, percent)
+            val publicBuilder = NotificationCompat.Builder(context, CHANNEL_PROGRESS)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setContentTitle("BlankDown")
-                .setContentText(NotificationLogic.publicProgressText(action, percent))
+                .setContentText(publicText)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(publicText))
                 .setContentIntent(pending)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-                .build()
+                .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            addProgressAction(publicBuilder, context, action)
+            if (percent in 0..100) publicBuilder.setProgress(100, percent, false)
+            else publicBuilder.setProgress(0, 0, true)
             val builder = NotificationCompat.Builder(context, CHANNEL_PROGRESS)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setContentTitle(title)
                 .setContentText(text)
+                // BigTextStyle 让通知明确可展开：action 按钮只在展开态
+                // 渲染（安卓/鸿蒙折叠态都不显示），没样式时鸿蒙把常驻
+                // 通知折叠收起、连展开入口都不明显，看着就是没按钮。
+                .setStyle(
+                    NotificationCompat.BigTextStyle()
+                        .bigText(text)
+                        .setBigContentTitle(title),
+                )
                 .setContentIntent(pending)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                 .setCategory(NotificationCompat.CATEGORY_PROGRESS)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setPublicVersion(publicVersion)
+                .setPublicVersion(publicBuilder.build())
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            when (action) {
-                ProgressNotifAction.PAUSE_ALL -> builder.addAction(
-                    android.R.drawable.ic_media_pause, "全部暂停",
-                    serviceActionPendingIntent(context, ACTION_PAUSE_ALL),
-                )
-                ProgressNotifAction.RESUME_ALL -> builder.addAction(
-                    android.R.drawable.ic_media_play, "全部继续",
-                    serviceActionPendingIntent(context, ACTION_RESUME_ALL),
-                )
-                ProgressNotifAction.NONE -> Unit
-            }
+            // 折叠态头部小字提示展开有按钮（按钮本身折叠态不渲染）
+            NotificationLogic.progressActionHint(action)?.let { builder.setSubText(it) }
+            addProgressAction(builder, context, action)
             if (percent in 0..100) builder.setProgress(100, percent, false)
             else builder.setProgress(0, 0, true)
             return builder.build()
@@ -1432,7 +1522,9 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
             val fileOk = task.path?.let { java.io.File(it).isFile } ?: false
             val isApk = task.name.lowercase().endsWith(".apk")
             val actions = GuardNetworkLogic.notifyActions(isApk, task.kind == "torrent", fileOk)
-            // 哈希对不上不给「打开/安装」动作（门禁），目录/分享保留供排查
+            // 哈希对不上不给「打开/安装」动作（门禁），目录/分享保留供排查；
+            // 哈希还没算完（hashOk=null）按钮照挂但只回应用（notifOpenRoute），
+            // 本应用更新包没真验过同样只回应用验包，不直达安装器
             if (task.hashOk != false && actions.any { it == "打开" || it == "安装" }) {
                 buildOpenPendingIntent(context, task, notifId)?.let { (label, pi) ->
                     builder.addAction(android.R.drawable.stat_sys_download_done, label, pi)
@@ -1480,6 +1572,57 @@ fun scanMediaFile(context: Context, task: CoreApi.Task) {
     } catch (e: Exception) { }
 }
 
+/**
+ * 本应用更新包真验（通知安装按钮用）：期望哈希当 digest，走
+ * ToolsLogic.verifyDownloadedUpdate 三验（校验和/包名+版本/签名），
+ * 返回 true 才许直达安装器。没给期望哈希 = 没法验，返回 false 回应用
+ * 走「验包并安装」（那边有发布页 digest）。只在本包+有期望哈希时调用，
+ * 算 SHA-256 的开销不落到普通下载完成通知上。
+ */
+@Suppress("DEPRECATION") // API<28 的 GET_SIGNATURES/signatures/versionCode 兜底
+private fun ownPackageUpdateVerified(context: Context, task: CoreApi.Task, file: java.io.File): Boolean {
+    val expected = task.expectedSha256?.takeIf { it.isNotBlank() } ?: return false
+    val pm = context.packageManager
+    val flags = if (Build.VERSION.SDK_INT >= 28) {
+        PackageManager.GET_SIGNING_CERTIFICATES
+    } else {
+        PackageManager.GET_SIGNATURES
+    }
+    fun signerDigests(info: android.content.pm.PackageInfo?): Set<String> {
+        if (info == null) return emptySet()
+        val certs = if (Build.VERSION.SDK_INT >= 28) {
+            info.signingInfo?.apkContentsSigners?.map { it.toByteArray() }
+        } else {
+            info.signatures?.map { it.toByteArray() }
+        }
+        return certs.orEmpty().map { ToolsLogic.sha256Hex(it) }.toSet()
+    }
+    fun versionCodeOf(info: android.content.pm.PackageInfo?): Long {
+        if (info == null) return 0L
+        return if (Build.VERSION.SDK_INT >= 28) info.longVersionCode
+        else info.versionCode.toLong()
+    }
+    val archive = try {
+        pm.getPackageArchiveInfo(file.absolutePath, flags)
+    } catch (e: Exception) {
+        null
+    }
+    val installed = try {
+        pm.getPackageInfo(context.packageName, flags)
+    } catch (e: Exception) {
+        null
+    }
+    val archiveSigners = signerDigests(archive)
+    return ToolsLogic.verifyDownloadedUpdate(
+        apkFile = file,
+        expectedDigest = expected,
+        packageMatches = archive?.packageName == context.packageName,
+        versionHigher = versionCodeOf(archive) > versionCodeOf(installed),
+        signatureMatches = archiveSigners.isNotEmpty() &&
+            archiveSigners == signerDigests(installed),
+    ) == null
+}
+
 /** 通知「打开/安装」动作的 PendingIntent；文件不在/目录返回 null 不加按钮。 */
 fun buildOpenPendingIntent(context: Context, task: CoreApi.Task, notifId: Int): Pair<String, PendingIntent>? {
     return try {
@@ -1487,6 +1630,38 @@ fun buildOpenPendingIntent(context: Context, task: CoreApi.Task, notifId: Int): 
         val file = java.io.File(path)
         if (!file.isFile || file.length() == 0L) return null
         val isApk = file.extension.lowercase() == "apk"
+        // 安装验包旁路封堵（v0.2.20）：旧版 APK 一律直达系统安装器，
+        // 本应用更新包绕过 ToolsUi 的验包三验。先判包名是不是本应用、
+        // 期望哈希算没算完，去向由 NotificationLogic.notifOpenRoute 定；
+        // 回应用的按钮只打开任务详情，不拉安装器。
+        val isOwnPackage = isApk && try {
+            context.packageManager
+                .getPackageArchiveInfo(file.absolutePath, 0)
+                ?.packageName == context.packageName
+        } catch (e: Exception) {
+            false // 包解析不了按第三方处理，系统安装器自己会拒坏包
+        }
+        val route = NotificationLogic.notifOpenRoute(
+            isApk = isApk,
+            isOwnPackage = isOwnPackage,
+            hasExpectedHash = !task.expectedSha256.isNullOrBlank(),
+            hashOk = task.hashOk,
+            ownPackageVerified = isOwnPackage &&
+                ownPackageUpdateVerified(context, task, file),
+        )
+        if (route == NotifOpenRoute.OPEN_APP) {
+            val launch = Intent(context, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .setData(Uri.parse(NotificationLogic.dataUriFor(task.id, "open-app-verify")))
+                .putExtra(EXTRA_OPEN_TASK_ID, task.id)
+            val label = if (isOwnPackage) "去应用验包" else "打开应用"
+            return label to PendingIntent.getActivity(
+                context,
+                NotificationLogic.requestCodeFor(task.id, "open-app-verify"),
+                launch,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
         if (isApk && Build.VERSION.SDK_INT >= 26 && !context.packageManager.canRequestPackageInstalls()) {
             val intent = Intent(
                 android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,

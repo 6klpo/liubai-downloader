@@ -9,6 +9,7 @@ import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -856,19 +858,23 @@ fun DownloadScreen(
                         color = Color(0xFFEF4444),
                         modifier = Modifier.fillMaxSize(),
                     ) {
+                        // 背景行必须撑满整卡宽：只 wrap 内容时 Arrangement.End 不生效，
+                        // 标签贴在左侧被滑开的卡面（及卡上「打开」按钮）压住截断。
                         Row(
-                            modifier = Modifier.padding(horizontal = 20.dp),
+                            modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.End,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
-                                BdIcons.Delete, contentDescription = null,
+                                BdIcons.Delete, contentDescription = "删记录，文件保留",
                                 tint = Color.White, modifier = Modifier.size(20.dp),
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                "删记录（文件保留）", color = Color.White,
+                                // 短文案单行不截断；「文件保留」在撤销条与无障碍描述里明说
+                                "删记录", color = Color.White,
                                 fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                                maxLines = 1, softWrap = false,
                             )
                         }
                     }
@@ -1417,7 +1423,7 @@ fun previewTaskFile(context: Context, task: CoreApi.Task) {
         Toast.makeText(context, "文件还没下好或不在了", Toast.LENGTH_SHORT).show()
         return
     }
-    openFileByPath(context, path, direct = true)
+    openFileByPath(context, path, direct = true, expectedDigest = task.expectedSha256, sourceUrl = task.url)
 }
 
 /**
@@ -1766,6 +1772,19 @@ fun parseBackupJson(text: String, current: CoreApi.Settings? = null): BackupData
     }
 }
 
+/**
+ * 任务卡亚克力底：把主题卡色往中性灰混掉大半饱和度再半透明，
+ * 樱花等主题的粉实底不再整卡染色，壁纸/背景能透出来；
+ * 有壁纸时 pal.card 本就是白 0.62/黑 0.55 半透明（与详情页卡一致），
+ * 保留其 alpha 只去色。状态色只落在状态小色标上，不染整卡。
+ */
+private fun acrylicCardColor(base: Color): Color {
+    val lum = 0.2126f * base.red + 0.7152f * base.green + 0.0722f * base.blue
+    fun mix(c: Float) = c + (lum - c) * 0.72f
+    val alpha = if (base.alpha < 0.99f) base.alpha else 0.78f
+    return Color(mix(base.red), mix(base.green), mix(base.blue), alpha)
+}
+
 // ---------- 任务卡片 ----------
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -1800,7 +1819,12 @@ fun TaskRow(
     }
     Surface(
         shape = RoundedCornerShape(if (compact) 18.dp else 24.dp),
-        color = if (selected) pal.primary.copy(alpha = 0.14f) else pal.card,
+        // 半透明亚克力（同详情页卡的 pal.card 底、去饱和），选中只加主色描边+「已选」文字
+        color = acrylicCardColor(pal.card),
+        border = BorderStroke(
+            if (selected) 1.5.dp else 1.dp,
+            if (selected) pal.primary else pal.line,
+        ),
         modifier = Modifier.fillMaxWidth().combinedClickable(
             onClick = onClick,
             onLongClick = onLongClick,
@@ -1857,6 +1881,14 @@ fun TaskRow(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(statusColor.copy(alpha = 0.12f))
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                         Box(
                             modifier = Modifier
                                 .size(9.dp)
@@ -1874,7 +1906,9 @@ fun TaskRow(
                             TaskUiLogic.statusLabel(statusKind),
                             color = statusColor, fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, softWrap = false,
                         )
+                        }
                         if (multiSelect) {
                             if (selected) {
                                 Icon(
@@ -1904,15 +1938,20 @@ fun TaskRow(
                     }
                     task.state == "done" -> {
                         Surface(
-                            shape = RoundedCornerShape(16.dp), color = pal.chipBg,
-                            modifier = Modifier.heightIn(min = 48.dp)
+                            shape = RoundedCornerShape(16.dp),
+                            color = pal.text.copy(alpha = 0.08f),
+                            modifier = Modifier.widthIn(min = 68.dp).heightIn(min = 48.dp)
                                 .clickable { openTaskFile(context, task) },
                         ) {
                             Box(
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Text("打开", color = pal.text, fontSize = 13.sp)
+                                Text(
+                                    "打开", color = pal.text, fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1, softWrap = false,
+                                )
                             }
                         }
                     }
@@ -1999,7 +2038,10 @@ fun openTaskFile(context: Context, task: CoreApi.Task, direct: Boolean = true) {
         Toast.makeText(context, "还没拿到文件路径，文件在 Download/LiubaiDownloads 里找。", Toast.LENGTH_LONG).show()
         return
     }
-    openFileByPath(context, path, direct)
+    openFileByPath(
+        context, path, direct,
+        expectedDigest = task.expectedSha256, sourceUrl = task.url,
+    )
 }
 
 /** 用其他应用打开：强制选择器（批7 P1-41）。 */
@@ -2009,11 +2051,139 @@ fun openTaskFileChooser(context: Context, task: CoreApi.Task) {
         Toast.makeText(context, "还没拿到文件路径", Toast.LENGTH_SHORT).show()
         return
     }
-    openFileByPath(context, path, direct = false)
+    openFileByPath(
+        context, path, direct = false,
+        expectedDigest = task.expectedSha256, sourceUrl = task.url,
+    )
 }
 
-/** 按路径打开完成文件（待自动打开补跳只有路径没有任务对象，共用同一套打开/安装逻辑）。 */
-fun openFileByPath(context: Context, path: String, direct: Boolean = false) {
+/**
+ * 打开文件前的更新验包判定（纯逻辑可单测）：APK 且包名与本应用相同，
+ * 或来源是本仓库发布直链，就当自家更新包，必须先验包，
+ * 不能从任务列表「打开」绕过工具页「验包并安装」的校验和/包名/版本/签名四验。
+ * 普通 APK（别的包名、非本仓库来源）与非 APK 文件照常打开。
+ */
+object TaskOpenLogic {
+    fun isOwnReleaseUrl(url: String?): Boolean =
+        url?.lowercase()
+            ?.contains("github.com/6klpo/liubai-downloader/releases/download/") == true
+
+    fun needsUpdateVerify(
+        ext: String,
+        archivePackage: String?,
+        ownPackage: String,
+        sourceUrl: String?,
+    ): Boolean =
+        ext.equals("apk", ignoreCase = true) &&
+            (archivePackage == ownPackage || isOwnReleaseUrl(sourceUrl))
+}
+
+/**
+ * 按路径打开完成文件（待自动打开补跳只有路径没有任务对象，共用同一套打开/安装逻辑）。
+ * 自家更新包先在后台线程验包（ToolsLogic.verifyDownloadedUpdate，
+ * 期望校验和来自任务 expectedSha256；没有就拦下并指去工具页验包），
+ * 验过才走普通打开/安装；其余文件行为不变。
+ */
+fun openFileByPath(
+    context: Context,
+    path: String,
+    direct: Boolean = false,
+    expectedDigest: String? = null,
+    sourceUrl: String? = null,
+) {
+    val file = File(path)
+    if (!file.exists() || !file.extension.equals("apk", ignoreCase = true)) {
+        openFileUnchecked(context, path, direct)
+        return
+    }
+    Thread {
+        val archivePackage = try {
+            context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)?.packageName
+        } catch (e: Exception) {
+            null
+        }
+        val needsVerify = TaskOpenLogic.needsUpdateVerify(
+            file.extension, archivePackage, context.packageName, sourceUrl,
+        )
+        val block = if (needsVerify) {
+            verifySelfUpdateBlock(context, file, expectedDigest, archivePackage)
+        } else {
+            null
+        }
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            when {
+                !needsVerify -> openFileUnchecked(context, path, direct)
+                block != null -> Toast.makeText(context, block, Toast.LENGTH_LONG).show()
+                else -> openFileUnchecked(context, path, direct)
+            }
+        }
+    }.apply { isDaemon = true; start() }
+}
+
+/**
+ * 自家更新包验包：与工具页「验包并安装」同一套判定
+ * （校验和/包名/版本更高/签名一致），返回 null 才可安装。
+ * 校验和不对的文案写了「已删包」，真删掉才不算假承诺，删失败明说。
+ */
+@Suppress("DEPRECATION") // API<28 的 GET_SIGNATURES/signatures/versionCode 兜底
+private fun verifySelfUpdateBlock(
+    context: Context,
+    file: File,
+    expectedDigest: String?,
+    archivePackage: String?,
+): String? {
+    val pm = context.packageManager
+    val flags = if (android.os.Build.VERSION.SDK_INT >= 28) {
+        android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+    } else {
+        android.content.pm.PackageManager.GET_SIGNATURES
+    }
+    fun signerDigests(info: android.content.pm.PackageInfo?): Set<String> {
+        if (info == null) return emptySet()
+        val certs = if (android.os.Build.VERSION.SDK_INT >= 28) {
+            info.signingInfo?.apkContentsSigners?.map { it.toByteArray() }
+        } else {
+            info.signatures?.map { it.toByteArray() }
+        }
+        return certs.orEmpty().map { ToolsLogic.sha256Hex(it) }.toSet()
+    }
+    fun versionCodeOf(info: android.content.pm.PackageInfo?): Long? {
+        if (info == null) return null
+        return if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode
+        else info.versionCode.toLong()
+    }
+    val archive = try {
+        pm.getPackageArchiveInfo(file.absolutePath, flags)
+    } catch (e: Exception) {
+        null
+    }
+    val installed = try {
+        pm.getPackageInfo(context.packageName, flags)
+    } catch (e: Exception) {
+        null
+    }
+    val archiveSigners = signerDigests(archive)
+    val installedSigners = signerDigests(installed)
+    val block = ToolsLogic.verifyDownloadedUpdate(
+        apkFile = file,
+        expectedDigest = expectedDigest,
+        packageMatches = archivePackage == context.packageName,
+        versionHigher = (versionCodeOf(archive) ?: 0L) >
+            (versionCodeOf(installed) ?: appVersionCode(context)),
+        signatureMatches = archiveSigners.isNotEmpty() && archiveSigners == installedSigners,
+    ) ?: return null
+    val guided = if (ToolsLogic.parseDigest(expectedDigest) == null) {
+        "$block（回工具页「检查更新」点「验包并安装」走完整验包）"
+    } else {
+        block
+    }
+    if (block.contains("校验和不对") && file.exists() && !file.delete()) {
+        return "$guided（删包失败，坏包还在：${file.absolutePath}，别手动装它）"
+    }
+    return guided
+}
+
+private fun openFileUnchecked(context: Context, path: String, direct: Boolean = false) {
     val file = File(path)
     if (!file.exists()) {
         Toast.makeText(context, "文件不在了，可能被移动或删了。原路径：$path", Toast.LENGTH_LONG).show()
