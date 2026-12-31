@@ -48,8 +48,11 @@ enum class NotifOpenRoute { DIRECT_OPEN, DIRECT_INSTALL, OPEN_APP }
  *   不丢最后一帧；内容没变直接跳过。
  * - 完成/失败通知同任务同内容 1 秒内重复触发合并成一条（哈希不一致
  *   这类内容变了的更新签名不同，不会被合并吞掉）。
- * - 锁屏公开版文案不带文件名/失败原因；隐私显示开时主通知也不带
- *   原始失败原因（error 里可能嵌文件名/路径）。
+ * - 完成/失败通知主版本与锁屏公开版都不带文件名/原始失败原因
+ *   （error 里可能嵌文件名/路径；VISIBILITY_PRIVATE 只在用户开了
+ *   锁屏「隐藏敏感内容」时才换公开版，默认锁屏露主通知原文，
+ *   与常驻通知 progressTitle 同理，主版本本身就不能带）。
+ *   文件名/失败原因只在应用内任务列表/详情看。
  */
 object NotificationLogic {
     const val MIN_UPDATE_INTERVAL_MS = 1000L
@@ -81,9 +84,42 @@ object NotificationLogic {
         ProgressNotifAction.NONE -> "打开应用查看"
     }
 
-    /** 失败原因展示口径：隐私显示开时不露原文（可能嵌文件名/路径）。 */
-    fun shownError(error: String?, privacy: Boolean): String? =
-        if (privacy) null else error?.takeIf { it.isNotEmpty() }
+    /** 完成/失败通知主版本文案（标题/正文/展开大字/Toast 四处共用一份）。 */
+    data class TaskEventText(
+        val title: String,
+        val text: String,
+        val bigText: String,
+        val toast: String,
+    )
+
+    /**
+     * 完成/失败通知主版本文案（v0.2.21）：只报状态，一律不带文件名、
+     * 不带原始失败原因（error 里可能嵌文件名/路径），细节引导回应用看。
+     * 入参故意不收任务名/error——结构上就漏不出去，不靠调用方记得剥；
+     * 隐私显示开关也不再影响通知文案（开不开都一样干净）。
+     * 哈希不一致保留「文件可能坏了/建议重新下载」的处置提示，
+     * 那是状态不是文件名，锁屏露出来也无妨。
+     */
+    fun taskEventText(done: Boolean, hashOk: Boolean?): TaskEventText = when {
+        done && hashOk == false -> TaskEventText(
+            title = "哈希不一致，文件可能坏了",
+            text = "SHA-256 与期望对不上，建议重新下载，打开应用查看",
+            bigText = "SHA-256 与期望对不上，建议重新下载\n打开应用查看",
+            toast = "哈希不一致，文件可能坏了，打开应用查看",
+        )
+        done -> TaskEventText(
+            title = "下载完成",
+            text = "打开应用查看",
+            bigText = "打开应用查看",
+            toast = "下载完成，打开应用查看",
+        )
+        else -> TaskEventText(
+            title = "下载失败",
+            text = "打开应用查看",
+            bigText = "打开应用查看",
+            toast = "下载失败，打开应用查看",
+        )
+    }
 
     /**
      * 常驻通知标题（v0.2.20 真机修复）：永远不带文件名。
@@ -1423,13 +1459,13 @@ fun toastOnMain(context: Context, msg: String) {
 
 fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
     UiPrefs.load(context)
-    val privacy = UiPrefs.privacyDisplay(context)
-    val shownName = if (privacy) "一个任务" else task.name
-    // 隐私显示开时失败原因不露原文：error 里可能嵌文件名/路径（A14 复查）
-    val shownError = NotificationLogic.shownError(task.error, privacy)
+    // 主通知文案只报状态、不带文件名/原始失败原因（v0.2.21，见
+    // NotificationLogic.taskEventText）；文件名/原因回应用内看。
+    val eventText = NotificationLogic.taskEventText(done, task.hashOk)
     // 同任务同内容 1 秒内重复触发合并成一条（C1）；内容变了（哈希
-    // 不一致补发等）签名不同照常发，不会被合并吞掉
-    val dupKey = "${task.id}|$done|${task.hashOk}|$shownName|${shownError ?: ""}"
+    // 不一致补发、失败原因变了等）签名不同照常发，不会被合并吞掉。
+    // dupKey 只在内存里判重、不展示，带名/原因不算泄漏。
+    val dupKey = "${task.id}|$done|${task.hashOk}|${task.name}|${task.error ?: ""}"
     if (eventNotifDuplicateWindow.isDuplicate(dupKey, System.currentTimeMillis())) return
     val sound = UiPrefs.notifySound
     val vibrate = UiPrefs.notifyVibrate
@@ -1459,7 +1495,7 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            toastOnMain(context, if (done) "下载完成：$shownName" else "下载失败：$shownName")
+            toastOnMain(context, eventText.toast)
             return
         }
         // 点通知本体直达任务详情（批5 P1-1）：带任务 id，MainActivity 消费。
@@ -1494,23 +1530,9 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
                 if (done) android.R.drawable.stat_sys_download_done
                 else android.R.drawable.stat_notify_error,
             )
-            .setContentTitle(
-                when {
-                    done && task.hashOk == false -> "哈希不一致，文件可能坏了"
-                    done -> "下载完成"
-                    else -> "下载失败"
-                },
-            )
-            .setContentText(
-                if (done && task.hashOk == false) "$shownName：SHA-256 与期望对不上，建议重新下载"
-                else if (done) shownName
-                else "$shownName${shownError?.let { "：$it" } ?: if (privacy) "，打开应用查看原因" else ""}",
-            )
-            .setStyle(NotificationCompat.BigTextStyle().bigText(
-                if (done && task.hashOk == false) "$shownName\nSHA-256 与期望对不上，建议重新下载"
-                else if (done) shownName
-                else "$shownName\n${shownError ?: if (privacy) "打开应用查看失败原因" else ""}",
-            ))
+            .setContentTitle(eventText.title)
+            .setContentText(eventText.text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(eventText.bigText))
             .setContentIntent(pending)
             .setAutoCancel(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -1557,9 +1579,11 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
         }
         nm.notify(notifId, builder.build())
     } catch (e: Exception) {
-        toastOnMain(context, if (done) "下载完成：$shownName" else "下载失败：$shownName")
+        toastOnMain(context, eventText.toast)
     }
-    logLine(context, if (done) "下载完成 ${task.name}" else "下载失败 ${task.name} ${task.error ?: ""}", remoteMsg = if (done) "下载完成" else "下载失败 ${task.error ?: ""}")
+    // 本地日志保留任务名/原因供应用内排查；远程版一律不带
+    // （error 里可能嵌文件名/路径，远程日志承诺文件名不上传）
+    logLine(context, if (done) "下载完成 ${task.name}" else "下载失败 ${task.name} ${task.error ?: ""}", remoteMsg = if (done) "下载完成" else "下载失败")
 }
 
 /** 完成文件媒体扫描：通知系统索引，文件管理器/图库可见；失败静默降级。 */

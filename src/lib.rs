@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod conn_budget;
+mod hash_stream;
+mod mirror;
+
 pub const PORT: u16 = 17890;
 /// 本地服务实际监听端口（17890 被占时随机，bind 后写入；tracker relay 用它拼回环地址）
 static CORE_PORT: AtomicU64 = AtomicU64::new(PORT as u64);
@@ -398,9 +402,15 @@ pub struct Settings {
     #[serde(default)] pub auto_unzip_default: bool,
     #[serde(default)] pub guard_metered_pause: bool, // 计费网络守护（核心判定，安卓执行）
     #[serde(default)] pub guard_seed_on_metered: bool, // 计费网络是否允许做种（默认不允许）
+    // ---- v0.2.21 新增 ----
+    #[serde(default)] pub mirror_enabled: bool, // 自动镜像总开关，默认关（首次开启界面明示镜像可见链接/IP）
+    #[serde(default)] pub mirror_rules: String, // 自定义镜像规则，每行 名称|匹配|模板
+    #[serde(default = "d_true")] pub mirror_preset_enabled: bool, // 预置规则（仅总开关开时生效）
+    #[serde(default = "d_global_conn")] pub global_conn_limit: usize, // 全局连接总预算 8..=512，默认 96
     #[serde(flatten, default)] pub extra: serde_json::Map<String, serde_json::Value>,
 }
 fn d_max_seeding() -> usize { 3 }
+fn d_global_conn() -> usize { 96 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct HostConnCap {
     pub cap: usize,
@@ -472,6 +482,10 @@ impl Default for Settings {
             auto_unzip_default: false,
             guard_metered_pause: false,
             guard_seed_on_metered: false,
+            mirror_enabled: false,
+            mirror_rules: String::new(),
+            mirror_preset_enabled: true,
+            global_conn_limit: 96,
             extra: Default::default(),
         }
     }
@@ -509,6 +523,8 @@ impl Settings {
             for k in keys { self.ua_host_memory.remove(&k); }
         }
         self.max_concurrent = self.max_concurrent.clamp(1, 10);
+        self.global_conn_limit = self.global_conn_limit.clamp(8, 512);
+        if self.mirror_rules.len() > 64 * 1024 { self.mirror_rules.truncate(64 * 1024); }
         self.connect_timeout_secs = self.connect_timeout_secs.clamp(3, 120);
         self.retry_count = self.retry_count.min(20);
         if !matches!(self.file_exists.as_str(), "rename" | "overwrite" | "skip") {
@@ -1796,8 +1812,28 @@ pub struct HttpTask {
     backup_urls: Mutex<Vec<String>>,
     speed_ema: Mutex<(Instant, u64, f64)>, // 核心采样（与轮询解耦）
     host_gate_wait_ms: AtomicU64,
+    // v0.2.21：镜像实际下载地址（原 url 不变作身份/去重），mirror_used 为空=走原链接
+    active_url: Mutex<String>,
+    mirror_used: Mutex<String>,
+    mirror_tried: Mutex<Vec<String>>,
+    hash_progress: AtomicU64, // 完整性检查已算字节（边下边算水位线/文件重读进度）
+    stream_hasher: Mutex<Option<hash_stream::StreamHasher>>,
+    stream_hash_failed: AtomicBool, // 流式哈希放弃（pending 超限等），回退下完算
 }
 impl HttpTask {
+    fn active_url(&self) -> String {
+        let a = self.active_url.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if a.is_empty() { self.url.clone() } else { a }
+    }
+    fn headers_for_active(&self) -> Vec<(String, String)> {
+        // 镜像是第三方主机：凭据头绝不带过去（Cookie/Authorization 等）
+        let active = self.active_url();
+        if host_of(&active) == host_of(&self.url) {
+            self.headers.clone()
+        } else {
+            self.headers.iter().filter(|(k, _)| !is_sensitive_header(k)).cloned().collect()
+        }
+    }
     fn part_file(&self, path: &Path) -> PathBuf {
         self.part_override.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| part_path_for(path, self.id))
     }
@@ -1836,6 +1872,7 @@ pub struct TorrentTask {
     generation: AtomicU64, // 入引擎代次：暂停/删除/重入递增，过期回调丢弃（P0-6）
     adding: AtomicBool,
     is_private: AtomicBool,
+    in_private_session: AtomicBool, // 句柄实际所在会话（翻转 is_private 后操作句柄以此为准）
     has_webseeds: AtomicBool,
     webseeds: Mutex<Vec<String>>,
     torrent_source: Mutex<String>, // magnet/url/file
@@ -2978,7 +3015,7 @@ fn entry_from_saved(st: SavedTask, id_override: Option<u64>) -> Arc<TaskEntry> {
             category: Mutex::new(st.category.clone()),
             meta,
             generation: AtomicU64::new(0), adding: AtomicBool::new(false),
-            is_private: AtomicBool::new(st.is_private),
+            is_private: AtomicBool::new(st.is_private), in_private_session: AtomicBool::new(st.is_private),
             has_webseeds: AtomicBool::new(st.has_webseeds || !st.webseeds.is_empty()),
             webseeds: Mutex::new(st.webseeds.clone()),
             torrent_source: Mutex::new(st.torrent_source.clone()),
@@ -3085,6 +3122,12 @@ fn entry_from_saved(st: SavedTask, id_override: Option<u64>) -> Arc<TaskEntry> {
             backup_urls: Mutex::new(st.backup_urls.iter().map(|u| normalize_http_url(u)).collect()),
             speed_ema: Mutex::new((Instant::now(), downloaded, 0.0)),
             host_gate_wait_ms: AtomicU64::new(0),
+            active_url: Mutex::new(String::new()),
+            mirror_used: Mutex::new(String::new()),
+            mirror_tried: Mutex::new(Vec::new()),
+            hash_progress: AtomicU64::new(0),
+            stream_hasher: Mutex::new(None),
+            stream_hash_failed: AtomicBool::new(false),
         })) })
     }
 }
@@ -4353,6 +4396,12 @@ pub fn add_http_opts(url: String, headers: Vec<(String, String)>, mut opts: AddO
         backup_urls: Mutex::new(opts.backup_urls.clone()),
         speed_ema: Mutex::new((Instant::now(), 0, 0.0)),
         host_gate_wait_ms: AtomicU64::new(0),
+            active_url: Mutex::new(String::new()),
+            mirror_used: Mutex::new(String::new()),
+            mirror_tried: Mutex::new(Vec::new()),
+            hash_progress: AtomicU64::new(0),
+            stream_hasher: Mutex::new(None),
+            stream_hash_failed: AtomicBool::new(false),
     });
     app.tasks.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(TaskEntry { id, kind: TaskKind::Http(task.clone()) }));
     save_tasks();
@@ -4630,6 +4679,25 @@ fn apply_range_downgrade(task: &HttpTask, part: &Path) {
 
 /// 哈希门禁（P0-10）：有预期哈希先验文件，对上才交付；对不上保留文件停下等用户。
 fn hash_gate(task: &HttpTask, file: &Path) -> Result<bool, String> {
+    // 边下边算已完成：直接用流式结果，不重读整文件（只认 .part，旧文件不冒充）
+    let streamed = if !file.to_string_lossy().contains(".part") { None } else {
+        let mut g = task.stream_hasher.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = g.as_mut() {
+            let total = task.total.load(Ordering::SeqCst);
+            if total > 0 { h.set_expected_total(total); }
+            h.finish_hex()
+        } else { None }
+    };
+    if let Some(hex) = streamed {
+        task.hash_progress.store(task.total.load(Ordering::SeqCst), Ordering::SeqCst);
+        let expected = task.expected_sha256.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        *task.hash_sha256.lock().unwrap_or_else(|e| e.into_inner()) = Some(hex.clone());
+        return match expected {
+            None => Ok(true),
+            Some(exp) if exp == hex => Ok(true),
+            Some(_) => Err("SHA-256 与预期不一致，已停下保留文件不交付。可能是下坏了或链接内容变了，确认后可整份重下。".into()),
+        };
+    }
     let expected = task.expected_sha256.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(exp) = expected else { return Ok(true) };
     let hex = sha256_file(file).map_err(|e| format!("算哈希失败：{e}"))?;
@@ -4673,7 +4741,7 @@ impl Drop for HostGateGuard {
     }
 }
 fn host_gate_acquire(task: &HttpTask, limit: usize) -> Option<HostGateGuard> {
-    let host = host_of(&task.url)?;
+    let host = host_of(&task.active_url())?;
     static TICKET: AtomicU64 = AtomicU64::new(1);
     let ticket = TICKET.fetch_add(1, Ordering::SeqCst);
     {
@@ -4704,6 +4772,112 @@ fn host_gate_acquire(task: &HttpTask, limit: usize) -> Option<HostGateGuard> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+// ---------- v0.2.21 全局连接预算 + 镜像熔断 ----------
+fn global_conn_budget() -> &'static Arc<conn_budget::ConnBudget> {
+    static B: OnceLock<Arc<conn_budget::ConnBudget>> = OnceLock::new();
+    B.get_or_init(|| Arc::new(conn_budget::ConnBudget::new(96)))
+}
+fn mirror_breaker() -> &'static Mutex<mirror::MirrorBreaker> {
+    static B: OnceLock<Mutex<mirror::MirrorBreaker>> = OnceLock::new();
+    B.get_or_init(|| Mutex::new(mirror::MirrorBreaker::new()))
+}
+fn mirror_candidate_list(settings: &Settings, url: &str) -> Vec<String> {
+    if !settings.mirror_enabled { return vec![url.to_string()]; }
+    let mut rules = settings.mirror_rules.clone();
+    if !settings.mirror_preset_enabled { rules.push_str("\n#preset:off"); }
+    let breaker = mirror_breaker().lock().unwrap_or_else(|e| e.into_inner());
+    mirror::candidates_avoiding_open(url, true, &rules, &breaker, mirror::now_secs())
+}
+/// 原站校验文件（哈希分级第三档）：试 <原链接>.sha256 与同目录 SHA256SUMS，
+/// 解析出与文件名匹配的 64 位十六进制。只问原站，不问镜像。
+fn fetch_origin_checksum(original_url: &str, filename: &str) -> Option<String> {
+    let base = original_url.split(['?', '#']).next().unwrap_or(original_url);
+    let dir = base.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+    let cands = [format!("{base}.sha256"), format!("{dir}/SHA256SUMS"), format!("{dir}/sha256sums.txt")];
+    for u in cands {
+        let Ok(resp) = call_with_family_fallback(&u, |ag| {
+            ag.get(&u).header("User-Agent", UA_BROWSER)
+                .header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY).call()
+        }) else { continue };
+        if resp.status().as_u16() >= 400 { continue; }
+        let mut resp = resp;
+        let Ok(bytes) = resp.body_mut().with_config().limit(1024 * 1024).read_to_vec() else { continue };
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(hash) = parts.next() else { continue };
+            if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) { continue; }
+            let name = parts.next().unwrap_or("").trim_start_matches('*');
+            if name.is_empty() || name.ends_with(filename) || filename.ends_with(name) {
+                return Some(hash.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+/// 任务开下前选镜像：候选链镜像优先、Range 轻探测（probe 的 Range 0-0）
+/// 通过才用，探不过记熔断换下一个，全部不行回原链接垫底。
+/// 只在还没字节时选；续传已有字节不换源（防拼坏）。
+fn select_mirror(task: &Arc<HttpTask>, settings: &Settings) {
+    if !settings.mirror_enabled || task.downloaded.load(Ordering::SeqCst) > 0 { return; }
+    if !task.mirror_used.lock().unwrap_or_else(|e| e.into_inner()).is_empty() { return; }
+    let cands = mirror_candidate_list(settings, &task.url);
+    if cands.len() <= 1 { return; }
+    let tried = task.mirror_tried.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for cand in &cands[..cands.len() - 1] {
+        if tried.contains(cand) { continue; }
+        let headers: Vec<(String, String)> = task.headers.iter()
+            .filter(|(k, _)| !is_sensitive_header(k)).cloned().collect();
+        match probe(cand, &headers) {
+            Ok(pr) if pr.status == 200 || pr.status == 206 => {
+                if let Some(h) = host_of(cand) {
+                    mirror_breaker().lock().unwrap_or_else(|e| e.into_inner()).record_success(&h);
+                }
+                *task.active_url.lock().unwrap_or_else(|e| e.into_inner()) = cand.clone();
+                *task.mirror_used.lock().unwrap_or_else(|e| e.into_inner()) =
+                    host_of(cand).unwrap_or_default();
+                task.mirror_tried.lock().unwrap_or_else(|e| e.into_inner()).push(cand.clone());
+                *task.notice.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                    "已自动走镜像 {} 下载，原链接作兜底；文件会做完整性校验。", host_of(cand).unwrap_or_default()));
+                return;
+            }
+            _ => {
+                if let Some(h) = host_of(cand) {
+                    mirror_breaker().lock().unwrap_or_else(|e| e.into_inner())
+                        .record_failure(&h, mirror::now_secs());
+                }
+                task.mirror_tried.lock().unwrap_or_else(|e| e.into_inner()).push(cand.clone());
+            }
+        }
+    }
+    // 镜像全探不过：原链接垫底
+    *task.active_url.lock().unwrap_or_else(|e| e.into_inner()) = task.url.clone();
+}
+/// 镜像源失败/哈希不符时换下一个候选整份重下；没有下一个返回 false。
+/// 调用方负责重置段账本与 .part。
+fn advance_mirror_candidate(task: &Arc<HttpTask>, settings: &Settings) -> bool {
+    if !settings.mirror_enabled { return false; }
+    let cur = task.active_url();
+    if cur == task.url { return false; }
+    if let Some(h) = host_of(&cur) {
+        mirror_breaker().lock().unwrap_or_else(|e| e.into_inner())
+            .record_failure(&h, mirror::now_secs());
+    }
+    let cands = mirror_candidate_list(settings, &task.url);
+    let tried = task.mirror_tried.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for cand in &cands {
+        if cand != &cur && !tried.contains(cand) {
+            *task.active_url.lock().unwrap_or_else(|e| e.into_inner()) = cand.clone();
+            *task.mirror_used.lock().unwrap_or_else(|e| e.into_inner()) =
+                if cand == &task.url { String::new() } else { host_of(cand).unwrap_or_default() };
+            task.mirror_tried.lock().unwrap_or_else(|e| e.into_inner()).push(cand.clone());
+            *task.notice.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+                "镜像源不可用或校验不符，已自动换源重新下载。".into());
+            return true;
+        }
+    }
+    false
 }
 /// 核心速度采样（P1-9）：tick 驱动 EMA τ≈3s，轮询不偷采样点。
 fn update_speed_samples() {
@@ -4878,6 +5052,23 @@ fn maybe_auto_unzip_http(task: &Arc<HttpTask>, path: &Path) {
         save_tasks();
     });
 }
+fn reset_for_mirror_retry(task: &Arc<HttpTask>, part: &Path) {
+    let _ = std::fs::File::create(part);
+    *task.segments.lock().unwrap_or_else(|e| e.into_inner()) =
+        vec![Arc::new(Segment::new(0, u64::MAX, 0))];
+    task.segments_created.store(1, Ordering::SeqCst);
+    task.downloaded.store(0, Ordering::SeqCst);
+    task.total.store(0, Ordering::SeqCst);
+    task.failed.store(false, Ordering::SeqCst);
+    task.range_mode.store(false, Ordering::SeqCst);
+    task.sequential_mode.store(false, Ordering::SeqCst);
+    task.conn_cap.store(0, Ordering::SeqCst);
+    *task.validator.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *task.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    task.stream_hash_failed.store(false, Ordering::SeqCst);
+    *task.stream_hasher.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    task.hash_progress.store(0, Ordering::SeqCst);
+}
 fn run_http(task: &Arc<HttpTask>) {
     let app = app();
     let settings = app.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -4886,6 +5077,15 @@ fn run_http(task: &Arc<HttpTask>) {
     task.threads_limit.store(effective_cap(&settings), Ordering::SeqCst);
     let initial_allowed = initial_allowed_workers(&settings.segment_mode, effective_cap(&settings));
     task.allowed_workers.store(initial_allowed.max(1), Ordering::SeqCst);
+    if task.downloaded.load(Ordering::SeqCst) == 0 {
+        select_mirror(task, &settings);
+        // 边下边算：总长未知先按 MAX 喂，探测到总长后钉死（hash_gate 处）
+        if !task.stream_hash_failed.load(Ordering::SeqCst) {
+            *task.stream_hasher.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(hash_stream::StreamHasher::new(u64::MAX));
+            task.hash_progress.store(0, Ordering::SeqCst);
+        }
+    }
     let resumed = task.path.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         && (!task.segments.lock().unwrap_or_else(|e| e.into_inner()).is_empty() || task.downloaded.load(Ordering::SeqCst) > 0);
     if !resumed {
@@ -4913,7 +5113,7 @@ fn run_http(task: &Arc<HttpTask>) {
             let mut forced_path: Option<PathBuf> = None;
             if !task.force_new_copy && settings.file_exists == "skip" && candidate.exists() {
                 let existing_len = std::fs::metadata(&candidate).map(|m| m.len()).unwrap_or(0);
-                match probe(&task.url, &task.headers) {
+                match probe(&task.active_url(), &task.headers_for_active()) {
                     Ok(p) if p.total == Some(existing_len) => {
                         // 哈希门禁：有预期哈希先验旧文件，验不过改名真下，不假跳过
                         match hash_gate(task, &candidate) {
@@ -5004,7 +5204,7 @@ fn run_http(task: &Arc<HttpTask>) {
     if task.sequential_mode.load(Ordering::SeqCst) {
         task.conn_cap.store(1, Ordering::SeqCst);
         *task.cap_source.lock().unwrap_or_else(|e| e.into_inner()) = "sequential".into();
-    } else if let Some(hc) = host_conn_cap(&settings, &task.url) {
+    } else if let Some(hc) = host_conn_cap(&settings, &task.active_url()) {
         task.conn_cap.store(hc.min(cap), Ordering::SeqCst);
         task.conn_cap_at.store(now_unix(), Ordering::SeqCst);
         *task.cap_source.lock().unwrap_or_else(|e| e.into_inner()) = "host_memory".into();
@@ -5074,6 +5274,8 @@ fn run_http(task: &Arc<HttpTask>) {
             0 => cap,
             c => cap.min(c),
         };
+        let budget_cap = conn_budget::effective_task_cap(
+            settings.global_conn_limit, active_download_count().max(1), cap_eff.max(1));
         let desired = if !task.range_mode.load(Ordering::SeqCst) {
             1
         } else {
@@ -5082,7 +5284,7 @@ fn run_http(task: &Arc<HttpTask>) {
                 "fixed" => cap_eff.min(settings.fixed_segments),
                 // 智能：放行数 + 1 个备用 worker 进场偷段/慢段救援（下完一段自动退出）
                 _ => (allowed + 1).min(cap_eff),
-            }.max(1)
+            }.max(1).min(budget_cap.max(1))
         };
         for (idx, slot) in slots.iter_mut().enumerate() {
             if idx >= desired {
@@ -5229,6 +5431,12 @@ fn run_http(task: &Arc<HttpTask>) {
         match hash_gate(task, &part) {
             Ok(true) => {}
             Ok(false) | Err(_) => {
+                // 镜像哈希不符：换下一个候选（原链接垫底）整份重下，不交付坏文件
+                if advance_mirror_candidate(task, &settings_now) {
+                    reset_for_mirror_retry(task, &part);
+                    run_http(task);
+                    return;
+                }
                 let msg = "SHA-256 与预期不一致，已停下保留临时文件不交付。可能是下坏了或链接内容变了，确认后可整份重下。";
                 *task.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.into());
                 *task.state.lock().unwrap_or_else(|e| e.into_inner()) = TaskState::Error;
@@ -5263,6 +5471,12 @@ fn run_http(task: &Arc<HttpTask>) {
                 *task.state.lock().unwrap_or_else(|e| e.into_inner()) = TaskState::Error;
             }
         }
+    } else if !task.mirror_used.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        && advance_mirror_candidate(task, &current_settings()) {
+        // 镜像源下载失败：自动换下一个候选/原链接整份重下
+        reset_for_mirror_retry(task, &part);
+        run_http(task);
+        return;
     } else if task.error.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
         *task.error.lock().unwrap_or_else(|e| e.into_inner()) = Some("下载中断了，点继续可以断点续传。".into());
         *task.state.lock().unwrap_or_else(|e| e.into_inner()) = TaskState::Error;
@@ -5282,7 +5496,7 @@ fn enrich_from_probe(task: &Arc<HttpTask>, settings: Settings) {
     // 退避重试几次，拿到实证结论（206 或 Range 回 200）才定性；真不支持只探一次。
     let mut attempt = 0u32;
     let p = loop {
-        match probe(&task.url, &task.headers) {
+        match probe(&task.active_url(), &task.headers_for_active()) {
             Ok(p) if p.range_conclusive || attempt >= 4 => break p,
             Ok(_) | Err(_) if attempt >= 4 => return,
             _ => {
@@ -5334,6 +5548,23 @@ fn enrich_from_probe(task: &Arc<HttpTask>, settings: Settings) {
             *task.hash_source.lock().unwrap_or_else(|e| e.into_inner()) = p.digest_source.clone();
         }
     }
+    // 哈希分级：手填 > GitHub digest > 原站校验文件 > 未校验（镜像下载时兜底）
+    {
+        let has_expected = task.expected_sha256.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let mirror_used = !task.mirror_used.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if !has_expected && mirror_used {
+            if let Some(hex) = fetch_origin_checksum(&task.url, &p.filename) {
+                let (chosen, source) = mirror::choose_hash_tier(None, None, Some(&hex));
+                if let Some(c) = chosen {
+                    *task.expected_sha256.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+                    *task.hash_source.lock().unwrap_or_else(|e| e.into_inner()) = source.to_string();
+                }
+            } else {
+                *task.hash_source.lock().unwrap_or_else(|e| e.into_inner()) =
+                    mirror::HashTier::Unverified.source_name().to_string();
+            }
+        }
+    }
     // 外部指定文件名优先（desired_name），探测名只作兜底
     let probe_name = task.meta.desired_name.lock().unwrap_or_else(|e| e.into_inner()).clone()
         .map(|n| sanitize_filename(&n)).filter(|n| !n.is_empty())
@@ -5362,8 +5593,8 @@ fn enrich_from_probe(task: &Arc<HttpTask>, settings: Settings) {
     }
     // 测速选最快（可选开关）：后台并行测，不阻塞已开始的下载，后续连接用最快的
     if let Some(total) = p.total {
-        if ua_speed_test_needed(&settings, host_of(&task.url).as_deref(), total) {
-            let url = task.url.clone();
+        if ua_speed_test_needed(&settings, host_of(&task.active_url()).as_deref(), total) {
+            let url = task.active_url();
             let headers = task.headers.clone();
             std::thread::spawn(move || ua_speed_test_pick(&url, &headers));
         }
@@ -5415,7 +5646,7 @@ fn enrich_from_probe(task: &Arc<HttpTask>, settings: Settings) {
 
 /// 有 sidecar 时的恢复路径：探测核对后按记录续下。返回 false 表示已报错停下。
 fn resume_from_sidecar(task: &Arc<HttpTask>, settings: &Settings, dir: &Path) -> bool {
-    let p = match probe(&task.url, &task.headers) {
+    let p = match probe(&task.active_url(), &task.headers_for_active()) {
         Ok(p) => p,
         Err(e) => {
             *task.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
@@ -5903,7 +6134,7 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
     // 重试总上限：有进展只清连续失败计数，总失败数不清，防滴水式反复断连无限重试
     let max_total_failures = if max_retry == 0 { 0 } else { max_retry.saturating_mul(4).max(max_retry + 4) };
     let idle_timeout = Duration::from_secs(10); // v0.2.7 停滞判定 45s→10s：10 秒没数据判假死重试
-    let candidates = settings.ua_candidates(host_of(&task.url).as_deref());
+    let candidates = settings.ua_candidates(host_of(&task.active_url()).as_deref());
     let mut attempt: u32 = 0;        // 连续失败（决定退避间隔）
     let mut total_failures: u32 = 0; // 总失败（决定总上限）
     let mut ua_idx: usize = 0;
@@ -5990,10 +6221,23 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
         }
         seg.reset_rate_window(); // 新连接单独测速，慢连接剔除只看这条连接
         // HostGate：同域名跨任务总量（域名记忆上限优先，否则智能探测天花板）
-        let gate_limit = host_conn_cap(&settings, &task.url).unwrap_or_else(|| effective_cap(&settings));
+        let gate_limit = host_conn_cap(&settings, &task.active_url()).unwrap_or_else(|| effective_cap(&settings));
         let _host_guard = match host_gate_acquire(task, gate_limit) {
             Some(g) => g,
             None => return true,
+        };
+        // 全局连接总预算（v0.2.21）：所有任务连接总数封顶，防极端 1280 连接。
+        // 等待期间暂停/取消/失败可退出；拿到才发请求，guard 随本轮请求释放。
+        global_conn_budget().set_limit(settings.global_conn_limit);
+        let _budget_guard = {
+            let mut got = None;
+            loop {
+                if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst)
+                    || task.failed.load(Ordering::SeqCst) { return true; }
+                if let Some(g) = global_conn_budget().try_acquire_owned() { got = Some(g); break; }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            got
         };
         // 手动跟重定向（A4）：跨 host 剥 Authorization/Cookie 等敏感头，
         // ureq 自动跟跳只剥 Authorization。连接被重置（VPN TUN 常见）时
@@ -6002,7 +6246,7 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
             Some(if end == u64::MAX { format!("bytes={pos}-") } else { format!("bytes={}-{}", pos, end - 1) })
         } else { None };
         let if_range = if range_requested { validator.as_ref().map(|v| v.value.clone()) } else { None };
-        let call_result = get_follow_redirects(&task.url, &task.headers, 10, |cur, active| {
+        let call_result = get_follow_redirects(&task.active_url(), &task.headers_for_active(), 10, |cur, active| {
             let cur = cur.to_string();
             let active = active.to_vec();
             call_with_family_fallback_r(&cur, None, 0, |ag| {
@@ -6079,7 +6323,7 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                 // 只压本任务+退避，试探恢复会把连接数爬回去，不连带新任务。
                 let floor = smart_floor(effective_cap(&settings), 0);
                 if forbidden_persist_allowed(receiving_others, floor, task.clock.elapsed_secs()) {
-                    note_host_conn_cap_ttl(&task.url, new_cap, 3600);
+                    note_host_conn_cap_ttl(&task.active_url(), new_cap, 3600);
                 }
                 conn_limit_retries += 1;
                 if conn_limit_retries > 60 {
@@ -6223,7 +6467,7 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                     task.conn_cap.store(if prev == 0 { cap } else { prev.min(cap) }, Ordering::SeqCst);
                     task.conn_cap_at.store(now_unix(), Ordering::SeqCst);
                     *task.cap_source.lock().unwrap_or_else(|e| e.into_inner()) = cap_source_for_status(status).into();
-                    note_host_conn_cap(&task.url, cap);
+                    note_host_conn_cap(&task.active_url(), cap);
                 }
                 // 服务器明说了等多久就等多久（秒数/HTTP-date 都认；>60 秒
                 // 走挂起自动继续、>1 小时等手动，见 fail_or_retry 三档），
@@ -6419,7 +6663,7 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                 }
             }
         }
-        remember_ua_success(&task.url, ua_key);
+        remember_ua_success(&task.active_url(), ua_key);
         // 读 body 放到线程+通道，主线程带空闲超时收：长时间没数据判定假死并重试。
         // gzip/deflate/br 在这里流式解压，写盘的永远是原文件字节；解压截断
         // 会以读错误暴露，不会干净收尾误判完成。
@@ -6553,6 +6797,19 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                         *task.meta.error_code.lock().unwrap_or_else(|e| e.into_inner()) = "write_error".into();
                         *task.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(errno_message(&e));
                         return false;
+                    }
+                    // 边下边算增量哈希（重叠字节由 StreamHasher 去重）
+                    if !task.stream_hash_failed.load(Ordering::SeqCst) {
+                        let mut g = task.stream_hasher.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(h) = g.as_mut() {
+                            match h.feed(cur_pos, &data[..want]) {
+                                Ok(()) => task.hash_progress.store(h.watermark(), Ordering::SeqCst),
+                                Err(_) => {
+                                    task.stream_hash_failed.store(true, Ordering::SeqCst);
+                                    *g = None;
+                                }
+                            }
+                        }
                     }
                     // 记账封顶：段终点被拆分/尾部结算收缩后，超出新终点的字节
                     // 不重复计数（那部分由新段/重复段负责）；重复段字节结算时才记。
@@ -6756,18 +7013,21 @@ fn sha256_hex(data: &[u8]) -> String {
     h.update(data);
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
+fn hash_cache() -> &'static Mutex<hash_stream::HashCache> {
+    static C: OnceLock<Mutex<hash_stream::HashCache>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(hash_stream::HashCache::new()))
+}
+/// 整文件 SHA-256：ring 硬件加速 + 结果缓存（指纹未变不重读）。
 fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let mut f = std::fs::File::open(path)?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
+    sha256_file_progress(path, |_, _| {})
+}
+fn sha256_file_progress(path: &Path, progress: impl FnMut(u64, u64)) -> std::io::Result<String> {
+    if let Some(hex) = hash_cache().lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+        return Ok(hex);
     }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    let hex = hash_stream::sha256_file_fast(path, progress)?;
+    let _ = hash_cache().lock().unwrap_or_else(|e| e.into_inner()).put(path, hex.clone());
+    Ok(hex)
 }
 /// hash_check 开或给了预期哈希时下完自动算（后台线程）；算完对照预期，详情下发 hash_ok。
 fn maybe_hash_check(task: &Arc<HttpTask>, path: &Path) {
@@ -6778,7 +7038,10 @@ fn maybe_hash_check(task: &Arc<HttpTask>, path: &Path) {
 }
 fn compute_hash_async(task: Arc<HttpTask>, path: PathBuf) {
     std::thread::spawn(move || {
-        if let Ok(hex) = sha256_file(&path) {
+        let task_p = task.clone();
+        if let Ok(hex) = sha256_file_progress(&path, move |done, _| {
+            task_p.hash_progress.store(done, Ordering::SeqCst);
+        }) {
             let expected = task.expected_sha256.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(exp) = expected {
                 if exp != hex {
@@ -6982,9 +7245,68 @@ fn magnet_looks_private(magnet: &str) -> bool {
         }).unwrap_or(false)
     })
 }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum MagnetRoute { SuspectPrivate, ProbeIsolated, NoTrackerPublic }
+fn magnet_route(magnet: &str) -> MagnetRoute {
+    let has_tr = magnet.split('&').any(|kv| {
+        kv.strip_prefix("magnet:?").unwrap_or(kv).starts_with("tr=")
+    });
+    if !has_tr { return MagnetRoute::NoTrackerPublic; }
+    if magnet_looks_private(magnet) { MagnetRoute::SuspectPrivate }
+    else { MagnetRoute::ProbeIsolated }
+}
+const MAGNET_PROBE_TIMEOUT: Duration = Duration::from_secs(180);
+/// 带公共 tr= 的磁力隔离取元数据（v0.2.21）：在私有会话（关 DHT、空全局
+/// tracker）里 list_only，只向磁力自带 tr= 宣告，拿到 info.private 再分流。
+/// Ok(None)=被暂停/删除/代次过期放弃；Err=超时或引擎错误，调用方报错停下，
+/// 绝不自动回落 DHT/公共会话。
+async fn probe_magnet_isolated(
+    app: &Arc<App>, settings: &Settings, task: &Arc<TorrentTask>,
+    gen: u64, url: &str,
+) -> Result<Option<librqbit::ListOnlyResponse>, String> {
+    let session = ensure_torrent_session(app, settings, true).await
+        .map_err(|e| format!("种子引擎启动失败：{e}"))?;
+    let only_files = task.only_files.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let opts = librqbit::AddTorrentOptions {
+        list_only: true,
+        output_folder: Some(settings.download_dir.clone()),
+        only_files: if only_files.is_empty() { None } else { Some(only_files) },
+        trackers: None,
+        ..Default::default()
+    };
+    let add = librqbit::AddTorrent::from_url(rewrite_magnet_trackers(url));
+    let fut = session.add_torrent(add, Some(opts));
+    tokio::pin!(fut);
+    let deadline = tokio::time::Instant::now() + MAGNET_PROBE_TIMEOUT;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(1), &mut fut).await {
+            Ok(Ok(librqbit::AddTorrentResponse::ListOnly(resp))) => return Ok(Some(resp)),
+            Ok(Ok(_)) => return Err("隔离确认元数据失败：引擎返回了意外结果。没有改走 DHT 或公共 tracker。".into()),
+            Ok(Err(e)) => return Err(format!(
+                "隔离确认元数据失败：{}。只问了磁力自带的 tracker，没有改走 DHT 或公共 tracker；检查 tracker 是否可用，或换 .torrent 文件添加。",
+                redact_sensitive_text(&format!("{e}")))),
+            Err(_) => {
+                let abandoned = task.generation.load(Ordering::SeqCst) != gen
+                    || app.tasks.lock().unwrap_or_else(|e| e.into_inner()).iter().all(|e| e.id != task.id)
+                    || matches!(*task.state.lock().unwrap_or_else(|e| e.into_inner()),
+                                TaskState::Paused | TaskState::Scheduled);
+                if abandoned { return Ok(None); }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("隔离确认元数据超时（180 秒）：磁力自带的 tracker 没给出可用 peer。没有改走 DHT 或公共 tracker。点继续可重新隔离确认，或换 .torrent 文件添加。".into());
+                }
+            }
+        }
+    }
+}
 fn torrent_session_for(task: &TorrentTask) -> Option<Arc<librqbit::Session>> {
     let app = app();
-    if task.is_private.load(Ordering::SeqCst) {
+    let has_handle = task.handle.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let private = if has_handle {
+        task.in_private_session.load(Ordering::SeqCst)
+    } else {
+        task.is_private.load(Ordering::SeqCst)
+    };
+    if private {
         // 私有任务绝不回落公共会话：句柄在私有会话里，拿公共会话操作
         // 轻则失败、重则把私有种子带进带 DHT/全局 tracker 的会话
         app.torrent_session_private.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -7121,7 +7443,7 @@ pub fn add_torrent_opts(url: String, opts: AddOptions) -> u64 {
             &magnet_name(&url).unwrap_or_default()).name),
         meta: meta_from_opts(&opts),
         generation: AtomicU64::new(0), adding: AtomicBool::new(false),
-        is_private: AtomicBool::new(false), has_webseeds: AtomicBool::new(false),
+        is_private: AtomicBool::new(false), in_private_session: AtomicBool::new(false), has_webseeds: AtomicBool::new(false),
         webseeds: Mutex::new(Vec::new()),
         torrent_source: Mutex::new(if opts.torrent_source.is_empty() {
             if url.to_lowercase().starts_with("magnet:") { "magnet".into() } else { "url".into() }
@@ -7281,6 +7603,33 @@ fn start_torrent(task: Arc<TorrentTask>) {
         } else if let Some(f) = task.torrent_file.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             torrent_bytes = std::fs::read(&f).ok();
         }
+        let mut probe_seen_peers: Vec<std::net::SocketAddr> = Vec::new();
+        let mut probed = false;
+        if url.starts_with("magnet:") && torrent_bytes.is_none()
+            && !task.is_private.load(Ordering::SeqCst)
+            && magnet_route(&url) == MagnetRoute::ProbeIsolated
+        {
+            match probe_magnet_isolated(&app, &settings, &task, gen, &url).await {
+                Ok(Some(resp)) => {
+                    probed = true;
+                    probe_seen_peers = resp.seen_peers;
+                    torrent_bytes = Some(resp.torrent_bytes.to_vec());
+                }
+                Ok(None) => {
+                    task.adding.store(false, Ordering::SeqCst);
+                    save_tasks();
+                    return;
+                }
+                Err(e) => {
+                    task.adding.store(false, Ordering::SeqCst);
+                    task.clock.stop();
+                    *task.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                    *task.state.lock().unwrap_or_else(|e| e.into_inner()) = TaskState::Error;
+                    save_tasks();
+                    return;
+                }
+            }
+        }
         if let Some(bytes) = &torrent_bytes {
             if let Some(meta) = parse_torrent_meta(bytes) {
                 if meta.meta_version >= 2 && !meta.has_pieces {
@@ -7304,8 +7653,11 @@ fn start_torrent(task: Arc<TorrentTask>) {
                 if !meta.name.is_empty() {
                     *task.name.lock().unwrap_or_else(|e| e.into_inner()) = sanitize_filename(&meta.name);
                 }
-                if meta.private {
-                    // 私有副本持久化（passkey 在 announce 里，不进备份/日志）
+                let announce_is_relay = meta.announce.iter().any(|a|
+                    a.contains("/tracker-relay/") || a.starts_with("udp://127.0.0.1"));
+                if (meta.private || probed) && !announce_is_relay {
+                    // 私有/探针确认副本持久化（passkey 在 announce 里，不进备份/日志）；
+                    // relay 地址重启即死，不存，重启重新隔离探针（安全回落）
                     let dir = data_dir().join("torrents");
                     let _ = std::fs::create_dir_all(&dir);
                     let mut h = Sha256::new(); h.update(bytes);
@@ -7385,6 +7737,8 @@ fn start_torrent(task: Arc<TorrentTask>) {
             only_files: if only_files.is_empty() { None } else { Some(only_files) },
             trackers: if task_trackers.is_empty() { None }
                 else { Some(engine_trackers(&task_trackers)) },
+            initial_peers: if probe_seen_peers.is_empty() { None }
+                else { Some(probe_seen_peers.into_iter().take(64).collect()) },
             ratelimits: librqbit::limits::LimitsConfig {
                 upload_bps: kbps_to_bps(task.upload_limit_kbps.load(Ordering::SeqCst)),
                 download_bps: kbps_to_bps(task.speed_limit_kbps.load(Ordering::SeqCst)),
@@ -7405,6 +7759,7 @@ fn start_torrent(task: Arc<TorrentTask>) {
                     }
                     if *task.state.lock().unwrap_or_else(|e| e.into_inner()) == TaskState::Paused {
                         // 探测期被暂停：保持暂停，不偷偷开下
+                        task.in_private_session.store(private, Ordering::SeqCst);
                         *task.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
                         let _ = session.pause(&handle).await;
                         save_tasks();
@@ -7416,6 +7771,7 @@ fn start_torrent(task: Arc<TorrentTask>) {
                             Path::new(&output_base).join(sanitize_filename(&n)).to_string_lossy().into_owned());
                         *task.category.lock().unwrap_or_else(|e| e.into_inner()) = current_settings().match_category(&n).name;
                     }
+                    task.in_private_session.store(private, Ordering::SeqCst);
                     *task.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
                     *task.state.lock().unwrap_or_else(|e| e.into_inner()) = TaskState::Downloading;
                 }
@@ -7443,6 +7799,7 @@ fn kbps_to_bps(kbps: u64) -> Option<std::num::NonZeroU32> {
 fn apply_runtime_limits() {
     let cs = current_settings();
     sync_global_speed_limit(cs.speed_limit_kbps);
+    global_conn_budget().set_limit(cs.global_conn_limit);
     for session in [app().torrent_session.lock().unwrap_or_else(|e| e.into_inner()).clone(),
                     app().torrent_session_private.lock().unwrap_or_else(|e| e.into_inner()).clone()]
         .into_iter().flatten() {
@@ -9391,6 +9748,10 @@ fn task_json_with(entry: &TaskEntry, settings: &Settings) -> serde_json::Value {
                 "retry_after_until": t.retry_after_until.load(Ordering::SeqCst),
                 "integrity_status": integrity_status_http(t),
                 "hash_source": t.hash_source.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                "hash_progress": t.hash_progress.load(Ordering::SeqCst),
+                "mirror_used": t.mirror_used.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                "global_conn_active": global_conn_budget().active(),
+                "global_conn_limit": settings.global_conn_limit,
                 "force_new_copy": t.force_new_copy,
                 "incognito": t.meta.incognito,
                 "auto_unzip": t.meta.auto_unzip,
@@ -13542,6 +13903,15 @@ mod tests {
             Some("a;b.txt"));
     }
 
+    #[test]
+    #[test]
+    fn magnet_route_classifies() {
+        let h = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(magnet_route(&format!("magnet:?xt=urn:btih:{h}")), MagnetRoute::NoTrackerPublic);
+        assert_eq!(magnet_route(&format!("magnet:?xt=urn:btih:{h}&tr=udp://tracker.opentrackr.org:1337/announce")), MagnetRoute::ProbeIsolated);
+        assert_eq!(magnet_route(&format!("magnet:?xt=urn:btih:{h}&tr=https://pt.example.com/announce?passkey=abc")), MagnetRoute::SuspectPrivate);
+        assert_eq!(magnet_route(&format!("magnet:?xt=urn:btih:{h}&tr=udp://tracker.opentrackr.org:1337/announce&tr=udp://unknown.example.org:6969/announce")), MagnetRoute::SuspectPrivate);
+    }
     #[test]
     fn b5_private_gate_and_magnet_suspect() {
         // private/未确认：DHT/PEX/全局 tracker 全关；LSD 恒关（引擎无实现）

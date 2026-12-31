@@ -10,7 +10,7 @@ import org.junit.Test
 /**
  * 通知动作与节流判定单测（2026-12-31 上午清单 A14/C1）：
  * 常驻通知暂停/继续按钮选择、PendingIntent requestCode 哈希防撞、
- * 1 秒更新合并、锁屏公开版不带文件名、隐私模式失败原因不露原文。
+ * 1 秒更新合并、锁屏公开版与完成/失败主通知都不带文件名/原始失败原因。
  */
 class NotificationLogicTest {
 
@@ -284,15 +284,63 @@ class NotificationLogicTest {
         )
     }
 
+    // ---- v0.2.21 完成/失败主通知剥文件名/原始失败原因 ----
+
+    /** 四处文案（标题/正文/展开大字/Toast）逐个验不含文件名与 error 原文。 */
+    private fun assertEventTextClean(text: NotificationLogic.TaskEventText) {
+        val fileName = "秘密文件.zip"
+        val rawError = "写入 /storage/emulated/0/Download/秘密文件.zip 失败：No space left"
+        for (field in listOf(text.title, text.text, text.bigText, text.toast)) {
+            assertFalse("文案漏了文件名：$field", field.contains(fileName))
+            assertFalse("文案漏了 error 原文：$field", field.contains(rawError))
+            assertFalse("文案漏了路径：$field", field.contains("/storage/"))
+            assertFalse("文案漏了 error 片段：$field", field.contains("No space left"))
+        }
+    }
+
     @Test
-    fun privacyModeHidesRawError() {
-        // error 里嵌了文件名/路径，隐私模式一律不露原文
-        assertNull(NotificationLogic.shownError("写入 /Download/秘密文件.zip 失败", privacy = true))
+    fun doneEventTextHasNoFilenameOrError() {
+        val text = NotificationLogic.taskEventText(done = true, hashOk = true)
+        assertEquals("下载完成", text.title)
+        assertEquals("打开应用查看", text.text)
+        assertEquals("打开应用查看", text.bigText)
+        assertEquals("下载完成，打开应用查看", text.toast)
+        assertEventTextClean(text)
+    }
+
+    @Test
+    fun failedEventTextHasNoFilenameOrError() {
+        // 失败原因只说「打开应用查看」，error 原文（可能嵌文件名/路径）不进通知
+        val text = NotificationLogic.taskEventText(done = false, hashOk = null)
+        assertEquals("下载失败", text.title)
+        assertEquals("打开应用查看", text.text)
+        assertEquals("打开应用查看", text.bigText)
+        assertEquals("下载失败，打开应用查看", text.toast)
+        assertEventTextClean(text)
+    }
+
+    @Test
+    fun hashMismatchEventTextKeepsAdviceWithoutFilename() {
+        // 哈希不一致保留处置提示，但同样不带文件名
+        val text = NotificationLogic.taskEventText(done = true, hashOk = false)
+        assertEquals("哈希不一致，文件可能坏了", text.title)
+        assertEquals("SHA-256 与期望对不上，建议重新下载，打开应用查看", text.text)
+        assertEquals("SHA-256 与期望对不上，建议重新下载\n打开应用查看", text.bigText)
+        assertEquals("哈希不一致，文件可能坏了，打开应用查看", text.toast)
+        assertEventTextClean(text)
+    }
+
+    @Test
+    fun doneHashPendingStillPlainDoneText() {
+        // 哈希还没算完（hashOk=null）按普通完成报，不提前喊不一致
         assertEquals(
-            "连接超时",
-            NotificationLogic.shownError("连接超时", privacy = false),
+            NotificationLogic.taskEventText(done = true, hashOk = true),
+            NotificationLogic.taskEventText(done = true, hashOk = null),
         )
-        assertNull(NotificationLogic.shownError("", privacy = false))
-        assertNull(NotificationLogic.shownError(null, privacy = false))
+        // 失败侧 hashOk 取什么都不影响文案
+        assertEquals(
+            NotificationLogic.taskEventText(done = false, hashOk = null),
+            NotificationLogic.taskEventText(done = false, hashOk = false),
+        )
     }
 }

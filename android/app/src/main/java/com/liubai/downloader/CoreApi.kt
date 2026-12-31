@@ -289,6 +289,14 @@ object CoreApi {
         val autoInstallApk: Boolean = false,
         /** 断网自动重试（核心真生效，批2 P1-15 补界面模型）。 */
         val networkAutoRetry: Boolean = true,
+        /** 自动镜像总开关（v0.2.21，默认关）：开后命中规则的链接改走镜像源，界面须先明示确认。 */
+        val mirrorEnabled: Boolean = false,
+        /** 自定义镜像规则文本，每行「名称|匹配|模板」；空 = 无自定义规则。 */
+        val mirrorRules: String = "",
+        /** 预置镜像规则开关（默认开，仅 mirrorEnabled 开时生效）。 */
+        val mirrorPresetEnabled: Boolean = true,
+        /** 全局连接上限（所有任务合计）8..512，默认 96，防连接爆炸。 */
+        val globalConnLimit: Int = 96,
     )
 
     // categoryOf 只读不改，共用一份默认分类表，别每次调用重建 7 个分类的列表
@@ -1227,6 +1235,11 @@ object CoreApi {
                 autoOpenOnComplete = o.optBoolean("auto_open_on_complete", false),
                 autoInstallApk = o.optBoolean("auto_install_apk", false),
                 networkAutoRetry = o.optBoolean("network_auto_retry", true),
+                // v0.2.21 镜像/全局连接上限：旧核心缺字段取默认（镜像关、预置开、上限 96）
+                mirrorEnabled = o.optBoolean("mirror_enabled", false),
+                mirrorRules = o.optString("mirror_rules").takeIf { it != "null" } ?: "",
+                mirrorPresetEnabled = o.optBoolean("mirror_preset_enabled", true),
+                globalConnLimit = o.optInt("global_conn_limit", 96).coerceIn(8, 512),
             )
             syncTzOffsetIfNeeded(coreTzOffsetMins)
             settings
@@ -1317,6 +1330,10 @@ object CoreApi {
             .put("auto_open_on_complete", s.autoOpenOnComplete)
             .put("auto_install_apk", s.autoInstallApk)
             .put("network_auto_retry", s.networkAutoRetry)
+            .put("mirror_enabled", s.mirrorEnabled)
+            .put("mirror_rules", s.mirrorRules)
+            .put("mirror_preset_enabled", s.mirrorPresetEnabled)
+            .put("global_conn_limit", s.globalConnLimit.coerceIn(8, 512))
             // 本机时区偏移随每次保存一起写（批A）：换时区/夏令时后核心日聚合、
             // 夜间限速按真实本地时间算，不再永远停在默认 480
             .put("tz_offset_mins", tzOffsetMins())

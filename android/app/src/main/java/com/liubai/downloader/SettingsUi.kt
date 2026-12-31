@@ -204,7 +204,8 @@ fun SettingsScreen(
         SettingItem(
             "download", "下载", "下载设置",
             "${when (settings.segmentMode) { "max" -> "极速分段"; "fixed" -> "固定 ${settings.fixedSegments} 段"; else -> "智能分段" }} · 连接上限 ${settings.threads} · 同时 ${settings.maxConcurrent} 个" +
-                if (settings.speedLimitKbps > 0) " · 限速 ${settings.speedLimitKbps} KB/s" else " · 不限速",
+                (if (settings.speedLimitKbps > 0) " · 限速 ${settings.speedLimitKbps} KB/s" else " · 不限速") +
+                (if (settings.mirrorEnabled) " · 自动镜像" else ""),
             BdIcons.Download,
         ),
         SettingItem(
@@ -730,6 +731,7 @@ private fun AppearancePage(
 
 @Composable
 private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSettingsChange: (CoreApi.Settings) -> Unit) {
+    val context = LocalContext.current
     Text("分段模式", color = pal.text, fontWeight = FontWeight.SemiBold)
     val segmentModes = listOf(
         Triple("smart", "智能分段（推荐）", "至少保持 8 条连接同时下（连接上限更低时按上限），速度涨了再往上加到上限；服务器限流或报错时会临时减少，恢复后自动回到 8 条。"),
@@ -811,6 +813,95 @@ private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSetting
         onSettingsChange(settings.copy(hashCheck = it))
     }
     Text("点下载立刻开下，文件大小、分类这些信息在下载同时慢慢补全，不用等探测。", color = pal.sub, fontSize = 13.sp)
+
+    // ---- 自动镜像（v0.2.21）：默认关，开启前先明示代价、确认才开 ----
+    Text("自动镜像", color = pal.text, fontWeight = FontWeight.SemiBold)
+    var showMirrorConfirm by remember { mutableStateOf(false) }
+    SwitchRow(
+        pal, "自动镜像",
+        "打开后，命中镜像规则的下载链接会自动换到镜像站下载，通常更快、更稳；默认关。打开前会先说明代价，你确认后才开；只对命中规则的链接生效。",
+        settings.mirrorEnabled,
+    ) { want ->
+        if (want) showMirrorConfirm = true
+        else onSettingsChange(settings.copy(mirrorEnabled = false))
+    }
+    if (showMirrorConfirm) {
+        AlertDialog(
+            onDismissRequest = { showMirrorConfirm = false },
+            containerColor = pal.card,
+            title = { Text("打开自动镜像？", color = pal.text, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "镜像站是第三方服务器：打开后，命中规则的下载会改走镜像站，它能看到你要下的链接和你的 IP 地址。\n\n" +
+                        "下载到的文件会做哈希校验，和原文件对不上会自动换源重下，不会把错文件当好文件留着。\n\n" +
+                        "只对命中规则的链接生效，其他下载照旧直连；随时可以在这里关掉。",
+                    color = pal.sub, fontSize = 13.sp,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showMirrorConfirm = false
+                        onSettingsChange(settings.copy(mirrorEnabled = true))
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                ) { Text("知道了，打开") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMirrorConfirm = false }) { Text("先不开") }
+            },
+        )
+    }
+    SwitchRow(
+        pal, "预置镜像规则",
+        "用应用内置的常见站点镜像规则；只在上面的自动镜像打开时生效，关掉就只用下面你自己填的规则。",
+        settings.mirrorPresetEnabled,
+    ) { onSettingsChange(settings.copy(mirrorPresetEnabled = it)) }
+    Text("自定义镜像规则", color = pal.text, fontWeight = FontWeight.SemiBold)
+    Text(
+        "每行一条，格式：名称|匹配|模板。「匹配」是原链接里要找的那一段，「模板」是把那一段换成的镜像写法，其余部分原样保留。" +
+            "# 开头是注释，空行忽略；写错的行会被跳过，不影响其他规则。\n" +
+            "示例：\n示例镜像|github.com|gh-proxy.example.com/github.com",
+        color = pal.sub, fontSize = 12.sp,
+    )
+    var mirrorRulesText by remember(settings.mirrorRules) { mutableStateOf(settings.mirrorRules) }
+    OutlinedTextField(
+        value = mirrorRulesText,
+        onValueChange = { mirrorRulesText = it },
+        placeholder = { Text("每行一条：名称|匹配|模板", color = pal.sub, fontSize = 13.sp) },
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp),
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Button(
+            onClick = {
+                onSettingsChange(settings.copy(mirrorRules = mirrorRulesText))
+                Toast.makeText(context, "已保存", Toast.LENGTH_SHORT).show()
+            },
+            shape = RoundedCornerShape(14.dp),
+        ) { Text("保存镜像规则") }
+        if (mirrorRulesText.isNotEmpty() || settings.mirrorRules.isNotEmpty()) {
+            TextButton(onClick = {
+                mirrorRulesText = ""
+                onSettingsChange(settings.copy(mirrorRules = ""))
+            }) { Text("清空规则") }
+        }
+    }
+    if (!settings.mirrorEnabled) {
+        Text("自动镜像现在是关的：上面的规则先存着，打开总开关后才生效。", color = pal.sub, fontSize = 13.sp)
+    }
+
+    // ---- 全局连接上限（v0.2.21）：所有任务合计，8..512 步进 8 ----
+    Text("全局连接上限：${settings.globalConnLimit}", color = pal.text, fontWeight = FontWeight.SemiBold)
+    NiceSlider(pal,
+        value = settings.globalConnLimit.toFloat(),
+        onValueChange = { onSettingsChange(settings.copy(globalConnLimit = it.toInt().coerceIn(8, 512))) },
+        valueRange = 8f..512f, steps = 62,
+    )
+    Text(
+        "所有任务加起来最多同时开这么多条连接（8–512，每档 8 条），默认 96。防止多任务×多分段把连接数撑爆、被服务器限流或把手机网络拖垮；调太低时多任务会互相排队、变慢。",
+        color = pal.sub, fontSize = 13.sp,
+    )
 }
 
 @Composable

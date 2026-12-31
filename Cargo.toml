@@ -1,6 +1,6 @@
 [package]
 name = "liubai-downloader"
-version = "0.2.20"
+version = "0.2.21"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "BlankDown 留白下载器：直链多线程动态分段 + 种子/磁力，两种合一"
@@ -21,6 +21,9 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # br 单连接兜底解压：纯 Rust 无 C 依赖，安卓交叉编译零负担（只用解压路径）
 brotli = { version = "7", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+# SHA-256 硬件加速（ARMv8 SHA-2 指令）：完整性检查不再用自写标量实现，
+# ring 本就是 rustls/librqbit 的传递依赖，提为直接依赖不新增供应链面
+ring = "0.17"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
