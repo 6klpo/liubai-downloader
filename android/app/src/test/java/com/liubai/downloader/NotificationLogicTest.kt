@@ -377,6 +377,16 @@ class NotificationLogicTest {
     }
 
     @Test
+    fun eventChannelIdIsV2ForLockscreenPrivate() {
+        // 旧渠道锁屏可见性默认公开且改不了，v2 渠道创建时设私有，
+        // 锁屏只露 publicVersion（状态文案不带文件名）
+        assertEquals("download_event_v2_sv", NotificationLogic.eventChannelId(true, true))
+        assertEquals("download_event_v2_nn", NotificationLogic.eventChannelId(false, false))
+        assertEquals("download_event_v2_sn", NotificationLogic.eventChannelId(true, false))
+        assertEquals("download_event_v2_nv", NotificationLogic.eventChannelId(false, true))
+    }
+
+    @Test
     fun eventSummaryIdAvoidsProgressAndTimeout() {
         // 汇总 id 不撞常驻进度 1001 / 超时提醒 1002 / 任务通知区间
         assertNotEquals(1001, NotificationLogic.EVENT_SUMMARY_ID)

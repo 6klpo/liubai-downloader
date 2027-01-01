@@ -122,6 +122,10 @@ object NotificationLogic {
         )
     }
 
+    /** 完成/失败渠道 id（v2 起渠道锁屏可见性私有，旧渠道改不了故换名）。 */
+    fun eventChannelId(sound: Boolean, vibrate: Boolean): String =
+        "download_event_v2_${if (sound) "s" else "n"}${if (vibrate) "v" else "n"}"
+
     /** 完成/失败通知的分组键：逐任务通知都挂这个组，配一张汇总通知。 */
     const val EVENT_GROUP = "blankdown_download_events"
 
@@ -914,7 +918,7 @@ class DownloadService : Service() {
         }
         // v0.2.13 换新渠道 ID：旧渠道 IMPORTANCE_LOW 在部分系统/容器里被折叠进
         // 静默区甚至通知栏看不见，且渠道重要性创建后改不了，只能换 ID 重建。
-        const val CHANNEL_PROGRESS = "download_progress_v2"
+        const val CHANNEL_PROGRESS = "download_progress_v3"
 
         /** 服务轮询心跳（同进程）：界面发现心跳过期且有活跃任务就重新拉起服务。 */
         @Volatile var lastLoopAt: Long = 0L
@@ -954,6 +958,10 @@ class DownloadService : Service() {
                     setShowBadge(false)
                     setSound(null, null) // 重要性保可见，声音/震动关掉不吵人
                     enableVibration(false)
+                    // 锁屏只露 publicVersion（状态/百分比，不带文件名）；
+                    // 渠道默认 PUBLIC 会绕过通知的 VISIBILITY_PRIVATE，
+                    // 鸿蒙真机锁屏直接露主通知。旧渠道此项改不了，故换 v3。
+                    lockscreenVisibility = Notification.VISIBILITY_PRIVATE
                 },
             )
             channelsEnsured = true
@@ -1508,7 +1516,7 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
     val suppressed = !soundSuppressor.shouldSound(done, System.currentTimeMillis())
     val effSound = sound && !suppressed
     val effVibrate = vibrate && !suppressed
-    val channelId = "download_event_${if (effSound) "s" else "n"}${if (effVibrate) "v" else "n"}"
+    val channelId = NotificationLogic.eventChannelId(effSound, effVibrate)
     val channelName = "下载完成/失败" +
         (if (effSound) "·有声" else "·静音") + (if (effVibrate) "·震动" else "·不震")
     try {
@@ -1524,6 +1532,9 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
                     }
                     enableVibration(effVibrate)
                     if (effVibrate) vibrationPattern = longArrayOf(0, 200, 100, 200)
+                    // 同常驻渠道：锁屏只露 publicVersion（完成/失败状态，
+                    // 不带文件名）；旧渠道改不了此项，故 channelId 换 v2。
+                    lockscreenVisibility = Notification.VISIBILITY_PRIVATE
                 },
             )
         }
@@ -1847,7 +1858,7 @@ fun buildOpenPendingIntent(context: Context, task: CoreApi.Task, notifId: Int): 
 /** 前台服务超时被系统停掉时的通知：告诉用户任务已暂停、打开应用继续。 */
 fun notifyPausedByTimeout(context: Context) {
     try {
-        val channelId = "download_paused_timeout_v2"
+        val channelId = "download_paused_timeout_v3"
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         if (Build.VERSION.SDK_INT >= 26) {
             nm.createNotificationChannel(
@@ -1855,6 +1866,7 @@ fun notifyPausedByTimeout(context: Context) {
                     description = "系统限制后台运行时长导致下载暂停时提醒（静默，不响铃）"
                     setSound(null, null)
                     enableVibration(false)
+                    lockscreenVisibility = Notification.VISIBILITY_PRIVATE
                 },
             )
         }
@@ -2010,8 +2022,7 @@ fun notifyHealthOf(context: Context): GuardNetworkLogic.NotifyHealth {
         // 只查当前声音/震动组合实际用的渠道：旧版四渠道取最小重要性，
         // 用户关掉一个用不上的静音渠道就误报「完成提醒被折叠」。
         UiPrefs.load(context)
-        val eventChannel = "download_event_${if (UiPrefs.notifySound) "s" else "n"}" +
-            if (UiPrefs.notifyVibrate) "v" else "n"
+        val eventChannel = NotificationLogic.eventChannelId(UiPrefs.notifySound, UiPrefs.notifyVibrate)
         val eventImp = if (Build.VERSION.SDK_INT >= 26) {
             nm.getNotificationChannel(eventChannel)?.importance
         } else null
