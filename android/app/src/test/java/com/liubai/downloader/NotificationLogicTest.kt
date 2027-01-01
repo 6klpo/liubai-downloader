@@ -343,4 +343,44 @@ class NotificationLogicTest {
             NotificationLogic.taskEventText(done = false, hashOk = false),
         )
     }
+
+    // ---- 完成/失败分组汇总：只显数量，不带文件名 ----
+
+    @Test
+    fun eventSummaryShowsCountsOnly() {
+        val text = NotificationLogic.eventSummaryText(doneCount = 3, failedCount = 1)
+        assertEquals("BlankDown 下载动态", text.title)
+        assertEquals("下载完成 3 个 · 下载失败 1 个", text.text)
+        assertEquals(listOf("下载完成 3 个", "下载失败 1 个"), text.lines)
+    }
+
+    @Test
+    fun eventSummaryOmitsZeroSide() {
+        assertEquals(
+            listOf("下载完成 2 个"),
+            NotificationLogic.eventSummaryText(doneCount = 2, failedCount = 0).lines,
+        )
+        assertEquals(
+            "下载失败 1 个",
+            NotificationLogic.eventSummaryText(doneCount = 0, failedCount = 1).text,
+        )
+        // 两边都 0（不该发汇总，文案兜底也不带文件名）
+        assertEquals(
+            "打开应用查看",
+            NotificationLogic.eventSummaryText(doneCount = 0, failedCount = 0).text,
+        )
+        // 负数钳到 0，不出怪文案
+        assertEquals(
+            "下载完成 1 个",
+            NotificationLogic.eventSummaryText(doneCount = 1, failedCount = -5).text,
+        )
+    }
+
+    @Test
+    fun eventSummaryIdAvoidsProgressAndTimeout() {
+        // 汇总 id 不撞常驻进度 1001 / 超时提醒 1002 / 任务通知区间
+        assertNotEquals(1001, NotificationLogic.EVENT_SUMMARY_ID)
+        assertNotEquals(1002, NotificationLogic.EVENT_SUMMARY_ID)
+        assertTrue(NotificationLogic.EVENT_SUMMARY_ID < 200_000)
+    }
 }

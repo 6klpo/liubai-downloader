@@ -18,6 +18,7 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.PowerManager
 import android.os.IBinder
@@ -118,6 +119,40 @@ object NotificationLogic {
             text = "打开应用查看",
             bigText = "打开应用查看",
             toast = "下载失败，打开应用查看",
+        )
+    }
+
+    /** 完成/失败通知的分组键：逐任务通知都挂这个组，配一张汇总通知。 */
+    const val EVENT_GROUP = "blankdown_download_events"
+
+    /** 汇总通知固定 id（常驻进度 1001、超时提醒 1002，汇总用 1003）。 */
+    const val EVENT_SUMMARY_ID = 1003
+
+    /** 逐任务通知 extras 里标记完成/失败的键，汇总计数时从系统现存通知读。 */
+    const val EXTRA_EVENT_DONE = "blankdown_event_done"
+
+    /** 汇总通知文案（标题/正文/InboxStyle 行）：只有数量，不带文件名。 */
+    data class EventSummaryText(
+        val title: String,
+        val text: String,
+        val lines: List<String>,
+    )
+
+    /**
+     * 完成/失败汇总文案：锁屏和展开态都只显数量（与逐任务通知同口径，
+     * 文件名/失败原因不进通知）。哪类为 0 就不出现那一行。
+     */
+    fun eventSummaryText(doneCount: Int, failedCount: Int): EventSummaryText {
+        val done = doneCount.coerceAtLeast(0)
+        val failed = failedCount.coerceAtLeast(0)
+        val parts = listOfNotNull(
+            if (done > 0) "下载完成 $done 个" else null,
+            if (failed > 0) "下载失败 $failed 个" else null,
+        )
+        return EventSummaryText(
+            title = "BlankDown 下载动态",
+            text = parts.joinToString(" · ").ifEmpty { "打开应用查看" },
+            lines = parts.ifEmpty { listOf("打开应用查看") },
         )
     }
 
@@ -1524,6 +1559,7 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
             .setContentText("打开应用查看")
             .setContentIntent(pending)
             .setAutoCancel(true)
+            .setGroup(NotificationLogic.EVENT_GROUP)
             .build()
         val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(
@@ -1537,6 +1573,13 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
             .setAutoCancel(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicVersion)
+            // 分组汇总：逐任务通知挂同一组，另发一张只显数量的汇总
+            // （postEventSummary）；extras 标记完成/失败供汇总计数，
+            // 不带文件名，锁屏口径不变。
+            .setGroup(NotificationLogic.EVENT_GROUP)
+            .addExtras(Bundle().apply {
+                putBoolean(NotificationLogic.EXTRA_EVENT_DONE, done)
+            })
         // 完成通知动作：普通文件「打开」、APK「安装」（无权限「去开启安装权限」），
         // PendingIntent 直达目标界面，绕开后台拉界面限制
         if (done) {
@@ -1578,12 +1621,89 @@ fun notifyTaskEvent(context: Context, task: CoreApi.Task, done: Boolean) {
             if (effVibrate) builder.setVibrate(longArrayOf(0, 200, 100, 200))
         }
         nm.notify(notifId, builder.build())
+        postEventSummary(nm, context, channelId, notifId, done)
     } catch (e: Exception) {
         toastOnMain(context, eventText.toast)
     }
     // 本地日志保留任务名/原因供应用内排查；远程版一律不带
     // （error 里可能嵌文件名/路径，远程日志承诺文件名不上传）
     logLine(context, if (done) "下载完成 ${task.name}" else "下载失败 ${task.name} ${task.error ?: ""}", remoteMsg = if (done) "下载完成" else "下载失败")
+}
+
+/**
+ * 完成/失败分组汇总通知（InboxStyle）：逐任务通知挂 EVENT_GROUP，
+ * 这里再发一张固定 id 的汇总，只显完成/失败数量，不带文件名，
+ * 锁屏公开版同样只显数量。计数以系统现存通知为准（进程被杀重启
+ * 后旧通知还在，内存计数会漏），刚发这条若系统还没登记上就手动
+ * 并入，避免汇总少算一条。汇总 setOnlyAlertOnce 不重复响铃，
+ * 响铃/震动由逐任务通知负责。
+ */
+private fun postEventSummary(
+    nm: NotificationManager,
+    context: Context,
+    channelId: String,
+    currentId: Int,
+    currentDone: Boolean,
+) {
+    try {
+        val byId = mutableMapOf<Int, Boolean>()
+        for (sbn in nm.activeNotifications) {
+            val n = sbn.notification ?: continue
+            if (n.group != NotificationLogic.EVENT_GROUP) continue
+            if (sbn.id == NotificationLogic.EVENT_SUMMARY_ID) continue
+            if (n.extras?.containsKey(NotificationLogic.EXTRA_EVENT_DONE) == true) {
+                byId[sbn.id] = n.extras.getBoolean(NotificationLogic.EXTRA_EVENT_DONE)
+            }
+        }
+        byId[currentId] = currentDone
+        val doneCount = byId.values.count { it }
+        val failedCount = byId.size - doneCount
+        if (byId.isEmpty()) return
+        val summary = NotificationLogic.eventSummaryText(doneCount, failedCount)
+        val launch = Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .setData(Uri.parse(NotificationLogic.dataUriFor(0L, "event-summary")))
+        val pending = PendingIntent.getActivity(
+            context,
+            NotificationLogic.requestCodeFor(0L, "event-summary"),
+            launch,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val icon = if (doneCount == 0 && failedCount > 0) {
+            android.R.drawable.stat_notify_error
+        } else {
+            android.R.drawable.stat_sys_download_done
+        }
+        // 锁屏公开版：只显数量，与主版本同文案，不带文件名
+        val publicVersion = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(icon)
+            .setContentTitle(summary.title)
+            .setContentText(summary.text)
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .setGroup(NotificationLogic.EVENT_GROUP)
+            .build()
+        val inbox = NotificationCompat.InboxStyle()
+            .setBigContentTitle(summary.title)
+            .setSummaryText("共 ${byId.size} 条 · 打开应用查看")
+        summary.lines.forEach { inbox.addLine(it) }
+        val notif = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(icon)
+            .setContentTitle(summary.title)
+            .setContentText(summary.text)
+            .setStyle(inbox)
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
+            .setGroup(NotificationLogic.EVENT_GROUP)
+            .setGroupSummary(true)
+            .setOnlyAlertOnce(true)
+            .build()
+        nm.notify(NotificationLogic.EVENT_SUMMARY_ID, notif)
+    } catch (e: Exception) {
+        // 汇总发不出去不影响逐任务通知本身
+    }
 }
 
 /** 完成文件媒体扫描：通知系统索引，文件管理器/图库可见；失败静默降级。 */

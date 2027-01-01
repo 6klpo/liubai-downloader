@@ -337,7 +337,7 @@ pub struct Settings {
     pub bt_trackers: String, // Tracker，每行一个（新会话生效）；字段缺失=预置公开一批，显式清空=不用
     // ---- v0.2.3 第二批（全部带 default，旧设置文件兼容）----
     #[serde(default = "d_retry_interval")]
-    pub retry_interval_secs: u64, // 段失败重试基础间隔秒，实际等待=间隔×连续失败次数（封顶60秒），0=立刻重试
+    pub retry_interval_secs: u64, // 段失败重试基础间隔秒，本地退避=间隔×2^(连续失败-1)（封顶60秒），0=本地立刻重试（Retry-After 下限仍生效）
     #[serde(default)]
     pub follow_last_dir: bool, // 新任务跟随上次保存位置（last_save_dir），优先于分类目录
     #[serde(default)]
@@ -2120,10 +2120,23 @@ fn parse_retry_after(value: &str, now: u64) -> Option<u64> {
     if let Ok(n) = v.parse::<u64>() { return Some(n); }
     parse_http_date(v).map(|t| t.saturating_sub(now))
 }
+/// Retry-After 三档分流（按实际等待秒数判，见 effective_retry_wait_secs）：
+/// <=60 本线程可打断睡等；61..=3600 挂起任务、到期自动继续；
+/// >3600 挂起等手动（点继续可提前试）。
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum RetryTier { Sleep, Suspend, Manual }
 fn retry_after_tier(secs: u64) -> RetryTier {
     if secs <= 60 { RetryTier::Sleep } else if secs <= 3600 { RetryTier::Suspend } else { RetryTier::Manual }
+}
+/// 实际重试等待：Retry-After 是下限不是替代——取 max(本地退避, Retry-After)
+/// 再按三档分流。服务器给小值（如 1 秒）不能把本地指数退避（封顶 60 秒）
+/// 压短抢跑；本地退避也不能短于服务器明说的间隔。无 Retry-After 只看本地。
+fn effective_retry_wait_secs(local_secs: u64, retry_after: Option<u64>) -> u64 {
+    local_secs.max(retry_after.unwrap_or(0))
+}
+/// 403 限连接的本地退避是毫秒级，同一规则换算到毫秒：max(本地 ms, RA 秒×1000)。
+fn effective_retry_wait_ms(local_ms: u64, retry_after: Option<u64>) -> u64 {
+    local_ms.max(retry_after.unwrap_or(0).saturating_mul(1000))
 }
 /// 状态码分类（P1-8/P1-23 共用）：永久错误不白重试。
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -2261,7 +2274,7 @@ fn atomic_write(path: &Path, text: &str) -> std::io::Result<()> {
     if path.exists() {
         // 旧文件直接改名成 .bak（不再整份复制一遍）：周期落盘每几秒一次，
         // 复制等于双倍写闪存。改名与换新之间崩溃时主文件暂缺，
-        // read_with_bak/parse_with_bak 会回落 .bak，恢复语义不变。
+        // parse_with_bak/load_json_with_bak 会回落 .bak，恢复语义不变。
         // 例外（v0.2.20 批A）：旧主文件已损坏（.json 解析不了）时绝不拿它
         // 覆盖 .bak——从 .bak 恢复后首次保存正是这个场景，覆盖掉唯一好
         // 备份、崩溃窗口内整表丢失。坏主文件改名隔离留证，.bak 原样保留。
@@ -2291,17 +2304,9 @@ fn atomic_write(path: &Path, text: &str) -> std::io::Result<()> {
         }
     }
 }
-/// 读文件，主文件损坏/缺失时回落 .bak。
-fn read_with_bak(path: &Path) -> Option<String> {
-    if let Ok(t) = std::fs::read_to_string(path) {
-        if !t.trim().is_empty() {
-            return Some(t);
-        }
-    }
-    let mut bak_os = path.as_os_str().to_owned();
-    bak_os.push(".bak");
-    std::fs::read_to_string(PathBuf::from(bak_os)).ok()
-}
+/// 解析 JSON 文件，主文件缺失/损坏/形状不对时回落 .bak 再解析。
+/// 不能只判主文件非空就用：sidecar 主文件损坏但非空时旧版直接拿坏文本
+/// 解析失败、永不回落 .bak，断点账本整份丢弃。主、备都解析不了返回 None。
 fn parse_with_bak<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     if let Ok(t) = std::fs::read_to_string(path) {
         if let Ok(v) = serde_json::from_str(&t) {
@@ -5662,8 +5667,9 @@ fn resume_from_sidecar(task: &Arc<HttpTask>, settings: &Settings, dir: &Path) ->
     let part_file = [part_path_for(&candidate, task.id), part_path(&candidate)]
         .into_iter().find(|f| f.exists());
     if let (Some(total), Some(sidecar_file), Some(part_file)) = (p.total, sidecar_file.clone(), part_file.clone()) {
-        if let Some(text) = read_with_bak(&sidecar_file) {
-        if let Ok(sc) = serde_json::from_str::<Sidecar>(&text) {
+        // parse 校验回落 .bak：主 sidecar 损坏但非空时也要用备份账本，
+        // 不能只判非空就拿坏文本解析、失败后整份丢弃断点。
+        if let Some(sc) = parse_with_bak::<Sidecar>(&sidecar_file) {
             // sidecar 校验器与 .part 字节同源：先装回任务，再与探测比对
             let sc_validator = sc.validator_value.clone().map(|value| Validator {
                 value, is_etag: sc.validator_is_etag });
@@ -5702,7 +5708,6 @@ fn resume_from_sidecar(task: &Arc<HttpTask>, settings: &Settings, dir: &Path) ->
                 task.range_mode.store(true, Ordering::SeqCst);
                 return true;
             }
-        }
         }
     }
     // 记录对不上：当新任务乐观开下（文件已存在三档照样生效）
@@ -6027,11 +6032,17 @@ fn http_worker(task: &Arc<HttpTask>, part: &Path, index: usize) {
     }
 }
 
-/// 段重试等待：基础间隔×连续失败次数，封顶 60 秒；间隔设 0 立刻重试。
+/// 段重试本地退避：指数退避 interval × 2^(attempt-1)，封顶 60 秒；
+/// 间隔设 0 本地立刻重试。实际等待还要与 Retry-After 取大
+/// （effective_retry_wait_secs），服务器下限不因间隔设 0 而失效。
 fn retry_delay_secs(interval_secs: u64, attempt: u32) -> u64 {
-    // 指数退避（P1-8）：interval × 2^(attempt-1)，封顶 60
     if interval_secs == 0 { return 0; }
     interval_secs.saturating_mul(1u64 << attempt.saturating_sub(1).min(6)).min(60)
+}
+/// 按当前设置算本地退避（设置中途改了也跟上）。
+fn local_retry_delay_secs(attempt: u32) -> u64 {
+    let interval = app().settings.lock().unwrap_or_else(|e| e.into_inner()).retry_interval_secs;
+    retry_delay_secs(interval, attempt)
 }
 /// 重试抖动（0–400ms）：断网/服务器抖动时多条连接同刻失败、按同间隔
 /// 同刻重试会一波波齐步锤服务器；按段起点+次数错开，间隔设 0 时不加
@@ -6070,27 +6081,21 @@ fn cap_source_for_status(status: u16) -> &'static str {
         _ => "none",
     }
 }
-/// 解析 Retry-After（只认秒数形式，HTTP 日期形式忽略走常规退避），封顶 60 秒
-/// 与段重试封顶一致，防服务器给个天文数字把任务挂死。
+/// 解析 Retry-After 头：秒数与 HTTP-date 两种形式都认，不封顶——
+/// 长等待靠三档分流处置（>60 挂起自动继续、>3600 等手动），
+/// 不是靠把数值钳到 60 秒。返回值只是等待下限，实际等待取
+/// max(本地退避, Retry-After)（effective_retry_wait_secs）。
 fn retry_after_secs(headers: &ureq::http::HeaderMap) -> Option<u64> {
     headers.get("retry-after")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| parse_retry_after(v, now_unix()))
 }
 /// 可打断的重试等待：暂停/取消/降级单连接时立刻醒，不干等退避睡满。
-fn retry_sleep_task(task: &HttpTask, attempt: u32, jitter_seed: u64) {
-    let interval = app().settings.lock().unwrap_or_else(|e| e.into_inner()).retry_interval_secs;
-    let secs = retry_delay_secs(interval, attempt);
-    let jitter = if secs > 0 { retry_jitter_ms(jitter_seed, attempt) } else { 0 };
-    let deadline = Instant::now() + Duration::from_secs(secs) + Duration::from_millis(jitter);
-    while Instant::now() < deadline {
-        if task.paused.load(Ordering::SeqCst) || task.cancelled.load(Ordering::SeqCst)
-            || task.range_downgrade_pending.load(Ordering::SeqCst)
-            || task.file_changed_pending.load(Ordering::SeqCst) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+/// 睡满实际等待（已取 max(本地退避, Retry-After)）+ 抖动。
+/// 抖动只往后加，不会把等待压到 Retry-After 下限以下。
+fn retry_sleep_wait(task: &HttpTask, wait_secs: u64, attempt: u32, jitter_seed: u64) {
+    let jitter = if wait_secs > 0 { retry_jitter_ms(jitter_seed, attempt) } else { 0 };
+    sleep_interruptible(task, Duration::from_secs(wait_secs) + Duration::from_millis(jitter));
 }
 fn sleep_interruptible(task: &HttpTask, dur: Duration) {
     let deadline = Instant::now() + dur;
@@ -6142,7 +6147,9 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
     let mut conn_limit_retries: u32 = 0;  // 403 限连接退避次数，不算失败
     let mut last_evict_check = Instant::now();
     let mut last_note_at: Option<Instant> = None; // 逐块记账节流（见写盘处）
-    // 429/503 的 Retry-After：本轮失败按服务器给的间隔等，不按常规退避抢跑
+    // 本轮失败的 Retry-After 下限（429/503/403/408 等带头时填）：
+    // 实际等待 = max(本地指数退避, Retry-After)，再三档分流；
+    // 服务器给小值不压短本地退避，本地退避也不短于服务器间隔。
     let mut retry_after: Option<u64> = None;
     let mut contradiction_416: u32 = 0; // 416 与总长矛盾只钳制重试一次
     macro_rules! fail_or_retry {
@@ -6159,26 +6166,26 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                 return false;
             }
             *task.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{}，正在自动重试…", $msg));
-            match retry_after.take() {
-                Some(secs) if retry_after_tier(secs) != RetryTier::Sleep => {
-                    // P0-11 三档：>60 挂起不烧次数、落盘自动继续时刻；>3600 等手动
-                    attempt = attempt.saturating_sub(1);
-                    total_failures = total_failures.saturating_sub(1);
-                    task.retry_after_until.store(now_unix() + secs, Ordering::SeqCst);
-                    task.retry_after_manual.store(retry_after_tier(secs) == RetryTier::Manual, Ordering::SeqCst);
-                    *task.meta.paused_by.lock().unwrap_or_else(|e| e.into_inner()) = "retry_after".into();
-                    *task.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(if secs > 3600 {
-                        format!("服务器让等很久（约 {} 小时），已挂起。点继续可提前试。", secs / 3600)
-                    } else {
-                        format!("服务器限流，已挂起约 {} 分钟后自动继续。", (secs + 59) / 60)
-                    });
-                    task.paused.store(true, Ordering::SeqCst);
-                    save_tasks();
-                    return true;
-                }
-                Some(secs) => sleep_interruptible(task, Duration::from_secs(secs)),
-                None => retry_sleep_task(task, attempt, seg.start ^ (worker_index as u64) << 32),
+            // 等待 = max(本地退避, Retry-After) 再三档分流（本地封顶 60，
+            // 故 >60 挂起只会由 Retry-After 触发，与旧行为一致）。
+            let wait = effective_retry_wait_secs(local_retry_delay_secs(attempt), retry_after.take());
+            if retry_after_tier(wait) != RetryTier::Sleep {
+                // P0-11 三档：>60 挂起不烧次数、落盘自动继续时刻；>3600 等手动
+                attempt = attempt.saturating_sub(1);
+                total_failures = total_failures.saturating_sub(1);
+                task.retry_after_until.store(now_unix().saturating_add(wait), Ordering::SeqCst);
+                task.retry_after_manual.store(retry_after_tier(wait) == RetryTier::Manual, Ordering::SeqCst);
+                *task.meta.paused_by.lock().unwrap_or_else(|e| e.into_inner()) = "retry_after".into();
+                *task.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(if wait > 3600 {
+                    format!("服务器让等很久（约 {} 小时），已挂起。点继续可提前试。", wait / 3600)
+                } else {
+                    format!("服务器限流，已挂起约 {} 分钟后自动继续。", (wait + 59) / 60)
+                });
+                task.paused.store(true, Ordering::SeqCst);
+                save_tasks();
+                return true;
             }
+            retry_sleep_wait(task, wait, attempt, seg.start ^ (worker_index as u64) << 32);
             continue;
         }};
     }
@@ -6326,14 +6333,33 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                     note_host_conn_cap_ttl(&task.active_url(), new_cap, 3600);
                 }
                 conn_limit_retries += 1;
+                // 限连接退避也看 Retry-After：等待 = max(本地退避, RA)，
+                // 再三档分流。旧版只睡本地 1–4 秒，服务器明说等多久都抢跑。
+                let backoff_ms = (500u64 << conn_limit_retries.min(3)).min(4000);
+                let wait_ms = effective_retry_wait_ms(backoff_ms, retry_after_secs(&headers));
+                let wait = wait_ms.div_ceil(1000);
+                if retry_after_tier(wait) != RetryTier::Sleep {
+                    // >60 服务器明确让长等：整任务挂起（不占段睡死、也不让
+                    // 其他连接继续撞限流），到期自动继续；>3600 等手动。
+                    task.retry_after_until.store(now_unix().saturating_add(wait), Ordering::SeqCst);
+                    task.retry_after_manual.store(retry_after_tier(wait) == RetryTier::Manual, Ordering::SeqCst);
+                    *task.meta.paused_by.lock().unwrap_or_else(|e| e.into_inner()) = "retry_after".into();
+                    *task.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(if wait > 3600 {
+                        format!("服务器限制连接数并让等很久（约 {} 小时），已挂起。点继续可提前试。", wait / 3600)
+                    } else {
+                        format!("服务器限制连接数，已挂起约 {} 分钟后自动继续。", (wait + 59) / 60)
+                    });
+                    task.paused.store(true, Ordering::SeqCst);
+                    save_tasks();
+                    return true;
+                }
                 if conn_limit_retries > 60 {
                     // 长时间抢不到连接名额：把段还回池子避开一阵，别无限锤服务器
                     seg.avoid_worker.store(worker_index, Ordering::SeqCst);
                     *seg.avoid_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + Duration::from_secs(5));
                     return true;
                 }
-                let backoff_ms = (500u64 << conn_limit_retries.min(3)).min(4000);
-                sleep_interruptible(task, Duration::from_millis(backoff_ms));
+                sleep_interruptible(task, Duration::from_millis(wait_ms));
                 continue;
             }
             // 真拒绝（链接过期/需要登录）：换 UA 重试 3 次，仍 403 判真失败
@@ -6349,18 +6375,19 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                 return false;
             }
             *task.error.lock().unwrap_or_else(|e| e.into_inner()) = Some("服务器返回 403，正在自动重试…".into());
-            match retry_after.take() {
-                Some(secs) if secs > 60 => {
-                    task.retry_after_until.store(now_unix() + secs, Ordering::SeqCst);
-                    task.retry_after_manual.store(secs > 3600, Ordering::SeqCst);
-                    *task.meta.paused_by.lock().unwrap_or_else(|e| e.into_inner()) = "retry_after".into();
-                    task.paused.store(true, Ordering::SeqCst);
-                    save_tasks();
-                    return true;
-                }
-                Some(secs) => sleep_interruptible(task, Duration::from_secs(secs)),
-                None => retry_sleep_task(task, forbidden_retries, seg.start ^ (worker_index as u64) << 32),
+            // 等待 = max(本地退避, Retry-After) 再三档分流，与 fail_or_retry 一致：
+            // RA 给小值不压短本地退避，>60 挂起、>3600 等手动。
+            let wait = effective_retry_wait_secs(
+                local_retry_delay_secs(forbidden_retries), retry_after.take());
+            if retry_after_tier(wait) != RetryTier::Sleep {
+                task.retry_after_until.store(now_unix().saturating_add(wait), Ordering::SeqCst);
+                task.retry_after_manual.store(retry_after_tier(wait) == RetryTier::Manual, Ordering::SeqCst);
+                *task.meta.paused_by.lock().unwrap_or_else(|e| e.into_inner()) = "retry_after".into();
+                task.paused.store(true, Ordering::SeqCst);
+                save_tasks();
+                return true;
             }
+            retry_sleep_wait(task, wait, forbidden_retries, seg.start ^ (worker_index as u64) << 32);
             continue;
         }
         if status == 416 {
@@ -6469,9 +6496,9 @@ fn download_segment(task: &Arc<HttpTask>, file: &std::fs::File, seg: &Segment, w
                     *task.cap_source.lock().unwrap_or_else(|e| e.into_inner()) = cap_source_for_status(status).into();
                     note_host_conn_cap(&task.active_url(), cap);
                 }
-                // 服务器明说了等多久就等多久（秒数/HTTP-date 都认；>60 秒
-                // 走挂起自动继续、>1 小时等手动，见 fail_or_retry 三档），
-                // 没给 Retry-After 时 fail_or_retry 按指数退避+抖动等
+                // Retry-After（秒数/HTTP-date 都认）是等待下限：
+                // fail_or_retry 取 max(本地指数退避, RA) 再三档分流
+                // （>60 挂起自动继续、>1 小时等手动），没给 RA 只看本地退避。
                 retry_after = retry_after_secs(&headers);
             }
             if classify_http_status(status) == HttpErrClass::Permanent || status == 401 {
@@ -12456,6 +12483,28 @@ mod tests {
         assert_eq!(retry_after_tier(3601), RetryTier::Manual);
         assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", 1445412420), Some(60));
         assert_eq!(retry_after_secs(&ureq::http::HeaderMap::new()), None);
+        // Retry-After 是下限不是替代：等待 = max(本地退避, RA) 再三档分流。
+        // RA 给小值不压短本地退避（旧版 RA=1 就只等 1 秒抢跑）
+        assert_eq!(effective_retry_wait_secs(60, Some(1)), 60);
+        assert_eq!(effective_retry_wait_secs(retry_delay_secs(30, 10), Some(1)), 60);
+        assert_eq!(retry_after_tier(effective_retry_wait_secs(60, Some(1))), RetryTier::Sleep);
+        // RA 大于本地退避时按 RA 等；跨档边界按实际等待判
+        assert_eq!(effective_retry_wait_secs(2, Some(30)), 30);
+        assert_eq!(effective_retry_wait_secs(60, Some(61)), 61);
+        assert_eq!(retry_after_tier(effective_retry_wait_secs(60, Some(61))), RetryTier::Suspend);
+        assert_eq!(retry_after_tier(effective_retry_wait_secs(60, Some(3601))), RetryTier::Manual);
+        // 间隔设 0 本地立刻重试，但 RA 下限仍生效；RA=0 不压短本地退避
+        assert_eq!(effective_retry_wait_secs(retry_delay_secs(0, 5), Some(5)), 5);
+        assert_eq!(effective_retry_wait_secs(60, Some(0)), 60);
+        // 无 RA 只看本地退避
+        assert_eq!(effective_retry_wait_secs(8, None), 8);
+        assert_eq!(effective_retry_wait_secs(0, None), 0);
+        // 403 限连接毫秒版同一规则：本地 1–4 秒与 RA 取大
+        assert_eq!(effective_retry_wait_ms(4000, Some(1)), 4000);
+        assert_eq!(effective_retry_wait_ms(1000, Some(30)), 30_000);
+        assert_eq!(effective_retry_wait_ms(4000, None), 4000);
+        assert_eq!(retry_after_tier(effective_retry_wait_ms(4000, Some(61)).div_ceil(1000)),
+            RetryTier::Suspend);
         // 起步低并发撞 429 不落盘记上限，防首请求限流把域名记成单连接 24 小时
         assert_eq!(rate_limit_persist_cap(1), None);
         assert_eq!(rate_limit_persist_cap(2), None);
@@ -12818,6 +12867,41 @@ mod tests {
         std::fs::write(&path, "corrupt").unwrap();
         let v: serde_json::Value = parse_with_bak(&path).unwrap();
         assert_eq!(v["v"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_parse_with_bak_recovers_corrupt_main() {
+        // sidecar 恢复走 parse 校验回落 .bak：主文件损坏但非空时
+        // 旧版 read_with_bak 只判非空、拿坏文本解析失败后永不回落，
+        // 断点账本整份丢弃。主备都坏才返回 None（当新任务）。
+        let dir = temp_dir("sidecar-bak");
+        let path = sidecar_path_for(&dir.join("a.zip"), 7);
+        let bak = dir.join("a.zip.liubai.7.json.bak");
+        let good = r#"{"version":1,"task_id":7,"target_name":"a.zip","url":"https://example.com/a.zip","total":1000,"segments":[[0,1000,400]]}"#;
+        std::fs::write(&bak, good).unwrap();
+        // 主文件损坏非空：回落 .bak 账本
+        std::fs::write(&path, "{broken sidecar").unwrap();
+        let sc: Sidecar = parse_with_bak(&path).unwrap();
+        assert_eq!(sc.total, 1000);
+        assert_eq!(sc.segments, vec![(0, 1000, 400)]);
+        // 主文件是合法 JSON 但不是 Sidecar 形状：同样回落 .bak
+        std::fs::write(&path, r#"{"url":123}"#).unwrap();
+        let sc: Sidecar = parse_with_bak(&path).unwrap();
+        assert_eq!(sc.total, 1000);
+        // 主文件完好：用主文件，不看 .bak
+        std::fs::write(&path, r#"{"url":"https://example.com/a.zip","total":2000,"segments":[[0,2000,900]]}"#).unwrap();
+        let sc: Sidecar = parse_with_bak(&path).unwrap();
+        assert_eq!(sc.total, 2000);
+        assert_eq!(sc.segments, vec![(0, 2000, 900)]);
+        // 主文件缺失（原子写崩溃窗口）：回落 .bak
+        std::fs::remove_file(&path).unwrap();
+        let sc: Sidecar = parse_with_bak(&path).unwrap();
+        assert_eq!(sc.total, 1000);
+        // 主、备都损坏：None
+        std::fs::write(&path, "corrupt").unwrap();
+        std::fs::write(&bak, "also corrupt").unwrap();
+        assert!(parse_with_bak::<Sidecar>(&path).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

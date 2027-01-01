@@ -1014,6 +1014,10 @@ fun BlankDownApp(
     val refreshPending = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     var lastMiscSig by remember { mutableStateOf("") }
     var saveJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    // 设置保存读回对账的持久红字（设置页顶部状态行）：保存没落进核心/
+    // 读回不一致/读回失败时挂着，直到下一次保存读回一致才清除，
+    // 不靠 Toast（几秒就没，用户回头看界面还是新值会以为生效了）。
+    var settingsVerifyWarning by remember { mutableStateOf<String?>(null) }
     // 设置保存互斥：cancel 停不掉已经在 IO 线程跑的阻塞 HTTP 保存，
     // 旧版滑杆连发时旧保存可能晚于新保存落到核心、把新设置覆盖回去。
     val saveMutex = remember { kotlinx.coroutines.sync.Mutex() }
@@ -1044,21 +1048,71 @@ fun BlankDownApp(
         saveJob?.cancel()
         saveJob = scope.launch {
             delay(250)
-            val err = saveMutex.withLock {
-                withContext(Dispatchers.IO) { CoreApi.saveSettings(s) }
-            }
-            if (err == null && !s.clipboardExtensionsSet && s.clipboardExtensions.isEmpty()) {
-                // 恢复默认预置后回取核心下发的预置表，界面与剪贴板过滤立刻对齐
-                val fresh = withContext(Dispatchers.IO) { CoreApi.fetchSettings() }
-                if (fresh != null && settings == s) {
-                    settings = fresh
-                    ClipboardGuard.syncFromSettings(context, fresh)
+            // 保存+读回对账在同一把锁里做完：读回必须读的是这次保存的结果，
+            // 不能让下一次保存插进来把核心值换掉、再拿新值跟旧提交比。
+            // 保存接口回 ok 不算数（v0.2.21 自动镜像/全局连接上限就是
+            // 回 ok 但核心没存），逐字段比对见 SettingsVerifyLogic。
+            val (err, readBack) = saveMutex.withLock {
+                val e = withContext(Dispatchers.IO) { CoreApi.saveSettings(s) }
+                val rb = if (e == null) {
+                    withContext(Dispatchers.IO) { CoreApi.fetchSettings() }
+                } else {
+                    null
                 }
+                e to rb
             }
-            if (err != null) {
-                Toast.makeText(context, err, Toast.LENGTH_LONG).show()
-                val fresh = withContext(Dispatchers.IO) { CoreApi.fetchSettings() }
-                if (fresh != null && settings == s) settings = fresh
+            // 已有更新的编辑在路上：这次结果作废不回滚不挂红字，
+            // 新编辑是全字段保存，它的读回对账会覆盖全部字段。
+            if (settings != s) return@launch
+            when {
+                err != null -> {
+                    Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                    val fresh = withContext(Dispatchers.IO) { CoreApi.fetchSettings() }
+                    if (settings == s) {
+                        if (fresh != null) {
+                            settings = fresh
+                            ClipboardGuard.syncFromSettings(context, fresh)
+                            (context as? MainActivity)?.setClipboardWatchEnabled(fresh.clipboardWatch)
+                            settingsVerifyWarning =
+                                "设置没保存上：$err 界面已恢复成核心里的值。"
+                        } else {
+                            settingsVerifyWarning =
+                                "设置没保存上：$err 也没能从核心读回，界面显示的可能不是核心里的值。"
+                        }
+                    }
+                }
+                readBack == null -> {
+                    // 保存回 ok 但读回失败：生效与否未确认，红字挂着，
+                    // 下一次保存读回一致自动清除；界面先保持提交值不乱回滚。
+                    settingsVerifyWarning =
+                        "设置已提交，但没能从核心读回确认是否生效；再改一次设置会自动重新核对。"
+                }
+                else -> {
+                    val mismatched = SettingsVerifyLogic.mismatchedFields(s, readBack)
+                    if (mismatched.isEmpty()) {
+                        settingsVerifyWarning = null
+                        if (!s.clipboardExtensionsSet && s.clipboardExtensions.isEmpty()) {
+                            // 恢复默认预置后采用核心下发的预置表，
+                            // 界面与剪贴板过滤立刻对齐
+                            settings = readBack
+                            ClipboardGuard.syncFromSettings(context, readBack)
+                        }
+                    } else {
+                        // 没存进核心的项：界面回滚到核心读回值，不许显示
+                        // 没生效的新值；红字持久挂在设置页直到下次对账一致。
+                        settings = readBack
+                        ClipboardGuard.syncFromSettings(context, readBack)
+                        (context as? MainActivity)?.setClipboardWatchEnabled(readBack.clipboardWatch)
+                        settingsVerifyWarning =
+                            "有 ${mismatched.size} 项设置没存进核心（${mismatched.joinToString("、")}），" +
+                                "界面已恢复成核心里的值。再改一次试试；还不行多半是核心版本不支持这项。"
+                        Toast.makeText(
+                            context,
+                            "有 ${mismatched.size} 项设置没保存上，已恢复原样",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
             }
         }
     }
@@ -1355,6 +1409,7 @@ fun BlankDownApp(
                             onAccentChange = onAccentChange,
                             onDarkChange = onDarkChange,
                             onSettingsChange = { s -> applySettings(s) },
+                            verifyWarning = settingsVerifyWarning,
                         )
                         else -> DownloadScreen(
                             pal = pal,

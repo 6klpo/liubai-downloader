@@ -153,6 +153,29 @@ private fun advancedProtectionEnabled(context: Context): Boolean {
     }
 }
 
+/**
+ * 设置保存读回对账的持久红字状态行：有未存进核心/未确认的改动时
+ * 在设置首页和子页顶部一直挂着（不靠 Toast），下一次保存读回一致
+ * 由 MainActivity 清除传 null 进来，这里就不渲染。
+ */
+@Composable
+private fun SettingsVerifyWarningLine(warning: String?) {
+    if (warning.isNullOrEmpty()) return
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xFFD64545).copy(alpha = 0.12f),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            warning,
+            color = Color(0xFFD64545),
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+        )
+    }
+}
+
 @Composable
 fun SettingsScreen(
     pal: Pal,
@@ -169,12 +192,14 @@ fun SettingsScreen(
     onAccentChange: (Int) -> Unit,
     onDarkChange: (Boolean) -> Unit,
     onSettingsChange: (CoreApi.Settings) -> Unit,
+    verifyWarning: String? = null,
 ) {
     if (page != null) {
         BackHandler { onPage(null) }
         SettingsSubPage(
             pal, dark, themeMode, accent, settings, page, hasActiveTasks, tasks, onRefresh,
             onBack = { onPage(null) }, onThemeModeChange, onAccentChange, onSettingsChange,
+            verifyWarning = verifyWarning,
         )
         return
     }
@@ -271,6 +296,9 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item { Text("设置", color = pal.text, fontSize = 34.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Cursive) }
+        if (!verifyWarning.isNullOrEmpty()) {
+            item { SettingsVerifyWarningLine(verifyWarning) }
+        }
         item {
             OutlinedTextField(
                 value = query,
@@ -375,6 +403,7 @@ fun SettingsSubPage(
     onThemeModeChange: (Int) -> Unit,
     onAccentChange: (Int) -> Unit,
     onSettingsChange: (CoreApi.Settings) -> Unit,
+    verifyWarning: String? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -407,6 +436,7 @@ fun SettingsSubPage(
             Spacer(Modifier.width(12.dp))
             Text(title, color = pal.text, fontSize = 24.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Cursive)
         }
+        SettingsVerifyWarningLine(verifyWarning)
         Surface(shape = RoundedCornerShape(26.dp), color = pal.card, modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 when (page) {
