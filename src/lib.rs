@@ -11561,6 +11561,10 @@ fn handle_request_inner(mut req: tiny_http::Request) {
                 if let Some(v) = body["wifi_only"].as_bool() { s.wifi_only = v; }
                 if let Some(v) = body["low_battery_stop"].as_bool() { s.low_battery_stop = v; }
                 if let Some(v) = body["network_auto_retry"].as_bool() { s.network_auto_retry = v; }
+                if let Some(v) = body["mirror_enabled"].as_bool() { s.mirror_enabled = v; }
+                if let Some(v) = body["mirror_rules"].as_str() { s.mirror_rules = v.chars().take(65536).collect(); }
+                if let Some(v) = body["mirror_preset_enabled"].as_bool() { s.mirror_preset_enabled = v; }
+                if let Some(v) = body["global_conn_limit"].as_u64() { s.global_conn_limit = v as usize; }
                 // clipboard_extensions 接受数组或逗号分隔字符串
                 if let Some(v) = body["clipboard_extensions_set"].as_bool() {
                     s.clipboard_extensions_set = v;

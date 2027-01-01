@@ -859,9 +859,9 @@ private fun DownloadSettingsPage(pal: Pal, settings: CoreApi.Settings, onSetting
     ) { onSettingsChange(settings.copy(mirrorPresetEnabled = it)) }
     Text("自定义镜像规则", color = pal.text, fontWeight = FontWeight.SemiBold)
     Text(
-        "每行一条，格式：名称|匹配|模板。「匹配」是原链接里要找的那一段，「模板」是把那一段换成的镜像写法，其余部分原样保留。" +
+        "每行一条，格式：名称|匹配|模板。「匹配」写原链接的域名或带 * 的链接样式；「模板」是镜像链接的写法，{url} 代表整个原链接、{path} 代表链接的路径部分。" +
             "# 开头是注释，空行忽略；写错的行会被跳过，不影响其他规则。\n" +
-            "示例：\n示例镜像|github.com|gh-proxy.example.com/github.com",
+            "示例：\n我的镜像|https://github.com/*/releases/download/*|https://镜像站.example/{url}",
         color = pal.sub, fontSize = 12.sp,
     )
     var mirrorRulesText by remember(settings.mirrorRules) { mutableStateOf(settings.mirrorRules) }
